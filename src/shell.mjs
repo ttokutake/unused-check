@@ -8,6 +8,7 @@ export function shellCommands(script) {
   let i=0;
   function scan(depth) {
     const documents=[];
+    let arithmetic=0;
     let words=[],word="",quote="",pattern=false,condition=false;
     function flush(){
       if(word==="[[")condition=true;
@@ -31,8 +32,17 @@ export function shellCommands(script) {
         if(next && next!=="\n")word+=next;
       }else if(ch==="$" && script[i]==="(" && quote!=="'" && depth<12){
         i++;
-        word+="$()";
-        scan(depth+1);
+        if(script[i]==="("){
+          i++;
+          arithmetic+=2;
+          word+="$((...))";
+        }else{
+          word+="$()";
+          scan(depth+1);
+        }
+      }else if(arithmetic){
+        if(ch==="(")arithmetic++;
+        if(ch===")")arithmetic--;
       }else if(quote){
         if(ch===quote)quote="";
         else word+=ch;

@@ -82,8 +82,10 @@ export function analyze(root, {
     markIgnore(file,reason,"comment");
   }
   function rootFile(file, why) { if(files.has(file)) roots.set(file,why); }
+  const manifests=new Set(), writes=[];
   function ref(from, to, reason) {
     if(!files.has(to)) return;
+    if(reason.startsWith("HTML manifest") && /\.json$/i.test(to))manifests.add(to);
     const m=edges.get(from)??new Map(); if(!m.has(to)) m.set(to,reason); edges.set(from,m);
   }
   function resolveRef(from, specifier, reason, {based="", directory=false}={}) {
@@ -115,6 +117,10 @@ export function analyze(root, {
       ref(from,posix.join(publicDir,normalized),reason+" via publicDir "+publicDir);
       return;
     }
+    if(reason.startsWith("Web manifest") || reason.startsWith("HTML manifest")){
+      ref(from,normalized,reason);
+      return;
+    }
     if(based==="." || !raw.startsWith(".")) variants.add(posix.normalize(raw));
     for(const v of [...variants]) for(const suffix of ext) {variants.add(v+suffix);variants.add(posix.join(v,"index"+suffix));}
     for(const v of variants) if(files.has(v)) ref(from,v,reason);
@@ -143,7 +149,9 @@ export function analyze(root, {
   function html(from, source) {
     function visit(n) {
       for(const a of n.attrs??[]) {
-        if(["src","href","poster","data","xlink:href"].includes(a.name))resolveRef(from,a.value,"HTML "+a.name);
+        if(n.tagName==="link" && a.name==="href" && n.attrs.some(x=>x.name==="rel" && /(?:^|\s)manifest(?:\s|$)/i.test(x.value)))
+          resolveRef(from,a.value,"HTML manifest");
+        else if(["src","href","poster","data","xlink:href"].includes(a.name))resolveRef(from,a.value,"HTML "+a.name);
         if(a.name==="srcset") for(const part of a.value.split(","))resolveRef(from,part.trim().split(/\s+/)[0],"HTML srcset");
         if(a.name==="style")css(from,"x{"+a.value+"}");
       }
@@ -173,6 +181,21 @@ export function analyze(root, {
       if((ts.isImportDeclaration(n)||ts.isExportDeclaration(n))&&n.moduleSpecifier) {
         const v=literal(n.moduleSpecifier);if(v!==null)localImport(from,v,"module import");
       }
+      if(ts.isForOfStatement(n) || (ts.isCallExpression(n) && n.expression.getText(sf).endsWith(".map"))){
+        const counts=new Map(), loop=ts.isForOfStatement(n);
+        for(const {call,via,target,rowCount} of finiteReads(n,paths)){
+          const path=posix.normalize(target);
+          if(!files.has(path))continue;
+          const line=lineOf(call), viaLine=via?lineOf(via):undefined;
+          ref(from,path,(loop?"literal for-of at ":"literal map at ")+from+":"+lineOf(n)+(via?" via line "+viaLine:"")+" read at "+line);
+          resolvedReads.push({file:from,line,viaLine,[loop?"loopLine":"mapLine"]:lineOf(n),target:path,expression:call.arguments[0].getText(sf).slice(0,120)});
+          if(!via){
+            const count=(counts.get(call)??0)+1;
+            counts.set(call,count);
+            if(count===rowCount)finite.add(call);
+          }
+        }
+      }
       if(ts.isCallExpression(n)||ts.isNewExpression(n)) {
         if(cloudflare!==false && ts.isNewExpression(n)){
           for(const binding of workerBindings(n,paths)){
@@ -182,21 +205,6 @@ export function analyze(root, {
           }
         }
         const name=n.expression.getText(sf);
-        if(ts.isCallExpression(n) && name.endsWith(".map")){
-          const counts=new Map();
-          for(const {call,via,target,rowCount} of finiteReads(n,paths)){
-            const path=posix.normalize(target);
-            if(!files.has(path))continue;
-            const line=lineOf(call), viaLine=via?lineOf(via):undefined;
-            ref(from,path,"literal map at "+from+":"+lineOf(n)+(via?" via line "+viaLine:"")+" read at "+line);
-            resolvedReads.push({file:from,line,viaLine,mapLine:lineOf(n),target:path,expression:call.arguments[0].getText(sf).slice(0,120)});
-            if(!via){
-              const count=(counts.get(call)??0)+1;
-              counts.set(call,count);
-              if(count===rowCount)finite.add(call);
-            }
-          }
-        }
         const args=n.arguments??[];
         const first=args[0];
         const url=name==="URL" && ts.isNewExpression(n) && !paths.declaration(n.expression);
@@ -207,6 +215,12 @@ export function analyze(root, {
         const path=read && first ? paths.path(first) : undefined;
         const location=()=>({file:from,line:sf.getLineAndCharacterOfPosition(n.getStart(sf)).line+1,
           expression:first.getText(sf).slice(0,120)});
+        if(name==="writeFileSync" && val && args.length>=2){
+          const d=paths.declaration(n.expression);
+          if(d && ts.isImportSpecifier(d) && !d.propertyName &&
+              ["node:fs","fs"].includes(ts.findAncestor(d,ts.isImportDeclaration)?.moduleSpecifier.text))
+            writes.push({file:from,line:lineOf(n),target:posix.normalize(val)});
+        }
         // Without a base URL the constructor cannot resolve a relative project path.
         if(url && args.length===1 && !ts.isSpreadElement(first)){
           if(val===null)runtimeUrls.push({...location(),reason:"URL without base"});
@@ -236,6 +250,12 @@ export function analyze(root, {
           if(val!==null) {if(val.startsWith(".")|| val.startsWith("/")||media.test(val))resolveRef(from,val,name,{based:["readFileSync","readFile","copyFileSync","cpSync","resolve","join","path.join","path.resolve"].includes(name)?".":"",directory:name==="cpSync"});}
           else if(["import","require","URL","readFileSync","readFile","copyFileSync","cpSync"].includes(name)){
             const detail={...location(),reason:"dynamic "+name};
+            if(name==="import" && ts.isPropertyAccessExpression(first) && first.name.text==="href" &&
+                ts.isNewExpression(first.expression) && first.expression.expression.getText(sf)==="URL" &&
+                !paths.declaration(first.expression.expression)){
+              const target=paths.path(first.expression);
+              if(target)detail.target=target;
+            }
             const sourceNode=paths.unwrap(first);
             if(sourceNode && sourceNode!==first)detail.initializer=sourceNode.getText(sf).slice(0,120);
             if(ts.isTemplateExpression(first)){
@@ -252,12 +272,13 @@ export function analyze(root, {
       }
       // String assignments to JSX/DOM src, href, and poster are concrete references.
       if(ts.isJsxAttribute(n)&&["src","href","poster"].includes(n.name.getText(sf))&&n.initializer) {
-        const val=literal(n.initializer)??(ts.isJsxExpression(n.initializer)&&n.initializer.expression?literal(n.initializer.expression):null);
+        const val=literal(ts.isJsxExpression(n.initializer)?paths.unwrap(n.initializer.expression):n.initializer);
         if(val)resolveRef(from,val,"JSX "+n.name.getText(sf));
+        else if(val===null)unknown.push({file:from,line:lineOf(n),reason:"dynamic JSX "+n.name.getText(sf),expression:n.initializer.getText(sf).slice(0,120)});
       }
       if(ts.isBinaryExpression(n)&&n.operatorToken.kind===ts.SyntaxKind.EqualsToken&&ts.isPropertyAccessExpression(n.left)&&["src","href","poster"].includes(n.left.name.text)){
-        const v=literal(n.right);if(v)resolveRef(from,v,"DOM "+n.left.name.text);
-        else unknown.push({file:from,reason:"dynamic DOM "+n.left.name.text});
+        const v=literal(paths.unwrap(n.right));if(v)resolveRef(from,v,"DOM "+n.left.name.text);
+        else unknown.push({file:from,line:lineOf(n),expression:n.right.getText(sf).slice(0,120),reason:"dynamic DOM "+n.left.name.text});
       }
       ts.forEachChild(n,visit);
     }
@@ -393,7 +414,7 @@ export function analyze(root, {
         else if(typeof p.config?.main==="string")resolveRef(f,p.config.main,"Wrangler main",{based:"."});
         // assets.directory is a generated deployment target, not evidence every source asset is used.
       } else if(/\.webmanifest$/.test(f)){
-        for(const item of [...(JSON.parse(text(f)).icons??[]),...(JSON.parse(text(f)).screenshots??[])])resolveRef(f,item.src,"Web manifest");
+        manifests.add(f);
       } else if(/\.(?:sh|ps1|cmd|bat)$/.test(f)){
         const source=text(f);
         for(const line of source.split(/\r?\n/)){
@@ -411,6 +432,16 @@ export function analyze(root, {
       }
     }catch(e){unknown.push({file:f,reason:"parse/read failed: "+String(e.message).slice(0,100)});}
   }
+  // HTML may link a JSON manifest after its file was visited.
+  for(const file of manifests){
+    try {
+      const manifest=JSON.parse(text(file));
+      for(const item of [...(manifest.icons??[]),...(manifest.screenshots??[])])
+        resolveRef(file,item.src,"Web manifest");
+      for(const shortcut of manifest.shortcuts??[])for(const item of shortcut.icons??[])
+        resolveRef(file,item.src,"Web manifest shortcut");
+    }catch{unknown.push({file,reason:"invalid Web manifest"});}
+  }
   for(const [f,why] of manual)rootFile(f,"manual: "+why);
   for(const [f,{reason,source}] of ignored)rootFile(f,"ignored/manual entry: "+source+": "+reason);
   const used=new Map([...roots].map(([f,why])=>[f,[{file:f,why}]]));
@@ -422,7 +453,13 @@ export function analyze(root, {
   // Unknown dynamic references affect confidence, but do not suppress unused reports.
   // Never remove files; both arrays are candidates for manual review.
   const possibleDynamicReferences=Object.fromEntries(candidates.map(file=>[file,reachableUnknown.filter(u=>u.possibleFiles?.includes(file)).map(({file,reason,expression})=>({file,reason,expression}))]).filter(([,matches])=>matches.length));
-  for(const item of reachableUnknown)if(used.has(item.file))item.trace=used.get(item.file);
+  for(const item of reachableUnknown){
+    if(used.has(item.file))item.trace=used.get(item.file);
+    if(item.reason==="dynamic import" && item.target){
+      const producers=writes.filter(w=>used.has(w.file) && w.target===item.target);
+      if(producers.length)item.possibleGenerators=producers;
+    }
+  }
   return {
     runtimeUrls:runtimeUrls.filter(r=>used.has(r.file)&&!ignored.has(r.file)).map(r=>({...r,trace:used.get(r.file)})),
     runtimeBindings:runtimeBindings.filter(r=>used.has(r.file)),

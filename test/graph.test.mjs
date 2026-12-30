@@ -652,3 +652,68 @@ test("constant imports cross the module and dependency graphs without guessing m
   assert.deepEqual(analyzeDependencies(f.root,g,i).unusedDependencyCandidates.map(x=>x.name),["dead"]);
   assert.deepEqual(analyzeExports(f.root,g).unusedExports,[]);
 });
+
+test("icons need a reachable HTML, manifest, CSS, Vite or Worker reference",()=>{
+  const f=fixture({
+    "public/pwa/site.json":JSON.stringify({icons:[{src:"main.png"}],shortcuts:[{icons:[{src:"/shortcut.svg"}]}]}),
+    "index.html":'<link rel="manifest" href="/pwa/site.json"><link rel="icon" href="/favicon.ico?v=1"><link rel="apple-touch-icon" href="/touch.png"><script type="module" src="/src/main.ts"></script>',
+    "src/main.ts":'import "./ui.css"; import badge from "./badge.svg?url"; console.log(badge);',
+    "src/ui.css":'a { mask: url("/mask.svg#icon") }',
+    "wrangler.jsonc":'{"main":"worker.js"}',
+    "worker.js":'import {readFileSync} from "node:fs"; const icon=readFileSync("art/worker.ico");',
+    "public/favicon.ico":"","public/touch.png":"","public/pwa/main.png":"","public/shortcut.svg":"",
+    "src/badge.svg":"","public/mask.svg":"","art/worker.ico":"",
+    "main.png":"","public/icon-512.png":"","public/apple-touch-icon.png":"","public/unused.ico":"",
+    "src/old.svg":"","public/old.webmanifest":'{"icons":[{"src":"/icon-512.png"}]}'
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unresolved,[]);
+  assert.deepEqual(g.candidates,["main.png","public/apple-touch-icon.png","public/icon-512.png","public/old.webmanifest","public/unused.ico","src/old.svg"]);
+  assert.deepEqual(g.used["public/shortcut.svg"].map(x=>x.file),["index.html","public/pwa/site.json","public/shortcut.svg"]);
+  assert.match(g.used["art/worker.ico"].at(-1).why,/readFileSync/);
+});
+
+test("literal loop reads preserve tuple pairs and warn on incomplete rows",()=>{
+  const f=fixture({
+    "package.json":'{"scripts":{"build":"node build.ts"}}',
+    "build.ts":'import {readFileSync} from "node:fs";\n'+
+      'for(const [name,ext] of [["a","png"],["b","ico"]] as const) readFileSync(`icons/${name}.${ext}`);\n'+
+      'for(const name of ["c",runtime]) readFileSync(`icons/${name}.svg`);\n'+
+      'for(const name of ["d"]) { const name=runtime; readFileSync(`icons/${name}.svg`); }',
+    "icons/a.png":"","icons/b.ico":"","icons/a.ico":"","icons/b.png":"","icons/c.svg":"","icons/d.svg":""
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.resolvedReads.map(x=>[x.target,x.loopLine]),[["icons/a.png",2],["icons/b.ico",2],["icons/c.svg",3]]);
+  assert.deepEqual(g.unresolved.map(x=>x.line),[3,4]);
+  assert.deepEqual(g.unusedSuspects,["icons/a.ico","icons/b.png","icons/d.svg"]);
+});
+
+test("generated Worker hints require a reachable exact output and preserve uncertainty",()=>{
+  const f=fixture({
+    "package.json":'{"scripts":{"build":"node build.js","test":"node check.js"}}',
+    "build.js":'import {writeFileSync} from "node:fs"; writeFileSync(".worker/index.mjs",body);',
+    "dead.js":'import {writeFileSync} from "node:fs"; writeFileSync(".worker/index.mjs",body);',
+    "check.js":'import(new URL("./.worker/index.mjs",import.meta.url).href); import(new URL("./other.mjs",import.meta.url).href);'
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unresolved.map(x=>x.possibleGenerators),[[{file:"build.js",line:1,target:".worker/index.mjs"}],undefined]);
+});
+
+test("arithmetic expansions keep nested commands and never run variable names",async()=>{
+  const {shellCommands}=await import("../src/shell.mjs");
+  assert.deepEqual(shellCommands('N=$((value | (bits & 2) + $(node count.js))) && node live.js'),
+    [["node","count.js"],["node","live.js"]]);
+});
+
+test("dynamic JSX icons warn and explicit exceptions stay scoped",()=>{
+  const f=fixture({
+    "index.html":'<script src="/app.tsx"></script>',
+    "app.tsx":'import "./ignored"; const a=<img src={icon}/>; const url="/used.svg"; const b=<img src={url}/>;',
+    "ignored.tsx":'// unused-check:ignore-file managed by platform\nconst b=<img src={other}/>;',
+    ".unused-check-ignore":"public/manual.ico\n","public/manual.ico":"","public/unknown.svg":"","public/used.svg":""
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unusedSuspects,["public/unknown.svg"]);
+  assert.deepEqual(g.suppressedUnknown.map(x=>x.file),["ignored.tsx"]);
+  assert.deepEqual(g.unresolved.map(x=>[x.file,x.expression]),[["app.tsx","{icon}"]]);
+});

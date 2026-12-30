@@ -4,6 +4,7 @@ import ts from "typescript";
 // with the row. No property access on runtime objects and no target execution.
 function value(node, env, paths, budget) {
   if (!node || --budget.left<0) return;
+  if (ts.isIdentifier(node) && env.has(paths.declaration(node))) return env.get(paths.declaration(node));
   const n=paths.unwrap(node);
   if (!n) return;
   if (ts.isStringLiteralLike(n)) return n.text;
@@ -33,7 +34,35 @@ function value(node, env, paths, budget) {
   }
 }
 
+function loopReads(loop,paths) {
+  const list=loop.initializer;
+  if (!ts.isVariableDeclarationList(list) || !(list.flags & ts.NodeFlags.Const) || list.declarations.length!==1) return [];
+  const binding=list.declarations[0];
+  let array=loop.expression;
+  while (ts.isAsExpression(array) || ts.isParenthesizedExpression(array)) array=array.expression;
+  if (!ts.isArrayLiteralExpression(array) || array.elements.length>128) return [];
+  const inputs=[];
+  for (const row of array.elements) {
+    const env=new Map();
+    if (ts.isIdentifier(binding.name)) {
+      if (ts.isSpreadElement(row)) return [];
+      if (ts.isStringLiteralLike(row)) env.set(binding,row.text);
+    } else if (ts.isArrayBindingPattern(binding.name) && ts.isArrayLiteralExpression(row)) {
+      if (row.elements.some(ts.isSpreadElement)) return [];
+      for (const [i,part] of binding.name.elements.entries()) {
+        if (ts.isOmittedExpression(part)) continue;
+        if (!ts.isIdentifier(part.name) || part.initializer || part.dotDotDotToken) return [];
+        const cell=row.elements[i];
+        if (cell && ts.isStringLiteralLike(cell)) env.set(part,cell.text);
+      }
+    } else return [];
+    inputs.push(env);
+  }
+  return scanReads(loop.statement,inputs,paths);
+}
+
 export function finiteReads(call,paths) {
+  if (ts.isForOfStatement(call)) return loopReads(call,paths);
   const access=call.expression, callback=call.arguments[0];
   if (!ts.isPropertyAccessExpression(access) || access.name.text!=="map" ||
       !ts.isArrayLiteralExpression(access.expression) || !callback || !ts.isArrowFunction(callback)) return [];
@@ -47,8 +76,12 @@ export function finiteReads(call,paths) {
       if (!ts.isPropertyAssignment(p) || !p.name.text || !ts.isStringLiteralLike(p.initializer)) return [];
       fields.set(p.name.text,p.initializer.text);
     }
-    inputs.push(fields);
+    inputs.push(new Map([[param,fields]]));
   }
+  return scanReads(callback.body,inputs,paths);
+}
+
+function scanReads(body,inputs,paths) {
   const reads=[];
   let remaining=50000;
   function scan(node,env,via) {
@@ -77,6 +110,6 @@ export function finiteReads(call,paths) {
     }
     ts.forEachChild(node,child=>scan(child,env,via));
   }
-  for (const row of inputs) scan(callback.body,new Map([[param,row]]));
+  for (const env of inputs) scan(body,env);
   return remaining<0?[]:reads;
 }
