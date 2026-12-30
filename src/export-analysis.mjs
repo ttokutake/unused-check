@@ -33,6 +33,12 @@ export function analyzeExports(root, graph) {
   for(const file of [...known].sort()){
     const sf=ts.createSourceFile(file,readFileSync(resolve(root,file),"utf8"),ts.ScriptTarget.Latest,true);
     const table=new Map();tables.set(file,table);
+    for(const binding of graph.runtimeBindings??[]){
+      if(binding.entry!==file)continue;
+      if(sf.statements.some(n=>ts.isClassDeclaration(n) && n.name?.text===binding.name &&
+          flag(n,ts.SyntaxKind.ExportKeyword) && !flag(n,ts.SyntaxKind.DefaultKeyword)))
+        uses.push([file,binding.name]);
+    }
     const loc=n=>sf.getLineAndCharacterOfPosition(n.getStart(sf)).line+1;
     function add(name,n,{typeOnly=false,link=null,local=null}={}){
       const value={file,name,line:loc(n),typeOnly,link,local};
