@@ -58,7 +58,13 @@ export function analyzeImports(root, graph) {
         }
       }
       if(spec.startsWith(".")||spec.startsWith("/")||spec.startsWith("#")){
-        if(!resolved&&!asset.test(spec))unresolved.push({file,line,specifier:spec});
+        // Vite leaves explicitly annotated public URLs for the browser. Keep
+        // untracked targets in the asset graph, not as a second TS failure.
+        const runtimeUrl=spec.startsWith("/") && ts.isCallExpression(node) &&
+          node.expression.kind===ts.SyntaxKind.ImportKeyword &&
+          graph.unresolved?.some(u=>u.file===file && u.line===line && u.target===spec) &&
+          /\/\*\s*@vite-ignore\s*\*\//.test(sf.text.slice(node.arguments[0].getFullStart(),node.arguments[0].getStart(sf)));
+        if(!resolved&&!asset.test(spec)&&!runtimeUrl)unresolved.push({file,line,specifier:spec});
         return;
       }
       const p=pkgName(spec);
@@ -82,7 +88,9 @@ export function analyzeImports(root, graph) {
         (ts.isPropertyAccessExpression(n.expression)&&n.expression.name.text==="resolve"&&
           (n.expression.expression.getText(sf)==="require"||
           (ts.isCallExpression(n.expression.expression)&&n.expression.expression.expression.getText(sf)==="createRequire"))))){
-        const spec=str(n.arguments[0]);if(spec!==null)add(spec,n,false,ts.isPropertyAccessExpression(n.expression)?"module resolution":undefined);else unknown.push({file,reason:"dynamic module specifier"});
+        const spec=str(paths.unwrap(n.arguments[0]));
+        if(spec!==null)add(spec,n,false,ts.isPropertyAccessExpression(n.expression)?"module resolution":undefined);
+        else unknown.push({file,reason:"dynamic module specifier"});
       }
       ts.forEachChild(n,visit);
     }

@@ -88,3 +88,21 @@ test("Knip comparison includes local-only exports, dev dependencies and child pr
   assert.deepEqual(names("binaries"),["missing-tool"]);
   assert.deepEqual(ours.dependencies.unlistedBinaryCandidates.map(x=>x.binary),names("binaries"));
 });
+
+test("Knip comparison covers enum members directly imported through a workspace",()=>{
+  const {knip,ours}=compare({
+    "package.json":JSON.stringify({name:"workspace-root",private:true,workspaces:["packages/*"],
+      scripts:{start:"node main.ts"},dependencies:{colors:"workspace:*"}}),
+    "pnpm-workspace.yaml":"packages:\n  - packages/*\n",
+    "knip.json":JSON.stringify({workspaces:{".":{entry:["main.ts"],project:["main.ts"]},
+      "packages/*":{entry:["index.ts"],project:["**/*.ts"]}}}),
+    "main.ts":'import {paint} from "colors"; paint();',
+    "packages/colors/package.json":JSON.stringify({name:"colors",private:true,exports:"./index.ts"}),
+    "packages/colors/index.ts":'import {Color} from "./color"; export function paint(){return Color.Red}',
+    "packages/colors/color.ts":'export enum Color{Red,Blue} export const dead=42;'
+  });
+  assert.deepEqual(ours.members.enumMembers.map(x=>x.name),["Blue"]);
+  assert.deepEqual(ours.exports.unusedExports.map(x=>x.name),["dead"]);
+  assert.deepEqual(knip.issues.flatMap(i=>i.exports.map(x=>x.name)),["dead"]);
+  assert.deepEqual(knip.issues.flatMap(i=>i.enumMembers.map(x=>x.name)),["Blue"]);
+});

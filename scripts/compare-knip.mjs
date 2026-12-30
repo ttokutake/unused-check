@@ -6,6 +6,7 @@ import { analyze } from "../src/graph.mjs";
 import { analyzeImports } from "../src/js-analysis.mjs";
 import { analyzeExports } from "../src/export-analysis.mjs";
 import { analyzeDependencies } from "../src/dependency-analysis.mjs";
+import { analyzeMembers } from "../src/member-analysis.mjs";
 function bin() {
   let p=dirname(fileURLToPath(import.meta.resolve("knip")));
   while(true){
@@ -21,4 +22,4 @@ const reference=spawnSync(process.execPath,args,{cwd:root,encoding:"utf8"});
 if(reference.status!==0&&reference.status!==1)throw Error("Knip reference failed: "+reference.stderr);
 const current=analyze(root);
 const modules=analyzeImports(root,current);
-console.log(JSON.stringify({knip:JSON.parse(reference.stdout),ours:{assets:current,modules,exports:analyzeExports(root,current),dependencies:analyzeDependencies(root,current,modules)}},null,2));
+console.log(JSON.stringify({knip:JSON.parse(reference.stdout),ours:{assets:current,modules,members:analyzeMembers(root,current),exports:analyzeExports(root,current),dependencies:analyzeDependencies(root,current,modules)}},null,2));
