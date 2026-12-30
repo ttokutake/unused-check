@@ -7,6 +7,8 @@ import postcss from "postcss";
 import valueParser from "postcss-value-parser";
 import { parse as yaml } from "yaml";
 import picomatch from "picomatch";
+import {viteConfig,aliasTarget} from "./vite.mjs";
+import {staticPaths} from "./static-paths.mjs";
 import {createProjectModel} from "./project-model.mjs";
 
 const slash = p => p.replaceAll("\\", "/");
@@ -19,7 +21,7 @@ export function trackedFiles(root) {
   return execFileSync("git", ["-C", root, "ls-files", "-z", "--cached"], {encoding:"utf8"}).split("\0").filter(Boolean);
 }
 export function analyze(root, {
-  tracked = trackedFiles(root), entries = [], keep = {}, publicDir = "public",
+  tracked = trackedFiles(root), entries = [], keep = {}, publicDir,
   githubActions = "auto", cloudflare = "auto",
 } = {}) {
   const canonicalRoot = realpathSync(root);
@@ -39,9 +41,20 @@ export function analyze(root, {
   }
   const text = file => readFileSync(resolve(canonicalRoot,file),"utf8");
   const model=createProjectModel(files,text);
+  const vite=viteConfig(files,text,unknown);
+  publicDir ??= vite.publicDir ?? "public";
+  const resolvedReads=[], optionalReads=[];
   const localModules=Object.create(null);
   function localImport(from,specifier,why) {
-    const resolved=model.resolveModule(from,specifier);
+    const target=aliasTarget(vite.aliases,specifier.split(/[?#]/)[0]);
+    const resolved=target ? model.resolveModule("index.html","./"+target) : model.resolveModule(from,specifier);
+    if(target) {
+      why+=" via Vite alias "+specifier;
+      if(!resolved.length){
+        (localModules[from]??=Object.create(null))[specifier]=[];
+        unknown.push({file:from,reason:"missing Vite alias target",expression:specifier,target});
+      }
+    }
     if(resolved.length){
       (localModules[from]??=Object.create(null))[specifier]=[...new Set(resolved)];
       for(const to of resolved)ref(from,to,why);
@@ -64,10 +77,30 @@ export function analyze(root, {
     if(/\$\{\{|\$\{|\$[\w{]/.test(specifier)) { unknown.push({file:from,reason:"dynamic reference",expression:specifier}); return; }
     let raw=specifier.split(/[?#]/)[0]; if(!raw) return;
     try {raw=decodeURIComponent(raw);} catch {unknown.push({file:from,reason:"invalid URL encoding"});return;}
+    if(reason.startsWith("CSS ")) {
+      const target=aliasTarget(vite.aliases,raw);
+      if(target) {
+        if(files.has(target))ref(from,target,reason+" via Vite alias "+raw);
+        else unknown.push({file:from,reason:"missing Vite alias target",expression:raw,target});
+        return;
+      }
+    }
     const normalized=raw.startsWith("/")?posix.normalize(raw.slice(1)):posix.normalize(posix.join(based||posix.dirname(from),raw));
     if(normalized.startsWith("../")||normalized==="..") return;
     const variants=new Set([normalized]);
-    if(raw.startsWith("/")) variants.add(posix.join(publicDir,normalized));
+    if(raw.startsWith("/") && publicDir && publicDir===vite.publicDir) {
+      for(const {source,line} of vite.copies??[]){
+        const target=posix.join(source,normalized);
+        if(files.has(target)){
+          ref(from,target,reason+" via "+vite.file+":"+line+" copy to "+publicDir);
+          return;
+        }
+      }
+    }
+    if(raw.startsWith("/") && publicDir && files.has(posix.join(publicDir,normalized))) {
+      ref(from,posix.join(publicDir,normalized),reason+" via publicDir "+publicDir);
+      return;
+    }
     if(based==="." || !raw.startsWith(".")) variants.add(posix.normalize(raw));
     for(const v of [...variants]) for(const suffix of ext) {variants.add(v+suffix);variants.add(posix.join(v,"index"+suffix));}
     for(const v of variants) if(files.has(v)) ref(from,v,reason);
@@ -75,7 +108,7 @@ export function analyze(root, {
   }
   function glob(from, pattern, reason) {
     if(typeof pattern!=="string" || pattern.startsWith("!"))return;
-    const resolved=pattern.startsWith("/")?pattern.slice(1):fromProject(from,pattern);
+    const resolved=aliasTarget(vite.aliases,pattern)??(pattern.startsWith("/")?pattern.slice(1):fromProject(from,pattern));
     if(resolved.startsWith("../")) return;
     try {const matches=picomatch(resolved,{dot:true});for(const f of files)if(matches(f))ref(from,f,reason);}catch {unknown.push({file:from,reason:"unresolved glob",expression:pattern});}
   }
@@ -106,11 +139,13 @@ export function analyze(root, {
   }
   function js(from, source) {
     const sf=ts.createSourceFile(from,source,ts.ScriptTarget.Latest,true);
+    const paths=staticPaths(sf);
     for(const range of ts.getLeadingCommentRanges(source,0)??[]) {
       const raw=source.slice(range.pos,range.end);
       ignoreComment(from,raw.startsWith("//")?raw.slice(2):raw.slice(2,-2));
     }
     function visit(n) {
+      if(from===vite.file && vite.declarations.has(n.getStart(sf)))return;
       if((ts.isImportDeclaration(n)||ts.isExportDeclaration(n))&&n.moduleSpecifier) {
         const v=literal(n.moduleSpecifier);if(v!==null)localImport(from,v,"module import");
       }
@@ -118,7 +153,18 @@ export function analyze(root, {
         const name=n.expression.getText(sf);
         const args=n.arguments??[];
         const first=args[0], val=first?literal(first):null;
-        if(name==="writeFileSync" && val && args[1] && ts.isTemplateExpression(args[1])) {
+        const read=name==="readFileSync"||name==="readFile";
+        const path=read && first ? paths.path(first) : undefined;
+        const location=()=>({file:from,line:sf.getLineAndCharacterOfPosition(n.getStart(sf)).line+1,
+          expression:first.getText(sf).slice(0,120)});
+        if(path && !/^(?:\/|[A-Za-z]:|\\)/.test(path)){
+          const target=posix.normalize(path);
+          if(files.has(target)){
+            resolvedReads.push({...location(),target});
+            ref(from,target,name+" at "+from+":"+location().line);
+          }else if(paths.guardedRead(n)) optionalReads.push({...location(),target});
+          else if(val===null)unknown.push({...location(),reason:"untracked read target",target});
+        } else if(name==="writeFileSync" && val && args[1] && ts.isTemplateExpression(args[1])) {
           // A generated JS entry with a static import in its template head. Never execute the build script.
           const generated=ts.createSourceFile(val,args[1].head.text,ts.ScriptTarget.Latest,true);
           for(const stmt of generated.statements) if(ts.isImportDeclaration(stmt)&&literal(stmt.moduleSpecifier)?.startsWith("."))
@@ -130,7 +176,9 @@ export function analyze(root, {
         } else if(["import","require","fetch","URL","readFileSync","readFile","copyFileSync","cpSync","resolve","join","path.join","path.resolve"].includes(name)&&first){
           if(val!==null) {if(name==="import"||name==="require")localImport(from,val,name);else if(val.startsWith(".")|| val.startsWith("/")||media.test(val))resolveRef(from,val,name,{based:["readFileSync","readFile","copyFileSync","cpSync","resolve","join","path.join","path.resolve"].includes(name)?".":"",directory:name==="cpSync"});}
           else if(["import","require","URL","readFileSync","readFile","copyFileSync","cpSync"].includes(name)){
-            const detail={file:from,reason:"dynamic "+name,expression:first.getText(sf).slice(0,120)};
+            const detail={...location(),reason:"dynamic "+name};
+            const sourceNode=paths.unwrap(first);
+            if(sourceNode && sourceNode!==first)detail.initializer=sourceNode.getText(sf).slice(0,120);
             if(ts.isTemplateExpression(first)){
               const head=first.head.text,tail=first.templateSpans.at(-1)?.literal.text??"";
               if(head&& !/^(?:[\w+.-]+:|\/\/|#)/.test(head)){
@@ -230,7 +278,7 @@ export function analyze(root, {
   for(const f of files)if(/^(?:index\.html|vite\.config\.[cm]?[jt]s|README\.md|\.gitignore|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig(?:\.[\w-]+)?\.json|knip\.[\w]+|renovate\.jsonc?|biome\.jsonc?)$/.test(f))rootFile(f,"standard project entry");
   for(const f of files){
     if(/(?:^|\/)(?:\.gitattributes|\.gitignore|\.node-version|\.npmrc|LICENSE(?:\.[^/]+)?|NOTICE(?:\.[^/]+)?)$/.test(f))rootFile(f,"standard project metadata");
-    if(cloudflare!==false&&[posix.join(publicDir,"_headers"),posix.join(publicDir,"_redirects")].includes(f))rootFile(f,"Cloudflare static asset metadata");
+    if(cloudflare!==false&&publicDir&&[posix.join(publicDir,"_headers"),posix.join(publicDir,"_redirects")].includes(f))rootFile(f,"Cloudflare static asset metadata");
   }
   for(const f of entries)rootFile(f,"explicit entry");
   if(files.has(".unused-check-ignore")) {
@@ -309,5 +357,13 @@ export function analyze(root, {
   // Unknown dynamic references affect confidence, but do not suppress unused reports.
   // Never remove files; both arrays are candidates for manual review.
   const possibleDynamicReferences=Object.fromEntries(candidates.map(file=>[file,reachableUnknown.filter(u=>u.possibleFiles?.includes(file)).map(({file,reason,expression})=>({file,reason,expression}))]).filter(([,matches])=>matches.length));
-  return {used:Object.fromEntries(used), localModules, possibleDynamicReferences, candidates:reachableUnknown.length?[]:candidates, uncertain:reachableUnknown.length?candidates:[], unusedSuspects:candidates, unresolved:reachableUnknown, suppressedUnknown, diagnostics, manual:Object.fromEntries(manual), ignored:Object.fromEntries(ignored)};
+  for(const item of reachableUnknown)if(used.has(item.file))item.trace=used.get(item.file);
+  return {
+    optionalReads:optionalReads.filter(r=>used.has(r.file)),
+    resolvedReads:resolvedReads.filter(r=>used.has(r.file)),
+    used:Object.fromEntries(used), localModules, possibleDynamicReferences,
+    candidates:reachableUnknown.length?[]:candidates, uncertain:reachableUnknown.length?candidates:[],
+    unusedSuspects:candidates, unresolved:reachableUnknown, suppressedUnknown, diagnostics,
+    manual:Object.fromEntries(manual), ignored:Object.fromEntries(ignored)
+  };
 }

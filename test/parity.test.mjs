@@ -25,3 +25,32 @@ test("independent checker agrees with Knip for core unused file/export/dependenc
     assert.deepEqual(ours.dependencies.unusedDependencyCandidates.filter(x=>x.group==="dependencies").map(x=>[x.file,x.name].join(":")).sort(),flatten("dependencies"));
   }finally{rmSync(root,{recursive:true,force:true});}
 });
+
+test("Vite alias and equivalent Knip paths agree on live and orphan modules",()=>{
+  const root=mkdtempSync(join(tmpdir(),"unused-check-vite-"));
+  try {
+    const files={
+      "package.json":JSON.stringify({name:"alias-fixture",private:true,type:"module",scripts:{start:"node src/main.js"}}),
+      "knip.json":JSON.stringify({entry:["src/main.js"],project:["src/**/*.js"],paths:{"@/*":["./src/*"]}}),
+      "vite.config.js":'import path from "node:path"; export default {resolve:{alias:{"@":path.resolve("src")}},publicDir:"static"};',
+      "src/main.js":'import {live} from "@/lib.js"; console.log(live);',
+      "src/lib.js":"export const live=1; export const unused=2;",
+      "src/orphan.js":"export const orphan=0;",
+      "index.html":'<img src="/live.png">',
+      "static/live.png":"", "static/orphan.png":""
+    };
+    for(const [name,value] of Object.entries(files)){
+      const path=join(root,name);
+      mkdirSync(dirname(path),{recursive:true});
+      writeFileSync(path,value);
+    }
+    execFileSync("git",["init","-q",root]);
+    execFileSync("git",["-C",root,"add","."]);
+    const comparator=fileURLToPath(new URL("../scripts/compare-knip.mjs",import.meta.url));
+    const {knip,ours}=JSON.parse(execFileSync(process.execPath,[comparator,root],{encoding:"utf8"}));
+    assert.deepEqual(knip.issues.filter(i=>i.files.length).map(i=>i.file),["src/orphan.js"]);
+    assert.deepEqual(ours.assets.unusedSuspects,["src/orphan.js","static/orphan.png"]);
+    assert.deepEqual(knip.issues.flatMap(i=>i.exports.map(e=>e.name)),["unused"]);
+    assert.deepEqual(ours.exports.unusedExports.map(e=>e.name),["unused"]);
+  } finally {rmSync(root,{recursive:true,force:true});}
+});

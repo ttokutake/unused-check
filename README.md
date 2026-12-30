@@ -15,7 +15,7 @@ A standalone, read-only, evidence-based static analyzer for pnpm + Vite reposito
 
 | Area | Current prototype | Required before replacement |
 | --- | --- | --- |
-| Unused files and assets | Reachability for common script, HTML, CSS, manifest, image/font references | Improve Vite aliases, publicDir discovery and dynamic patterns; every tracked regular file is a candidate |
+| Unused files and assets | Reachability for common script, HTML, CSS, manifest, image/font references | Support nested Vite roots, computed aliases and more dynamic patterns; every tracked regular file is a candidate |
 | Imports and dependencies | Observed imports, unused/unlisted candidates, recognized tool binaries, ambient types, catalog/workspace declarations | Full workspace resolution and root discovery, arbitrary plugin binaries, production/dev separation, package exports/subpaths |
 | Exports and members | Unused export/type candidates, named/default re-export graph, duplicate alias detection and semantic enum/namespace member analysis | Additional semantic reference, runtime consumer and public package API cases |
 | Cycles | Runtime import SCC prototype | Accurate type-only and runtime resolution |
@@ -30,3 +30,10 @@ Compare representative pnpm + Vite projects and synthetic fixtures read-only; ve
 `pnpm install --frozen-lockfile`, then `pnpm test`. From an inspected Git checkout run Node on this project's `src/cli.mjs` (the CLI reads the checkout's Git-tracked paths). The experimental output is not yet a production gate. `unusedSuspects` contains every currently unreferenced candidate regardless of unresolved references, with confidence details in `candidates` and `uncertain`. `--strict-assets` fails on all unused suspects and invalid ignore patterns; `--strict-dynamic` also fails on unsuppressed unresolved references.
 
 The package is private (not published to npm) while the initial compatibility checks mature. The reference comparison runs separately with pnpm test:parity; Knip is a development-only dependency. Tooling requirements and pinned versions are in package.json and the lockfile.
+
+## Reading file evidence
+
+- `assets.used[path]` traces a reachable file back to its entry. For a root Vite config, the analyzer reads static default exports and simple `defineConfig` callbacks without executing them. String aliases apply to imports, CSS URLs and positive globs. A custom `publicDir`, including `false`, overrides the default. An explicit analyzer setting takes precedence.
+- A recursive `cpSync` into the configured public directory can link an absolute URL to the tracked source. The trace names the config line. This describes a possible build path across modes. Files in the copied directory still need a consumer.
+- `assets.resolvedReads` records tracked targets identified from literals, local constants and simple Node path expressions, assuming the checkout root as the working directory. `assets.optionalReads` records untracked targets behind a matching `existsSync` conditional. This says nothing about whether an untracked file exists on disk.
+- `assets.unresolved` includes the reachable path and, for dynamic calls, the line and argument expression. Runtime inputs, generated names and paths passed across functions can remain unknown. Review `possibleDynamicReferences` before acting on any suspect. Regex aliases, arbitrary config functions and generated build trees are outside this analysis.
