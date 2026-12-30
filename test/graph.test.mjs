@@ -1,0 +1,336 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync,mkdirSync,writeFileSync,symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname,join } from "node:path";
+import { analyze } from "../src/graph.mjs";
+
+function fixture(files) {
+  const root=mkdtempSync(join(tmpdir(),"usage-fixture-"));
+  for(const [name,content] of Object.entries(files)){
+    const path=join(root,name);
+    mkdirSync(dirname(path),{recursive:true});writeFileSync(path,content);
+  }
+  return {root, tracked:Object.keys(files)};
+}
+test("not every public asset is a root; HTML/TS/CSS graph follows real references",()=>{
+  const f=fixture({
+    "package.json":"{}",
+    "index.html":'<script type="module" src="/src/main.ts"></script><link rel="icon" href="/favicon.ico"><link rel="manifest" href="/app.webmanifest">',
+    "src/main.ts":'import "./root.css";',
+    "src/root.css":'@import "./nested.css"; body { background: url("./bg.png?x=1"); }',
+    "src/nested.css":'@font-face {src:url("../public/fonts/a.woff2")}',
+    "src/bg.png":"image","public/favicon.ico":"icon","public/fonts/a.woff2":"font",
+    "public/app.webmanifest":'{"icons":[{"src":"/pwa.png"}]}',"public/pwa.png":"pwa",
+    "public/old.png":"old","src/unused.css":'@import "./loop.css";',"src/loop.css":'@import "./unused.css";'
+  });
+  const r=analyze(f.root,{tracked:f.tracked});
+  assert.equal(r.unresolved.length,0);
+  assert.deepEqual(r.candidates,["public/old.png","src/loop.css","src/unused.css"]);
+  assert.deepEqual(r.used["src/bg.png"].map(x=>x.file),["index.html","src/main.ts","src/root.css","src/bg.png"]);
+  assert.ok(r.used["public/fonts/a.woff2"]);assert.ok(r.used["public/pwa.png"]);
+});
+test("GitHub Actions workflow and Cloudflare adapters independent; workflow_call requires reachable caller",()=>{
+  const f=fixture({
+    "package.json":"{}",
+    ".github/workflows/ci.yml":"on: [push]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/check\n      - run: bash scripts/test.sh\n  reuse:\n    uses: ./.github/workflows/reuse.yml\n",
+    ".github/actions/check/action.yml":"runs:\n  using: composite\n  steps:\n    - run: node scripts/action.mjs\n      shell: bash\n",
+    ".github/workflows/reuse.yml":"on: workflow_call\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node scripts/reuse.mjs\n",
+    ".github/workflows/unused.yml":"on: workflow_call\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node scripts/dead.mjs\n",
+    "scripts/test.sh":"echo ok","scripts/action.mjs":"export {}","scripts/reuse.mjs":"export {}","scripts/dead.mjs":"export {}",
+    "wrangler.jsonc":'{// config\n"main":"server/worker.ts","assets":{"directory":"dist"}}',
+    "server/worker.ts":'import "./api";',"server/api.ts":"export {}",
+    "public/stale.svg":"<svg/>","scripts/manual.sh":"# unused-check:keep User manually runs this for recovery\necho ok"
+  });
+  const r=analyze(f.root,{tracked:f.tracked});
+  assert.ok(r.used["scripts/test.sh"]);assert.ok(r.used["scripts/action.mjs"]);assert.ok(r.used["scripts/reuse.mjs"]);
+  assert.ok(r.used["server/api.ts"]);assert.ok(r.used["scripts/manual.sh"]);
+  assert.ok(r.candidates.includes("scripts/dead.mjs"));assert.ok(r.candidates.includes("public/stale.svg"));
+  const disabled=analyze(f.root,{tracked:f.tracked,githubActions:false,cloudflare:false});
+  assert.ok(!disabled.used["scripts/test.sh"]);assert.ok(!disabled.used["server/worker.ts"]);assert.ok(disabled.used["scripts/manual.sh"]);
+});
+test("static Vite glob and srcset, block unused verdict on unknown dynamic local reference",()=>{
+  const f=fixture({"index.html":'<script type="module" src="/src/main.ts"></script><img srcset="/1x.png 1x, /2x.png 2x">',
+    "src/main.ts":'const images = import.meta.glob("./images/*.png"); const src = fetch("/api");',
+    "src/images/one.png":"1","src/images/two.png":"2","public/1x.png":"1","public/2x.png":"2","public/old.png":"old"});
+  let r=analyze(f.root,{tracked:f.tracked});assert.ok(r.used["src/images/one.png"]);assert.ok(r.used["public/2x.png"]);assert.deepEqual(r.candidates,["public/old.png"]);
+  writeFileSync(join(f.root,"src/main.ts"),'const url=someExpression; new URL(url, import.meta.url);');
+  r=analyze(f.root,{tracked:f.tracked});assert.equal(r.candidates.length,0);assert.ok(r.uncertain.includes("public/old.png"));assert.ok(r.unresolved.some(x=>x.reason==="dynamic URL"));
+});
+test("manual asset exception requires reason; symlinks and missing files are not followed",(t)=>{
+  const f=fixture({"index.html":"<html/>","public/manual.svg":"<svg/>","public/other.svg":"<svg/>"});
+  const external=fixture({"external.png":"synthetic outside file"});
+  let linked=true;
+  try{symlinkSync(join(external.root,"external.png"),join(f.root,"public/link.png"),"file");}catch(error){if(process.platform!=="win32"||!["EPERM","EACCES"].includes(error.code))throw error;linked=false;t.diagnostic("Symbolic-link creation unavailable on this Windows runner.");}
+  const r=analyze(f.root,{tracked:[...f.tracked,"public/link.png"],keep:{"public/manual.svg":"Linked from an external service","public/other.svg":"","absent.png":"bad"}});
+  assert.ok(r.used["public/manual.svg"]);assert.equal(r.diagnostics.length,2);assert.equal(r.candidates.length,0);assert.ok(r.unresolved.some(x=>x.file==="public/link.png"));
+  if(linked)assert.ok(r.unresolved.some(x=>x.reason==="symlink or path outside repository"));
+});
+test("unused CSS importing images must not mark them used",()=>{
+  const f=fixture({"index.html":"<html/>","src/dead.css":'body{background:url("dead.png")}',"src/dead.png":"dead"});
+  assert.deepEqual(analyze(f.root,{tracked:f.tracked}).candidates,["src/dead.css","src/dead.png"]);
+});
+test("independent source import analysis reports imported package candidates and runtime cycles",async()=>{
+  const { analyzeImports }=await import("../src/js-analysis.mjs");
+  const f=fixture({
+    "package.json":'{"name":"fixture","dependencies":{"known":"1.0.0"}}',
+    "index.html":'<script type="module" src="/src/a.ts"></script>',
+    "src/a.ts":'import "./b"; import "known"; import "missing/pkg"; import "./missing"; import "node:fs";',
+    "src/b.ts":'import "./a";',
+    "src/c.ts":'import "not-reachable";',
+  });
+  const g=analyze(f.root,{tracked:f.tracked});const r=analyzeImports(f.root,g);
+  assert.ok(r.observedDependencies.known);assert.equal(r.unlistedImportCandidates[0].dependency,"missing");
+  assert.equal(r.unresolvedImportCandidates[0].specifier,"./missing");
+  assert.deepEqual(r.runtimeCycles,[["src/a.ts","src/b.ts"]]);
+  assert.ok(!r.observedDependencies["not-reachable"]);
+});
+test("scoped Vitest does not hide unused scripts; permissioned CI command is a real root",()=>{
+  const f=fixture({
+    "package.json":'{"scripts":{"test":"vitest run src"}}',
+    "index.html":"<html/>",
+    "src/core.test.ts":"export {}",
+    "infra/access/audit.test.mjs":"export {}",
+    "infra/access/obsolete.test.mjs":"export {}",
+    ".github/workflows/ci.yml":'on: [push]\njobs:\n  verify:\n    steps:\n      - run: node --permission --allow-fs-read="$PWD/infra/access" infra/access/audit.test.mjs\n'
+  });
+  const r=analyze(f.root,{tracked:f.tracked});
+  assert.ok(r.used["src/core.test.ts"]);
+  assert.equal(r.used["infra/access/audit.test.mjs"][0].file,".github/workflows/ci.yml");
+  assert.ok(r.candidates.includes("infra/access/obsolete.test.mjs"));
+});
+test("Vitest unscoped run and coverage flags include tests; multiple filters do not lose server tests",()=>{
+  const f=fixture({"package.json":'{"scripts":{"test":"vitest run","coverage":"vitest run --coverage"}}',"src/a.test.ts":"export {}","server/b.test.ts":"export {}"});
+  let r=analyze(f.root,{tracked:f.tracked});
+  assert.ok(r.used["src/a.test.ts"]);assert.ok(r.used["server/b.test.ts"]);
+  writeFileSync(join(f.root,"package.json"),'{"scripts":{"test":"vitest run src server","coverage":"vitest run src server --coverage"}}');
+  r=analyze(f.root,{tracked:f.tracked});assert.ok(r.used["src/a.test.ts"]);assert.ok(r.used["server/b.test.ts"]);
+});
+test("dynamic references do not hide suspects; ignore file and comments suppress only explicit files",()=>{
+  const f=fixture({
+    "index.html":'<script type="module" src="/src/main.ts"></script>',
+    "src/main.ts":'new URL(dynamicPath, import.meta.url)',
+    "src/manual.ts":'// unused-check:ignore-file external entry point\nimport "./manual.css";',
+    "src/manual.css":'body { background:url("./manual.png"); }',
+    "src/manual.png":"image",
+    "src/ignored.css":'/* unused-check:ignore externally loaded */ body {}',
+    "public/dynamic.png":"image",
+    "public/externally-linked/a.svg":"image",
+    "public/externally-linked/b.svg":"image",
+    "src/ordinary.ts":'const text = "// unused-check:ignore-file not an actual comment";',
+    ".unused-check-ignore":"# External integration assets\npublic/externally-linked/*.svg\n"
+  });
+  const r=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(r.unusedSuspects,["public/dynamic.png","src/ordinary.ts"]);
+  assert.deepEqual(r.uncertain,r.unusedSuspects);
+  assert.deepEqual(Object.keys(r.ignored).sort(),["public/externally-linked/a.svg","public/externally-linked/b.svg","src/ignored.css","src/manual.ts"]);
+  assert.ok(r.used["src/manual.png"]);
+  assert.equal(r.diagnostics.length,0);
+});
+test("ignore patterns are repository-relative and stale patterns are reported",()=>{
+  const f=fixture({"index.html":"<html/>","public/a.png":"a",".unused-check-ignore":"../outside\n/missing\n!public/a.png\npublic/gone.png\n"});
+  const r=analyze(f.root,{tracked:f.tracked});
+  assert.equal(r.diagnostics.length,4);
+  assert.deepEqual(r.unusedSuspects,["public/a.png"]);
+});
+test("file ignore suppresses its own unknown reference without hiding separate suspect",()=>{
+  const f=fixture({"index.html":'<script type="module" src="/src/main.ts"></script>',"src/main.ts":"// unused-check:ignore-file externally determined path\nnew URL(variable,import.meta.url);","public/stale.png":"stale"});
+  const r=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(r.unusedSuspects,["public/stale.png"]);
+  assert.equal(r.unresolved.length,0);
+  assert.equal(r.suppressedUnknown.length,1);
+});
+test("CLI strict mode reports unreferenced suspects despite dynamic expressions and accepts explicit ignore",async()=>{
+  const {execFileSync,spawnSync}=await import("node:child_process");
+  const {fileURLToPath}=await import("node:url");
+  const f=fixture({"index.html":'<script type="module" src="/src/main.ts"></script>',"src/main.ts":"new URL(variable,import.meta.url);","public/possible.png":"possible",".unused-check-ignore":"# external assets\n"});
+  execFileSync("git",["init","-q",f.root]);execFileSync("git",["-C",f.root,"add","."]);
+  const cli=fileURLToPath(new URL("../src/cli.mjs",import.meta.url));
+  const run=(...args)=>spawnSync(process.execPath,[cli,...args],{cwd:f.root,encoding:"utf8"});
+  let r=run("--strict-assets");
+  assert.equal(r.status,1);assert.deepEqual(JSON.parse(r.stdout).assets.unusedSuspects,["public/possible.png"]);
+  writeFileSync(join(f.root,".unused-check-ignore"),"public/possible.png\n");
+  r=run("--strict-assets");assert.equal(r.status,0);assert.ok(JSON.parse(r.stdout).assets.ignored["public/possible.png"]);
+  assert.equal(run("--strict-dynamic").status,1);
+});
+test("independent export/type checks follow aliases and barrel re-exports",async()=>{
+  const {analyzeExports}=await import("../src/export-analysis.mjs");
+  const f=fixture({
+    "index.html":'<script type="module" src="/src/main.ts"></script>',
+    "src/main.ts":'import {live, UsedType} from "./barrel"; import other from "./module"; console.log(live,other);',
+    "src/barrel.ts":'export {keep as live, type UsedType, type DeadType} from "./module"; export * from "./extra";',
+    "src/module.ts":'export const keep=1; export const orphan=2; export default function(){return 3}; export interface UsedType{x:number}; export type DeadType=number;',
+    "src/extra.ts":'export const extra=1;',
+  });
+  const r=analyzeExports(f.root,analyze(f.root,{tracked:f.tracked}));
+  assert.ok(r.unusedExports.some(x=>x.name==="orphan"));
+  assert.ok(r.unusedExports.some(x=>x.name==="extra"));
+  assert.ok(r.unusedTypes.some(x=>x.name==="DeadType"));
+  assert.ok(!r.unusedExports.some(x=>x.name==="keep"||x.name==="live"||x.name==="default"));
+  assert.ok(!r.unusedTypes.some(x=>x.name==="UsedType"));
+});
+test("unknown namespace consumption preserves exports, alias duplication reported",async()=>{
+  const {analyzeExports}=await import("../src/export-analysis.mjs");
+  const f=fixture({"index.html":'<script type="module" src="/src/main.ts"></script>',
+    "src/main.ts":'import * as ns from "./module"; console.log(ns[key]);',
+    "src/module.ts":'export const live=1; export {live as other}; export type Foo=number;'});
+  const r=analyzeExports(f.root,analyze(f.root,{tracked:f.tracked}));
+  assert.equal(r.unusedExports.length,0);assert.equal(r.unusedTypes.length,0);
+  assert.deepEqual(r.sameSymbolAliases[0].names,["live","other"]);
+});
+test("dependency checker distinguishes imports, tool commands, coverage, ambient types and unused dependencies",async()=>{
+  const {analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const {analyzeImports}=await import("../src/js-analysis.mjs");
+  const f=fixture({
+    "package.json":JSON.stringify({name:"test",scripts:{test:"vitest run --coverage",build:"vite build && tsc --noEmit"},dependencies:{lodash:"1",unused:"1"},devDependencies:{vitest:"1",vite:"1",typescript:"1","@types/node":"1","@vitest/coverage-v8":"1",unusedDev:"1"}}),
+    "index.html":'<script type="module" src="/src/main.ts"></script>',
+    "src/main.ts":'import "lodash"; import "missing";',
+    "tsconfig.json":'{"compilerOptions":{"types":["node"]}}'
+  });
+  const g=analyze(f.root,{tracked:f.tracked}),r=analyzeDependencies(f.root,g,analyzeImports(f.root,g));
+  assert.deepEqual(r.unusedDependencyCandidates.map(x=>x.name).sort(),["unused","unusedDev"]);
+  assert.ok(r.unlistedDependencies.some(x=>x.name==="missing"));
+  assert.ok(r.usedDependencies.some(x=>x.name==="typescript"));
+  assert.ok(r.usedDependencies.some(x=>x.name==="@types/node"));
+  assert.ok(r.usedDependencies.some(x=>x.name==="@vitest/coverage-v8"));
+});
+test("pnpm named/default catalogs and workspace declarations are validated",async()=>{
+  const {analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const f=fixture({
+    "package.json":JSON.stringify({name:"root",dependencies:{a:"catalog:",b:"catalog:build",c:"catalog:",child:"workspace:*",missing:"workspace:*"}}),
+    "pnpm-workspace.yaml":"packages:\n  - packages/*\ncatalog:\n  a: 1.0.0\ncatalogs:\n  build:\n    b: 2.0.0\n",
+    "packages/child/package.json":'{"name":"child"}'
+  });
+  const g=analyze(f.root,{tracked:f.tracked}),r=analyzeDependencies(f.root,g,{observedDependencies:{}});
+  assert.deepEqual(r.catalogIssues.map(x=>x.name).sort(),["c","missing"]);
+  assert.ok(r.workspaceMembers.some(x=>x.name==="child"));
+});
+test("package resolvers and framework runtime specifiers are not false unlisted dependencies",async()=>{
+  const {analyzeImports}=await import("../src/js-analysis.mjs");
+  const {analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const f=fixture({
+    "package.json":JSON.stringify({name:"fixture",dependencies:{"pdfjs-dist":"1",react:"1"},devDependencies:{"@types/react":"1",wrangler:"1"}}),
+    "index.html":'<script type="module" src="/src/main.ts"></script>',
+    "src/main.ts":'import {createRequire} from "node:module"; import "react"; import "cloudflare:workers"; createRequire(import.meta.url).resolve("pdfjs-dist/package.json");',
+    ".github/workflows/ci.yml":'on: push\njobs:\n  build:\n    steps:\n      - run: >-\n          "$RUNNER_TEMP/cli/node_modules/.bin/wrangler" deploy\n'
+  });
+  const g=analyze(f.root,{tracked:f.tracked}),i=analyzeImports(f.root,g),d=analyzeDependencies(f.root,g,i);
+  assert.ok(i.observedDependencies["pdfjs-dist"]);assert.ok(!i.observedDependencies["cloudflare:workers"]);
+  assert.deepEqual(d.unusedDependencyCandidates,[]);
+});
+test("all tracked file extensions are candidates; manual documented commands and tsconfig declarations retain evidence",()=>{
+  const f=fixture({
+    "package.json":'{"scripts":{"typecheck":"tsc -p server","test:model":"quint run tests/model.qnt"}}',
+    "README.md":"Run `node --test scripts/manual.test.mjs`.\n\n```sh\npython3 scripts/prepare.py\n```",
+    "server/tsconfig.json":'{"include":["*.ts"]}',
+    "server/api.d.ts":"declare const api:string;",
+    "server/dead.ts":"export {}",
+    "scripts/manual.test.mjs":"export {}",
+    "scripts/prepare.py":"print('ok')",
+    "tests/model.qnt":"module m {}",
+    ".gitattributes":"* text=auto",
+    "public/artifact.unknown":"not referenced"
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.ok(g.used["scripts/manual.test.mjs"]);assert.ok(g.used["scripts/prepare.py"]);assert.ok(g.used["tests/model.qnt"]);
+  assert.ok(g.used["server/tsconfig.json"]);assert.ok(g.used["server/api.d.ts"]);assert.ok(g.used[".gitattributes"]);
+  assert.deepEqual(g.unusedSuspects,["public/artifact.unknown","server/dead.ts"]);
+});
+test("dynamic template path evidence is attached without suppressing possible unused assets",()=>{
+  const f=fixture({"package.json":'{"scripts":{"seed":"node scripts/seed.mjs"}}',
+    "scripts/seed.mjs":'readFileSync(`tests/fixtures/${name}.jpg`);',
+    "tests/fixtures/a.jpg":"image","public/unrelated.png":"image"});
+  const r=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(r.unusedSuspects,["public/unrelated.png","tests/fixtures/a.jpg"]);
+  assert.ok(r.possibleDynamicReferences["tests/fixtures/a.jpg"].some(x=>x.file==="scripts/seed.mjs"));
+  assert.ok(!r.possibleDynamicReferences["public/unrelated.png"]);
+});
+test("tool configuration default export is consumed; dynamic runtime class names remain visible with evidence",async()=>{
+  const {analyzeExports}=await import("../src/export-analysis.mjs");
+  const f=fixture({
+    "package.json":'{"scripts":{"test":"playwright test"}}',
+    "playwright.config.ts":"export default {}; export const spare=1;",
+    "e2e/example.spec.ts":'import "./worker"; const binding={className:"Ledger"};',
+    "e2e/worker.ts":"export class Ledger {}"
+  });
+  const r=analyzeExports(f.root,analyze(f.root,{tracked:f.tracked}));
+  assert.ok(!r.unusedExports.some(x=>x.name==="default"));assert.ok(r.unusedExports.some(x=>x.name==="spare"));
+  assert.ok(r.unusedExports.find(x=>x.name==="Ledger")?.possibleRuntimeConsumers?.length);
+});
+test("namespace property and type member accesses do not hide unused exports",async()=>{
+  const {analyzeExports}=await import("../src/export-analysis.mjs");
+  const f=fixture({"index.html":'<script type="module" src="/src/main.ts"></script>',
+    "src/main.ts":'import * as lib from "./lib"; const value: lib.Foo=lib.live; console.log(lib["other"],value);',
+    "src/lib.ts":"export const live=1; export const other=2; export const dead=3; export type Foo=number; export type Unused=number;"});
+  const r=analyzeExports(f.root,analyze(f.root,{tracked:f.tracked}));
+  assert.deepEqual(r.unusedExports.map(x=>x.name),["dead"]);
+  assert.deepEqual(r.unusedTypes.map(x=>x.name),["Unused"]);
+});
+test("pnpm workspace entry exports, subpaths and tsconfig aliases resolve to local tracked files",async()=>{
+  const {analyzeImports}=await import("../src/js-analysis.mjs");
+  const f=fixture({
+    "package.json":'{"name":"root","dependencies":{"@local/ui":"workspace:*"}}',
+    "pnpm-workspace.yaml":"packages:\n  - packages/*\n",
+    "index.html":'<script type="module" src="/src/main.ts"></script>',
+    "tsconfig.json":'{"compilerOptions":{"baseUrl":".","paths":{"@app/*":["src/*"]}}}',
+    "src/main.ts":'import {value} from "@app/util"; import {widget} from "@local/ui/widget";',
+    "src/util.ts":'export const value=1;',
+    "packages/ui/package.json":'{"name":"@local/ui","exports":{"./widget":"./src/widget.ts"}}',
+    "packages/ui/src/widget.ts":'export const widget=1;',
+    "packages/ui/src/dead.ts":'export const dead=1;',
+  });
+  const g=analyze(f.root,{tracked:f.tracked}),i=analyzeImports(f.root,g);
+  assert.ok(g.used["src/util.ts"]);assert.ok(g.used["packages/ui/src/widget.ts"]);
+  assert.ok(g.unusedSuspects.includes("packages/ui/src/dead.ts"));
+  assert.deepEqual(i.unlistedImportCandidates,[]);
+});
+test("local workspace imports count declared dependency consumption and package-level external dependencies",async()=>{
+  const {analyzeImports}=await import("../src/js-analysis.mjs"),{analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const f=fixture({
+    "package.json":'{"name":"root","dependencies":{"child":"workspace:*"}}',
+    "pnpm-workspace.yaml":"packages:\n  - packages/*\n",
+    "index.html":'<script type="module" src="/src/main.ts"></script>',
+    "src/main.ts":'import {x} from "child";',
+    "packages/child/package.json":'{"name":"child","main":"./src/main.ts","dependencies":{"external":"1"}}',
+    "packages/child/src/main.ts":'import "external"; export const x=1;',
+  });
+  const g=analyze(f.root,{tracked:f.tracked}),i=analyzeImports(f.root,g),d=analyzeDependencies(f.root,g,i);
+  assert.deepEqual(i.unlistedImportCandidates,[]);assert.deepEqual(d.unusedDependencyCandidates,[]);
+  assert.ok(d.usedDependencies.some(x=>x.name==="child"));
+});
+test("semantic enum and namespace members detect unused members across imported aliases",async()=>{
+  const {analyzeMembers}=await import("../src/member-analysis.mjs");
+  const f=fixture({
+    "index.html":'<script type="module" src="/src/main.ts"></script>',
+    "src/main.ts":'import {Colors as C, Helpers} from "./lib"; console.log(C.Red,Helpers.used());',
+    "src/lib.ts":'export enum Colors {Red,Blue} export namespace Helpers {export function used(){return 1;} export function dead(){return 2;}}'
+  });
+  const g=analyze(f.root,{tracked:f.tracked}),r=analyzeMembers(f.root,g);
+  assert.deepEqual(r.enumMembers.map(x=>x.name),["Blue"]);
+  assert.deepEqual(r.namespaceMembers.map(x=>x.name),["dead"]);
+});
+test("dynamic enum value use preserves all members instead of claiming unused",async()=>{
+  const {analyzeMembers}=await import("../src/member-analysis.mjs");
+  const f=fixture({"index.html":'<script type="module" src="/src/main.ts"></script>',
+    "src/main.ts":'import {Colors} from "./lib"; Object.values(Colors);',
+    "src/lib.ts":"export enum Colors {Red,Blue}"});
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(analyzeMembers(f.root,g).enumMembers,[]);
+});
+
+test("import.meta.resolve counts a package as used without importing its entry",async()=>{
+  const {analyzeImports}=await import("../src/js-analysis.mjs");
+  const {analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const f=fixture({"package.json":'{"scripts":{"compare":"node compare.mjs"},"devDependencies":{"knip":"1"}}',"compare.mjs":'console.log(import.meta.resolve("knip"));'});
+  const g=analyze(f.root,{tracked:f.tracked}),i=analyzeImports(f.root,g),d=analyzeDependencies(f.root,g,i);
+  assert.ok(i.observedDependencies.knip);assert.deepEqual(d.unusedDependencyCandidates,[]);
+});
+test("package manager install commands are not binaries, explicit exec still is",async()=>{
+  const {analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const f=fixture({
+    "package.json":JSON.stringify({scripts:{setup:"pnpm install --frozen-lockfile && npm install && pnpm exec install"}})
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  const result=analyzeDependencies(f.root,g,{observedDependencies:{}});
+  assert.deepEqual(result.unlistedBinaryCandidates.map(x=>x.binary),["install"]);
+});

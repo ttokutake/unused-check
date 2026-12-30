@@ -1,0 +1,313 @@
+import { readFileSync, lstatSync, realpathSync } from "node:fs";
+import { resolve, relative, posix, isAbsolute, sep } from "node:path";
+import { execFileSync } from "node:child_process";
+import ts from "typescript";
+import { parse } from "parse5";
+import postcss from "postcss";
+import valueParser from "postcss-value-parser";
+import { parse as yaml } from "yaml";
+import picomatch from "picomatch";
+import {createProjectModel} from "./project-model.mjs";
+
+const slash = p => p.replaceAll("\\", "/");
+const code = /\.(?:[cm]?[jt]sx?)$/i;
+const media = /\.(?:css|html?|svg|ico|png|jpe?g|gif|webp|avif|woff2?|ttf|otf|webmanifest|json|mp4|webm|pdf|wasm|py|qnt|sh|ps1|cmd|bat|mjs|cjs|ts|tsx|js|jsx)$/i;
+const literal = n => n && ts.isStringLiteralLike(n) ? n.text : null;
+const fromProject = (path, specifier) => posix.normalize(posix.join(posix.dirname(path), specifier));
+
+export function trackedFiles(root) {
+  return execFileSync("git", ["-C", root, "ls-files", "-z", "--cached"], {encoding:"utf8"}).split("\0").filter(Boolean);
+}
+export function analyze(root, {
+  tracked = trackedFiles(root), entries = [], keep = {}, publicDir = "public",
+  githubActions = "auto", cloudflare = "auto",
+} = {}) {
+  const canonicalRoot = realpathSync(root);
+  const all = new Set(tracked.map(slash).filter(p=>p && !p.startsWith("/") && !p.startsWith("../")));
+  const files = new Set(), unknown = [], diagnostics = [];
+  const roots = new Map(), edges = new Map(), manual = new Map(), ignored = new Map();
+  const ext = [".ts",".tsx",".js",".jsx",".mjs",".cjs",".json"];
+  for (const file of [...all].sort()) {
+    try {
+      const f=resolve(canonicalRoot,file);
+      const r=relative(canonicalRoot,realpathSync(f));
+      if (r === ".." || r.startsWith(".."+sep) || isAbsolute(r) || lstatSync(f).isSymbolicLink()) {
+        unknown.push({file, reason:"symlink or path outside repository"}); continue;
+      }
+      if(lstatSync(f).isFile()) files.add(file);
+    } catch { unknown.push({file,reason:"tracked file not present"}); }
+  }
+  const text = file => readFileSync(resolve(canonicalRoot,file),"utf8");
+  const model=createProjectModel(files,text);
+  const localModules=Object.create(null);
+  function localImport(from,specifier,why) {
+    const resolved=model.resolveModule(from,specifier);
+    if(resolved.length){
+      (localModules[from]??=Object.create(null))[specifier]=[...new Set(resolved)];
+      for(const to of resolved)ref(from,to,why);
+    }else if(specifier.startsWith(".")||specifier.startsWith("/"))resolveRef(from,specifier,why);
+  }
+  function markIgnore(file, reason, source) {
+    if(!ignored.has(file))ignored.set(file,{reason:reason?.trim()||"explicit ignore",source});
+  }
+  function ignoreComment(file, comment) {
+    const match=comment.match(/(?:^|\n)[ \t*]*(?:unused-check:ignore-file|unused-check:ignore)(?:[ \t]+([^\n]*))?\s*$/m);
+    if(match)markIgnore(file,match[1],"comment");
+  }
+  function rootFile(file, why) { if(files.has(file)) roots.set(file,why); }
+  function ref(from, to, reason) {
+    if(!files.has(to)) return;
+    const m=edges.get(from)??new Map(); if(!m.has(to)) m.set(to,reason); edges.set(from,m);
+  }
+  function resolveRef(from, specifier, reason, {based="", directory=false}={}) {
+    if(typeof specifier!=="string" || !specifier.trim() || /^(?:[\w+.-]+:|\/\/|#)/.test(specifier)) return;
+    if(/\$\{\{|\$\{|\$[\w{]/.test(specifier)) { unknown.push({file:from,reason:"dynamic reference",expression:specifier}); return; }
+    let raw=specifier.split(/[?#]/)[0]; if(!raw) return;
+    try {raw=decodeURIComponent(raw);} catch {unknown.push({file:from,reason:"invalid URL encoding"});return;}
+    const normalized=raw.startsWith("/")?posix.normalize(raw.slice(1)):posix.normalize(posix.join(based||posix.dirname(from),raw));
+    if(normalized.startsWith("../")||normalized==="..") return;
+    const variants=new Set([normalized]);
+    if(raw.startsWith("/")) variants.add(posix.join(publicDir,normalized));
+    if(based==="." || !raw.startsWith(".")) variants.add(posix.normalize(raw));
+    for(const v of [...variants]) for(const suffix of ext) {variants.add(v+suffix);variants.add(posix.join(v,"index"+suffix));}
+    for(const v of variants) if(files.has(v)) ref(from,v,reason);
+    if(directory) for(const f of files) { if(f.startsWith(normalized.replace(/\/$/,"")+"/")) ref(from,f,reason); }
+  }
+  function glob(from, pattern, reason) {
+    if(typeof pattern!=="string" || pattern.startsWith("!"))return;
+    const resolved=pattern.startsWith("/")?pattern.slice(1):fromProject(from,pattern);
+    if(resolved.startsWith("../")) return;
+    try {const matches=picomatch(resolved,{dot:true});for(const f of files)if(matches(f))ref(from,f,reason);}catch {unknown.push({file:from,reason:"unresolved glob",expression:pattern});}
+  }
+  function css(from, source) {
+    const tree=postcss.parse(source,{from});
+    const urls=(value,why)=>valueParser(value).walk(n=>{
+      if(n.type==="function" && n.value.toLowerCase()==="url") {
+        const item=n.nodes[0]; if(item?.type==="string"||item?.type==="word")resolveRef(from,item.value,why);
+      }
+    });
+    tree.walkComments(c=>ignoreComment(from,c.text));
+    tree.walkDecls(d=>urls(d.value,"CSS url()"));
+    tree.walkAtRules("import",a=>{const nodes=valueParser(a.params).nodes;const n=nodes[0];if(n?.type==="string")resolveRef(from,n.value,"CSS @import");else urls(a.params,"CSS @import");});
+  }
+  function html(from, source) {
+    function visit(n) {
+      if(n.nodeName==="#comment")ignoreComment(from,n.data??"");
+      for(const a of n.attrs??[]) {
+        if(["src","href","poster","data","xlink:href"].includes(a.name))resolveRef(from,a.value,"HTML "+a.name);
+        if(a.name==="srcset") for(const part of a.value.split(","))resolveRef(from,part.trim().split(/\s+/)[0],"HTML srcset");
+        if(a.name==="style")css(from,"x{"+a.value+"}");
+      }
+      if(n.tagName==="style")css(from,n.childNodes?.map(x=>x.value??"").join("")??"");
+      for(const child of n.childNodes??[])visit(child);
+      if(n.content)visit(n.content);
+    }
+    visit(parse(source));
+  }
+  function js(from, source) {
+    const sf=ts.createSourceFile(from,source,ts.ScriptTarget.Latest,true);
+    for(const range of ts.getLeadingCommentRanges(source,0)??[]) {
+      const raw=source.slice(range.pos,range.end);
+      ignoreComment(from,raw.startsWith("//")?raw.slice(2):raw.slice(2,-2));
+    }
+    function visit(n) {
+      if((ts.isImportDeclaration(n)||ts.isExportDeclaration(n))&&n.moduleSpecifier) {
+        const v=literal(n.moduleSpecifier);if(v!==null)localImport(from,v,"module import");
+      }
+      if(ts.isCallExpression(n)||ts.isNewExpression(n)) {
+        const name=n.expression.getText(sf);
+        const args=n.arguments??[];
+        const first=args[0], val=first?literal(first):null;
+        if(name==="writeFileSync" && val && args[1] && ts.isTemplateExpression(args[1])) {
+          // A generated JS entry with a static import in its template head. Never execute the build script.
+          const generated=ts.createSourceFile(val,args[1].head.text,ts.ScriptTarget.Latest,true);
+          for(const stmt of generated.statements) if(ts.isImportDeclaration(stmt)&&literal(stmt.moduleSpecifier)?.startsWith("."))
+            resolveRef(from,literal(stmt.moduleSpecifier),"generated entry import",{based:posix.dirname(val)});
+        } else if(name==="import.meta.glob") {
+          const values=first && ts.isArrayLiteralExpression(first)?first.elements:[first];
+          if(values.every(x=>x&&literal(x)!==null)&&!values.some(x=>literal(x).startsWith("!"))) for(const x of values)glob(from,literal(x),"Vite glob");
+          else unknown.push({file:from,reason:"glob requires explicit static positive patterns"});
+        } else if(["import","require","fetch","URL","readFileSync","readFile","copyFileSync","cpSync","resolve","join","path.join","path.resolve"].includes(name)&&first){
+          if(val!==null) {if(name==="import"||name==="require")localImport(from,val,name);else if(val.startsWith(".")|| val.startsWith("/")||media.test(val))resolveRef(from,val,name,{based:["readFileSync","readFile","copyFileSync","cpSync","resolve","join","path.join","path.resolve"].includes(name)?".":"",directory:name==="cpSync"});}
+          else if(["import","require","URL","readFileSync","readFile","copyFileSync","cpSync"].includes(name)){
+            const detail={file:from,reason:"dynamic "+name,expression:first.getText(sf).slice(0,120)};
+            if(ts.isTemplateExpression(first)){
+              const head=first.head.text,tail=first.templateSpans.at(-1)?.literal.text??"";
+              if(head&& !/^(?:[\w+.-]+:|\/\/|#)/.test(head)){
+                const based=["readFileSync","readFile","copyFileSync","cpSync"].includes(name)?".":posix.dirname(from);
+                const prefix=posix.join(based,head).replace(/^\.\//,"");
+                detail.possibleFiles=[...files].filter(f=>f.startsWith(prefix)&&f.endsWith(tail)).sort();
+              }
+            }
+            unknown.push(detail);
+          }
+        }
+      }
+      // String assignments to JSX/DOM src, href, and poster are concrete references.
+      if(ts.isJsxAttribute(n)&&["src","href","poster"].includes(n.name.getText(sf))&&n.initializer) {
+        const val=literal(n.initializer)??(ts.isJsxExpression(n.initializer)&&n.initializer.expression?literal(n.initializer.expression):null);
+        if(val)resolveRef(from,val,"JSX "+n.name.getText(sf));
+      }
+      if(ts.isBinaryExpression(n)&&n.operatorToken.kind===ts.SyntaxKind.EqualsToken&&ts.isPropertyAccessExpression(n.left)&&["src","href","poster"].includes(n.left.name.text)){
+        const v=literal(n.right);if(v)resolveRef(from,v,"DOM "+n.left.name.text);
+        else unknown.push({file:from,reason:"dynamic DOM "+n.left.name.text});
+      }
+      ts.forEachChild(n,visit);
+    }
+    visit(sf);
+    const reason=source.match(/(?:\/\/|\/\*)\s*unused-check:keep\s+([^\n*]+)/)?.[1]?.trim();
+    if(reason) manual.set(from,reason);
+  }
+  function command(from, value, cwd=".") {
+    if(typeof value!=="string")return;
+    const tokens=value.match(/"[^"]*"|'[^']*'|[^\s;&|]+/g)??[];
+    for(let i=0;i<tokens.length;i++){
+      if(tokens[i]==="tsc"){
+        const j=tokens.findIndex((t,k)=>k>i&&(t==="-p"||t==="--project"));
+        const project=tokens[j+1]?.replace(/^["']|["']$/g,"");
+        if(j>i&&project)resolveRef(from,project.endsWith(".json")?project:posix.join(project,"tsconfig.json"),"TypeScript project",{based:cwd});
+      }
+      if(!/^(?:node|tsx|ts-node|bash|sh|python3?|pwsh|powershell|bun|quint)$/.test(tokens[i]))continue;
+      let j=i+1;
+      if(tokens[i]==="quint"&&["run","test","verify","typecheck","parse"].includes(tokens[j]))j++;
+      while(j<tokens.length&&tokens[j].startsWith("-"))j++;
+      const v=tokens[j]?.replace(/^["']|["']$/g,"");
+      if(!v||v.startsWith("-"))continue;
+      if(v.includes("$"))unknown.push({file:from,reason:"dynamic script command",expression:v});
+      else if(media.test(v))resolveRef(from,v,"script command",{based:cwd});
+    }
+  }
+  function conventionalTests(from, scripts) {
+    const dir=posix.dirname(from),within=f=>dir==="."||f.startsWith(dir+"/"),local=f=>dir==="."?f:f.slice(dir.length+1);
+    const commands=Object.values(scripts??{}).join("\n");
+    if(/\bvitest\b/.test(commands)){
+      const scopes = [...commands.matchAll(/\bvitest\b([^\n;&|]*)/g)].map(m=>{
+        const args = m[1].trim().split(/\s+/).filter(Boolean);
+        if (["run","watch","dev"].includes(args[0])) args.shift();
+        const filters=[];
+        for (const arg of args) {
+          if (arg.startsWith("-")) break;
+          filters.push(arg.replace(/^["']|["']$/g,"").replace(/^\.\//,"").replace(/\/$/,""));
+        }
+        return filters;
+      });
+      const unscoped = scopes.some(filters=>filters.length===0);
+      for(const f of files)if(within(f)&&/(?:^|\/)[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f)&&!local(f).startsWith("e2e/")&&
+        (unscoped||scopes.flat().some(filter=>local(f).includes(filter))))
+        ref(from,f,"Vitest conventional test entry");
+    }
+    if(/\bplaywright\s+test\b/.test(commands)){
+      for(const f of files)if(within(f)&&local(f).startsWith("e2e/")&&/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f))
+        ref(from,f,"Playwright conventional e2e entry");
+      for(const f of files)if(within(f)&&/^playwright\.config\.[cm]?[jt]s$/.test(local(f)))ref(from,f,"Playwright config");
+    }
+  }
+  function workflow(file, data) {
+    const on=data?.on;
+    if(typeof on==="string"&&on!=="workflow_call"||Array.isArray(on)&&on.some(x=>x!=="workflow_call")||on&&typeof on==="object"&&Object.keys(on).some(x=>x!=="workflow_call"))rootFile(file,"GitHub Actions trigger");
+    function visit(node,cwd="."){
+      if(!node||typeof node!=="object")return;
+      if(typeof node.uses==="string"&&node.uses.startsWith("./")){
+        const p=posix.normalize(node.uses);
+        if(files.has(p))ref(file,p,"GitHub Actions reusable workflow");
+        else for(const name of ["action.yml","action.yaml"])if(files.has(posix.join(p,name)))ref(file,posix.join(p,name),"GitHub Actions local action");
+      }
+      const dir=node["working-directory"]??cwd;
+      if(typeof node.run==="string")command(file,node.run,dir);
+      for(const value of Object.values(node))visit(value,dir);
+    }
+    visit(data,data?.defaults?.run?.["working-directory"]??".");
+  }
+  const pkg="package.json";
+  if(files.has(pkg))rootFile(pkg,"package manifest");
+  for(const {file,dir,data} of model.packages.values()){
+    rootFile(file,"workspace package manifest");
+    if(dir!==".")for(const name of ["index.html","vite.config.ts","vite.config.js","vite.config.mjs","tsconfig.json","README.md"])rootFile(posix.join(dir,name),"workspace project entry");
+    // Explicit package library entry points are externally consumed.
+    for(const entry of model.packageTarget({file,dir,data},"."))ref(file,entry,"package entry");
+    for(const entry of Object.values(typeof data.bin==="string"?{bin:data.bin}:data.bin??{}))if(typeof entry==="string")resolveRef(file,entry,"package binary",{based:dir});
+  }
+  for(const f of files)if(/^(?:index\.html|vite\.config\.[cm]?[jt]s|README\.md|\.gitignore|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig(?:\.[\w-]+)?\.json|knip\.[\w]+|renovate\.jsonc?|biome\.jsonc?)$/.test(f))rootFile(f,"standard project entry");
+  for(const f of files){
+    if(/(?:^|\/)(?:\.gitattributes|\.gitignore|\.node-version|\.npmrc|LICENSE(?:\.[^/]+)?|NOTICE(?:\.[^/]+)?)$/.test(f))rootFile(f,"standard project metadata");
+    if(cloudflare!==false&&[posix.join(publicDir,"_headers"),posix.join(publicDir,"_redirects")].includes(f))rootFile(f,"Cloudflare static asset metadata");
+  }
+  for(const f of entries)rootFile(f,"explicit entry");
+  if(files.has(".unused-check-ignore")) {
+    rootFile(".unused-check-ignore","ignore configuration");
+    for(const [index,line] of text(".unused-check-ignore").split(/\r?\n/).entries()){
+      const trimmed=line.trim();
+      if(!trimmed||trimmed.startsWith("#"))continue;
+      const pattern=trimmed.replace(/^\.\//,"");
+      if(pattern.startsWith("/")||pattern.startsWith("!")||pattern.split("/").includes("..")||pattern.includes("\\")){
+        diagnostics.push({file:".unused-check-ignore",line:index+1,reason:"ignore pattern must be a positive repository-relative path or glob"});continue;
+      }
+      try {
+        const match=picomatch(pattern,{dot:true});
+        const matches=[...files].filter(f=>f!==".unused-check-ignore"&&match(f));
+        if(!matches.length)diagnostics.push({file:".unused-check-ignore",line:index+1,reason:"ignore pattern matches no tracked files",pattern});
+        for(const f of matches)markIgnore(f,pattern,".unused-check-ignore");
+      }catch{diagnostics.push({file:".unused-check-ignore",line:index+1,reason:"invalid ignore pattern",pattern});}
+    }
+  }
+  for(const [f,reason] of Object.entries(keep)){if(!files.has(f)||typeof reason!=="string"||!reason.trim())diagnostics.push({file:f,reason:"keep requires an existing tracked file and nonempty reason"});else manual.set(f,reason);}
+  for(const f of files){
+    try {
+      if(code.test(f))js(f,text(f));
+      else if(/\.css$/i.test(f))css(f,text(f));
+      else if(/\.html?$/i.test(f))html(f,text(f));
+      else if(model.packages.has(posix.dirname(f))&&posix.basename(f)==="package.json"){const scripts=JSON.parse(text(f)).scripts;for(const s of Object.values(scripts??{}))command(f,s,posix.dirname(f));conventionalTests(f,scripts);}
+      else if(/(?:^|\/)tsconfig(?:\.[\w-]+)?\.json$/.test(f)){
+        const parsed=ts.parseConfigFileTextToJson(f,text(f));
+        if(parsed.error)unknown.push({file:f,reason:"invalid TypeScript config"});
+        else {
+          const cfg=parsed.config;
+          for(const p of [...(cfg.files??[]),...(Array.isArray(cfg.extends)?cfg.extends:[cfg.extends])])if(typeof p==="string"&&p.startsWith("."))resolveRef(f,p,"TypeScript config reference");
+          for(const entry of cfg.references??[])if(typeof entry.path==="string")resolveRef(f,entry.path.endsWith(".json")?entry.path:posix.join(entry.path,"tsconfig.json"),"TypeScript project reference");
+          const include=Array.isArray(cfg.include)?cfg.include:["**/*"];
+          const excludes=(cfg.exclude??[]).map(p=>picomatch(fromProject(f,p),{dot:true}));
+          for(const pattern of include)if(typeof pattern==="string"){
+            const match=picomatch(fromProject(f,pattern),{dot:true});
+            for(const path of files)if(/\.d\.[cm]?ts$/.test(path)&&match(path)&&!excludes.some(x=>x(path)))ref(f,path,"TypeScript ambient declaration");
+          }
+        }
+      }
+      else if(githubActions!==false&&/^\.github\/(workflows\/.+|actions\/.+\/action)\.ya?ml$/.test(f))workflow(f,yaml(text(f)));
+      else if(cloudflare!==false&&/^wrangler\.jsonc?$/.test(f)){
+        rootFile(f,"Cloudflare configuration");
+        const p=ts.parseConfigFileTextToJson(f,text(f));
+        if(p.error)unknown.push({file:f,reason:"invalid Wrangler JSONC"});
+        else if(typeof p.config?.main==="string")resolveRef(f,p.config.main,"Wrangler main",{based:"."});
+        // assets.directory is a generated deployment target, not evidence every source asset is used.
+      } else if(/\.webmanifest$/.test(f)){
+        for(const item of [...(JSON.parse(text(f)).icons??[]),...(JSON.parse(text(f)).screenshots??[])])resolveRef(f,item.src,"Web manifest");
+      } else if(/\.(?:sh|ps1|cmd|bat)$/.test(f)){
+        const source=text(f);
+        const reason=source.match(/(?:#|REM|::)\s*unused-check:keep\s+([^\n]+)/i)?.[1]?.trim();
+        if(reason)manual.set(f,reason);
+        for(const line of source.split(/\r?\n/)) {
+          const comment=line.match(/^\s*(?:#|REM\s|::)\s*(.*)$/i)?.[1];
+          if(comment!==undefined)ignoreComment(f,comment);
+        }
+        command(f,source);
+      } else if(/\.md$/.test(f)){
+        const source=text(f);
+        for(const m of source.matchAll(/!?\[[^\]]*\]\(([^\s)]+)\)/g))resolveRef(f,m[1],"Markdown link");
+        for(const block of source.matchAll(/```(?:sh|bash|shell|powershell|ps1|console|cmd)\s*\n([\s\S]*?)```/gi))command(f,block[1],".");
+        for(const inline of source.matchAll(/(?<!`)`([^`\n]+)`(?!`)/g))command(f,inline[1],".");
+      }
+    }catch(e){unknown.push({file:f,reason:"parse/read failed: "+String(e.message).slice(0,100)});}
+  }
+  for(const [f,why] of manual)rootFile(f,"manual: "+why);
+  for(const [f,{reason,source}] of ignored)rootFile(f,"ignored/manual entry: "+source+": "+reason);
+  const used=new Map([...roots].map(([f,why])=>[f,[{file:f,why}]]));
+  const queue=[...roots.keys()];
+  for(let i=0;i<queue.length;i++){const from=queue[i];for(const [to,why] of edges.get(from)??[]){if(!used.has(to)){used.set(to,[...used.get(from),{file:to,why}]);queue.push(to);}}}
+  const suppressedUnknown=unknown.filter(u=>ignored.has(u.file));
+  const reachableUnknown=unknown.filter(u=>!ignored.has(u.file)&&(used.has(u.file)||!files.has(u.file)));
+  const candidates=[...files].filter(f=>!used.has(f)).sort();
+  // Unknown dynamic references affect confidence, but do not suppress unused reports.
+  // Never remove files; both arrays are candidates for manual review.
+  const possibleDynamicReferences=Object.fromEntries(candidates.map(file=>[file,reachableUnknown.filter(u=>u.possibleFiles?.includes(file)).map(({file,reason,expression})=>({file,reason,expression}))]).filter(([,matches])=>matches.length));
+  return {used:Object.fromEntries(used), localModules, possibleDynamicReferences, candidates:reachableUnknown.length?[]:candidates, uncertain:reachableUnknown.length?candidates:[], unusedSuspects:candidates, unresolved:reachableUnknown, suppressedUnknown, diagnostics, manual:Object.fromEntries(manual), ignored:Object.fromEntries(ignored)};
+}
