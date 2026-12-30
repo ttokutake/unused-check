@@ -334,3 +334,79 @@ test("package manager install commands are not binaries, explicit exec still is"
   const result=analyzeDependencies(f.root,g,{observedDependencies:{}});
   assert.deepEqual(result.unlistedBinaryCandidates.map(x=>x.binary),["install"]);
 });
+test("Vite aliases resolve imports, CSS and globs, with publicDir instead of the default",async()=>{
+  const {analyzeImports}=await import("../src/js-analysis.mjs");
+  const f=fixture({
+    "package.json":"{}",
+    "vite.config.ts":`import path from "node:path";
+      throw Error("config must not execute");
+      export default defineConfig({publicDir:"static",resolve:{alias:{
+        "@":path.resolve(__dirname,"src"),"assets":fileURLToPath(new URL("./images",import.meta.url))
+      }}})`,
+    "index.html":'<script src="/src/main.ts"></script><img src="/icon.svg">',
+    "src/main.ts":'import "@/lib"; import "@/style.css"; import.meta.glob("assets/*.jpg")',
+    "src/lib.ts":"", "src/style.css":"body{background:url(assets/a.png?v=1)}",
+    "images/a.png":"", "images/a.jpg":"", "images/dead.svg":"",
+    "static/icon.svg":"", "public/icon.svg":"", "static/extra.svg":""
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unusedSuspects,["images/dead.svg","public/icon.svg","static/extra.svg"]);
+  assert.deepEqual(g.localModules["src/main.ts"]["@/lib"],["src/lib.ts"]);
+  assert.match(g.used["images/a.png"].at(-1).why,/Vite alias/);
+  assert.deepEqual(analyzeImports(f.root,g).unlistedImportCandidates,[]);
+});
+test("Vite callback config, explicit override and disabled publicDir respect alias boundaries",async()=>{
+  const f=fixture({
+    "vite.config.ts":`export default defineConfig(()=>{const publicDir=false;
+      return {publicDir,resolve:{alias:[{find:"app",replacement:"./src"}]}}})`,
+    "index.html":'<script src="/main.ts"></script><img src="/icon.svg">',
+    "main.ts":'import "app/live"; import "apple/dead"; import "app/missing"',
+    "src/live.ts":"", "src/le/dead.ts":"", "public/icon.svg":"", "public/_headers":""
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unusedSuspects,["public/_headers","public/icon.svg","src/le/dead.ts"]);
+  assert.equal(g.unresolved[0].target,"src/missing");
+  const {analyzeImports}=await import("../src/js-analysis.mjs");
+  const modules=analyzeImports(f.root,g);
+  assert.deepEqual(modules.unresolvedImportCandidates.map(x=>x.specifier),["app/missing"]);
+  assert.deepEqual(modules.unlistedImportCandidates.map(x=>x.dependency),["apple"]);
+  assert.ok(analyze(f.root,{tracked:f.tracked,publicDir:"public"}).used["public/icon.svg"]);
+});
+test("read paths distinguish concrete, guarded, shadowed and unresolved references",()=>{
+  const f=fixture({
+    "package.json":'{"scripts":{"start":"node main.js"}}',
+    "main.js":`import {resolve} from "node:path";
+      import {existsSync,readFileSync} from "node:fs";
+      const root=process.cwd(), file=resolve(root,"data","live.txt");
+      readFileSync(file);
+      const optional=resolve(root,"optional.txt");
+      const data=existsSync(optional)?readFileSync(optional):"";
+      function read(file){readFileSync(file)}
+      const other=resolve(root,name);
+      readFileSync(other);`,
+    "data/live.txt":"", "data/dead.txt":""
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unusedSuspects,["data/dead.txt"]);
+  assert.equal(g.resolvedReads[0].target,"data/live.txt");
+  assert.equal(g.optionalReads[0].target,"optional.txt");
+  assert.deepEqual(g.unresolved.map(u=>u.line),[7,9]);
+  assert.equal(g.unresolved[1].initializer,"resolve(root,name)");
+  assert.equal(g.unresolved[0].trace.at(-1).file,"main.js");
+});
+test("staging a Vite publicDir only retains referenced assets and their source trace",()=>{
+  const f=fixture({
+    "vite.config.ts":`import {cpSync} from "node:fs";
+      export default defineConfig(({mode})=>{
+        const publicDir="build/assets";
+        if(mode!=="test")cpSync("src/pwa",publicDir,{recursive:true});
+        return {publicDir};
+      })`,
+    "index.html":'<link rel="manifest" href="/manifest.webmanifest">',
+    "src/pwa/manifest.webmanifest":'{"icons":[{"src":"/used.png"}]}',
+    "src/pwa/used.png":"", "src/pwa/dead.png":""
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unusedSuspects,["src/pwa/dead.png"]);
+  assert.match(g.used["src/pwa/used.png"].at(-1).why,/vite.config.ts:4 copy/);
+});

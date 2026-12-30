@@ -37,8 +37,12 @@ export function analyzeImports(root, graph) {
     function add(spec,node,typeOnly=false){
       if(isBuiltin(spec)||/^(?:data:|https?:|virtual:|cloudflare:)/.test(spec))return;
       const line=sf.getLineAndCharacterOfPosition(node.getStart(sf)).line+1;
-      const mapped=graph.localModules?.[file]?.[spec]??[];
-      if(mapped.length){
+      const mapped=graph.localModules?.[file]?.[spec];
+      if(mapped?.length===0){
+        unresolved.push({file,line,specifier:spec});
+        return;
+      }
+      if(mapped?.length){
         if(!typeOnly)for(const path of mapped)if(known.has(path)&&/\.(?:[cm]?[jt]sx?)$/.test(path))edges.add(path);
         return;
       }
