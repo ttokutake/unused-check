@@ -113,7 +113,7 @@ test("dynamic references do not hide suspects; ignore file and comments suppress
     "src/manual.ts":'// unused-check:ignore-file external entry point\nimport "./manual.css";',
     "src/manual.css":'body { background:url("./manual.png"); }',
     "src/manual.png":"image",
-    "src/ignored.css":'/* unused-check:ignore externally loaded */ body {}',
+    "src/ignored.css":'/* unused-check:ignore-file externally loaded */ body {}',
     "public/dynamic.png":"image",
     "public/externally-linked/a.svg":"image",
     "public/externally-linked/b.svg":"image",
@@ -152,6 +152,10 @@ test("CLI strict mode reports unreferenced suspects despite dynamic expressions 
   writeFileSync(join(f.root,".unused-check-ignore"),"public/possible.png\n");
   r=run("--strict-assets");assert.equal(r.status,0);assert.ok(JSON.parse(r.stdout).assets.ignored["public/possible.png"]);
   assert.equal(run("--strict-dynamic").status,1);
+  writeFileSync(join(f.root,"src/main.ts"),"new URL(request.url);");
+  r=run("--strict-dynamic");
+  assert.equal(r.status,0);
+  assert.equal(JSON.parse(r.stdout).assets.runtimeUrls[0].expression,"request.url");
 });
 test("independent export/type checks follow aliases and barrel re-exports",async()=>{
   const {analyzeExports}=await import("../src/export-analysis.mjs");
@@ -547,4 +551,104 @@ test("unused export evidence distinguishes local calls from shadowed names and r
   assert.deepEqual(r.unusedExports.map(x=>[x.name,x.localCallLines]),[
     ["local",[5]],["shadow",undefined],["recursive",undefined]
   ]);
+});
+
+test("URL parsing stays visible without competing with module-relative assets",()=>{
+  const f=fixture({
+    "index.html":'<script src="src/main.js"></script>',
+    "src/main.js":`new URL(request.url);
+      const icon="./live.svg";
+      new URL(icon,import.meta.url);
+      new URL(name,import.meta.url);
+      new URL(remote,base);
+      function shadow(URL){new URL(input)}`,
+    "src/live.svg":"", "src/spare.svg":""
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unusedSuspects,["src/spare.svg"]);
+  assert.deepEqual(g.runtimeUrls.map(x=>x.line),[1]);
+  assert.deepEqual(g.unresolved.map(x=>x.line),[4,5,6]);
+  assert.equal(g.runtimeUrls[0].trace.at(-1).file,"src/main.js");
+});
+
+test("heredoc bodies, comments and quoted commands do not consume scripts or binaries",async()=>{
+  const {analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const script=[
+    "cat <<-'DOC'","\tnode false.js","\tbogus | fake","\tDOC",
+    "echo 'node false.js' # node false.js","node live.js && missing",
+    "cat <<END","node false.js","END","pnpm exec vite"
+  ].join("\n");
+  const f=fixture({"package.json":JSON.stringify({scripts:{check:script},devDependencies:{vite:"1",bogus:"1"}}),
+    "false.js":"", "live.js":""});
+  const g=analyze(f.root,{tracked:f.tracked});
+  const d=analyzeDependencies(f.root,g,{observedDependencies:{}});
+  assert.deepEqual(g.unusedSuspects,["false.js"]);
+  assert.deepEqual(d.unlistedBinaryCandidates.map(x=>x.binary),["missing"]);
+  assert.deepEqual(d.unusedDependencyCandidates.map(x=>x.name),["bogus"]);
+});
+
+test("ignore directives require real leading comments and report duplicate or obsolete rules",()=>{
+  const f=fixture({
+    "index.html":"", "asset.png":"",
+    ".unused-check-ignore":"asset.png\n./asset.png\n[broken\n",
+    "quoted.js":'const s="// unused-check:keep example";',
+    "late.sh":"echo hi\n# unused-check:ignore-file too late",
+    "manual.sh":"#!/bin/sh\n# unused-check:ignore-file operator\necho hi",
+    "old.js":"// unused-check:ignore old spelling\nexport {};",
+    "late.css":"p{} /* unused-check:ignore-file too late */",
+    "late.html":"<main><!-- unused-check:ignore-file too late --></main>"
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unusedSuspects,["late.css","late.html","late.sh","quoted.js"]);
+  assert.deepEqual(Object.keys(g.ignored).sort(),["asset.png","manual.sh","old.js"]);
+  assert.ok(g.diagnostics.some(x=>x.line===2 && /duplicate/.test(x.reason)));
+  assert.ok(g.diagnostics.some(x=>x.line===3 && /invalid/.test(x.reason)));
+  assert.ok(g.diagnostics.some(x=>x.file==="old.js" && /ignore-file/.test(x.reason)));
+});
+
+test("workspace export patterns respect exact blocks and do not exempt transitive members",async()=>{
+  const {analyzeMembers}=await import("../src/member-analysis.mjs");
+  const {analyzeExports}=await import("../src/export-analysis.mjs");
+  const {analyzeImports}=await import("../src/js-analysis.mjs");
+  const {analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const f=fixture({
+    "package.json":'{"dependencies":{"ui":"workspace:*"}}',
+    "pnpm-workspace.yaml":"packages:\n  - packages/*\n",
+    "index.html":'<script src="app.ts"></script>',
+    "app.ts":'import "ui/blocked"; import "ui/card";',
+    "packages/ui/package.json":JSON.stringify({name:"ui",exports:{".":"./index.ts","./*":"./src/*.ts","./blocked":null,"./card":"./card.ts"}}),
+    "packages/ui/index.ts":'import {Color} from "./private"; export const shade=Color.Red;',
+    "packages/ui/private.ts":"export enum Color{Red,Blue} export const stray=1;",
+    "packages/ui/card.ts":"", "packages/ui/src/card.ts":"", "packages/ui/src/blocked.ts":""
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  const imports=analyzeImports(f.root,g);
+  assert.deepEqual(g.unusedSuspects,["packages/ui/src/blocked.ts","packages/ui/src/card.ts"]);
+  assert.deepEqual(imports.unresolvedImportCandidates.map(x=>x.specifier),["ui/blocked"]);
+  assert.deepEqual(analyzeMembers(f.root,g).enumMembers.map(x=>x.name),["Blue"]);
+  assert.ok(analyzeExports(f.root,g).unusedExports.some(x=>x.name==="stray"));
+  assert.deepEqual(analyzeDependencies(f.root,g,imports).unusedDependencyCandidates,[]);
+});
+
+test("constant imports cross the module and dependency graphs without guessing mutable paths",async()=>{
+  const {analyzeImports}=await import("../src/js-analysis.mjs");
+  const {analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const {analyzeExports}=await import("../src/export-analysis.mjs");
+  const f=fixture({
+    "package.json":JSON.stringify({scripts:{start:"node app.js"},dependencies:{lib:"1",dead:"1"}}),
+    "app.js":`const path="./used.js", target=path, pkg="lib";
+      import(target); import(pkg);
+      let maybe="./orphan.js"; import(maybe);
+      const generated="./generated.js"; import(generated);
+      const asset="/generated.mjs"; import(/* @vite-ignore */ asset);`,
+    "used.js":"export const used=1;", "orphan.js":""
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unusedSuspects,["orphan.js"]);
+  assert.deepEqual(g.unresolved.map(x=>x.reason),["dynamic import","untracked module target","untracked module target"]);
+  assert.equal(g.unresolved.at(-1).target,"/generated.mjs");
+  const i=analyzeImports(f.root,g);
+  assert.deepEqual(i.unresolvedImportCandidates.map(x=>x.specifier),["./generated.js"]);
+  assert.deepEqual(analyzeDependencies(f.root,g,i).unusedDependencyCandidates.map(x=>x.name),["dead"]);
+  assert.deepEqual(analyzeExports(f.root,g).unusedExports,[]);
 });

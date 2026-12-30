@@ -23,7 +23,8 @@ export function analyzeExports(root, graph) {
   }
   function target(file,spec) {
     if(!spec)return null;
-    const mapped=graph.localModules?.[file]?.[spec]?.find(p=>known.has(p));if(mapped)return mapped;
+    const mapped=graph.localModules?.[file]?.[spec];
+    if(mapped)return mapped.find(p=>known.has(p));
     const found=ts.resolveModuleName(spec,resolve(root,file),options,ts.sys).resolvedModule;
     if(found){const p=pathName(found.resolvedFileName);if(!isAbsolute(p)&&known.has(p))return p;}
     if(!spec.startsWith("."))return null;
@@ -112,7 +113,7 @@ export function analyzeExports(root, graph) {
         refs.push({file,line:loc(n),reason:"runtime class name"});runtimeClassNames.set(name,refs);
       }
       if(ts.isCallExpression(n)&&(n.expression.kind===ts.SyntaxKind.ImportKeyword||n.expression.getText(sf)==="require")){
-        const spec=str(n.arguments[0]);const to=target(file,spec);
+        const spec=str(bindingsInFile.unwrap(n.arguments[0]));const to=target(file,spec);
         if(to)uses.push([to,"*"]);else if(spec===null)unknown.push({file,line:loc(n),reason:"dynamic module consumption"});
       }
       if(ts.isImportTypeNode(n)&&ts.isLiteralTypeNode(n.argument)){
@@ -128,7 +129,7 @@ export function analyzeExports(root, graph) {
     const proof=graph.used[file];
     if(/^playwright\.config\.[cm]?[jt]s$/.test(file)&&proof?.some(p=>p.why==="Playwright config"))uses.push([file,"default"]);
     if((proof?.length===1 && /manual|ignored|explicit entry|standard project entry/i.test(proof[0].why))||
-       proof?.some(p=>/Wrangler main|generated entry import|package entry|package binary/i.test(p.why)))uses.push([file,"*"]);
+       /Wrangler main|generated entry import|package entry|package binary/i.test(proof?.at(-1)?.why))uses.push([file,"*"]);
   }
   // Expand star re-exports until the finite graph reaches a fixed point.
   for(let changed=true;changed;){

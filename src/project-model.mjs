@@ -63,7 +63,12 @@ export function createProjectModel(files,read){
     if(data.exports){
       const exported=data.exports;
       if(typeof exported==="object"&&!Array.isArray(exported)&&Object.keys(exported).some(k=>k.startsWith("."))){
-        for(const [pattern,value] of Object.entries(exported)){
+        // Exact keys, including null exclusions, win over patterns regardless of order.
+        const keys=Object.keys(exported).filter(k=>k.includes("*")).sort((a,b)=>
+          b.indexOf("*")-a.indexOf("*") || b.length-a.length);
+        if(Object.hasOwn(exported,subpath))keys.unshift(subpath);
+        for(const pattern of keys){
+          const value=exported[pattern];
           const match=prefixMatch(pattern,subpath);
           if(match!==null)return exportTargets(value,match).map(x=>matchPath(posix.join(pkg.dir,x))).filter(Boolean);
         }
@@ -74,6 +79,11 @@ export function createProjectModel(files,read){
     }
     if(subpath!==".")return [matchPath(posix.join(pkg.dir,subpath.slice(2)))].filter(Boolean);
     return [data.module,data.main,data.types,"index.js","index.ts"].filter(x=>typeof x==="string").map(x=>matchPath(posix.join(pkg.dir,x))).filter(Boolean);
+  }
+  function workspacePackage(spec){
+    if(spec.startsWith(".")||spec.startsWith("/"))return;
+    const name=spec.startsWith("@")?spec.split("/").slice(0,2).join("/"):spec.split("/")[0];
+    return byName.get(name);
   }
   function resolveModule(file,spec){
     const pkg=containingPackage(file);
@@ -86,13 +96,13 @@ export function createProjectModel(files,read){
         if(results.length)return results;
       }
     }
-    const name=spec.startsWith("@")?spec.split("/").slice(0,2).join("/"):spec.split("/")[0];
-    const dep=byName.get(name);
+    const dep=workspacePackage(spec);
     if(dep){
+      const name=dep.data.name;
       const sub=spec.length===name.length?".":"."+spec.slice(name.length);
       return packageTarget(dep,sub);
     }
     return [];
   }
-  return {packages,containingPackage,resolveModule,packageTarget};
+  return {packages,containingPackage,resolveModule,packageTarget,workspacePackage};
 }

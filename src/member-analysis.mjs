@@ -22,7 +22,9 @@ export function analyzeMembers(root,graph){
   host.getSourceFile=(p,lang)=>{const source=host.readFile(p);return source===undefined?undefined:ts.createSourceFile(p,source,lang,true);};
   host.resolveModuleNames=(names,containing)=>names.map(name=>{
     const file=relative(root,containing).split(sep).join("/");
-    const mapped=graph.localModules?.[file]?.[name]?.find(p=>sourcePattern.test(p));
+    const targets=graph.localModules?.[file]?.[name];
+    if(targets?.length===0)return;
+    const mapped=targets?.find(p=>sourcePattern.test(p));
     if(mapped&&permitted.has(resolve(root,mapped))){
       const path=resolve(root,mapped);
       const extension=path.endsWith(".tsx")?ts.Extension.Tsx:path.endsWith(".jsx")?ts.Extension.Jsx:path.endsWith(".mjs")?ts.Extension.Mjs:path.endsWith(".mts")?ts.Extension.Mts:path.endsWith(".cjs")?ts.Extension.Cjs:path.endsWith(".cts")?ts.Extension.Cts:path.endsWith(".js")?ts.Extension.Js:ts.Extension.Ts;
@@ -53,7 +55,7 @@ export function analyzeMembers(root,graph){
         }
       }
       const proof=graph.used[fileOf(sf)];
-      if(proof?.some(p=>/package entry|package binary|Wrangler main|manual|ignored/i.test(p.why)))openOwners.add(owner);
+      if(/package entry|package binary|Wrangler main|manual|ignored/i.test(proof?.at(-1)?.why))openOwners.add(owner);
     }
   }
   function visit(n){

@@ -7,6 +7,7 @@ export function shellCommands(script) {
   const result=[];
   let i=0;
   function scan(depth) {
+    const documents=[];
     let words=[],word="",quote="",pattern=false,condition=false;
     function flush(){
       if(word==="[[")condition=true;
@@ -36,7 +37,14 @@ export function shellCommands(script) {
         if(ch===quote)quote="";
         else word+=ch;
       }else if(ch==="'" || ch==='"')quote=ch;
-      else if(ch==="#" && !word){
+      else if(ch==="<" && script[i]==="<" && script[i-2]!=="<"){
+        const delimiter=/^<(-?)[ \t]*(["']?)([a-zA-Z_]\w*)\2(?=\s|$)/.exec(script.slice(i));
+        if(delimiter){
+          flush();
+          documents.push({name:delimiter[3],stripTabs:!!delimiter[1]});
+          i+=delimiter[0].length;
+        }else word+=ch;
+      }else if(ch==="#" && !word){
         while(i<script.length && script[i]!=="\n")i++;
       }else if(ch===")" && pattern){
         word="";words=[];pattern=false;
@@ -48,6 +56,18 @@ export function shellCommands(script) {
         if(condition)flush();
         else if(ch==="&" && script[i-2]===">")word+=ch;
         else emit();
+        if(ch==="\n" && documents.length){
+          // Here-document contents are data, not a sequence of shell commands.
+          for(const {name,stripTabs} of documents){
+            while(i<script.length){
+              const end=script.indexOf("\n",i);
+              const line=script.slice(i,end<0?script.length:end).replace(/\r$/,"");
+              i=end<0?script.length:end+1;
+              if((stripTabs?line.replace(/^\t+/,""):line)===name)break;
+            }
+          }
+          documents.length=0;
+        }
       }else if(/\s/.test(ch))flush();
       else word+=ch;
     }

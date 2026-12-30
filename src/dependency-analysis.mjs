@@ -58,7 +58,9 @@ export function analyzeDependencies(root,graph,imports) {
   for(const [file,specifiers] of Object.entries(graph.localModules??{}))for(const [spec,targets] of Object.entries(specifiers)){
     const name=spec.startsWith("@")?spec.split("/").slice(0,2).join("/"):spec.split("/")[0];
     const packagePath=memberNames.get(name);
-    if(packagePath&&targets.some(target=>owner(target)===packagePath)&&owner(file)!==packagePath)mark(owner(file),name,{file,reason:"workspace package import",specifier:spec});
+    if(!graph.used[file] || !packagePath || owner(file)===packagePath)continue;
+    if(!targets.length || targets.some(target=>owner(target)===packagePath))
+      mark(owner(file),name,{file,reason:targets.length?"workspace package import":"unresolved workspace import",specifier:spec});
   }
   function binary(manifest,file,bin,{line,runner=false,reason="script binary"}={}){
     if(!bin || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(bin) || shellBuiltins.has(bin))return;

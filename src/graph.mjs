@@ -9,6 +9,7 @@ import { parse as yaml } from "yaml";
 import picomatch from "picomatch";
 import {viteConfig,aliasTarget} from "./vite.mjs";
 import {workerBindings} from "./miniflare.mjs";
+import {shellCommands} from "./shell.mjs";
 import {finiteReads} from "./finite-reads.mjs";
 import {staticPaths} from "./static-paths.mjs";
 import {createProjectModel} from "./project-model.mjs";
@@ -19,7 +20,7 @@ const media = /\.(?:css|html?|svg|ico|png|jpe?g|gif|webp|avif|woff2?|ttf|otf|web
 const literal = n => n && ts.isStringLiteralLike(n) ? n.text : null;
 const fromProject = (path, specifier) => posix.normalize(posix.join(posix.dirname(path), specifier));
 
-export function trackedFiles(root) {
+function trackedFiles(root) {
   return execFileSync("git", ["-C", root, "ls-files", "-z", "--cached"], {encoding:"utf8"}).split("\0").filter(Boolean);
 }
 export function analyze(root, {
@@ -45,7 +46,7 @@ export function analyze(root, {
   const model=createProjectModel(files,text);
   const vite=viteConfig(files,text,unknown);
   publicDir ??= vite.publicDir ?? "public";
-  const resolvedReads=[], optionalReads=[], runtimeBindings=[];
+  const resolvedReads=[], optionalReads=[], runtimeBindings=[], runtimeUrls=[];
   const localModules=Object.create(null);
   function localImport(from,specifier,why) {
     const target=aliasTarget(vite.aliases,specifier.split(/[?#]/)[0]);
@@ -57,6 +58,10 @@ export function analyze(root, {
         unknown.push({file:from,reason:"missing Vite alias target",expression:specifier,target});
       }
     }
+    if(!target && !resolved.length && model.workspacePackage(specifier)){
+      (localModules[from]??=Object.create(null))[specifier]=[];
+      return;
+    }
     if(resolved.length){
       (localModules[from]??=Object.create(null))[specifier]=[...new Set(resolved)];
       for(const to of resolved)ref(from,to,why);
@@ -66,8 +71,15 @@ export function analyze(root, {
     if(!ignored.has(file))ignored.set(file,{reason:reason?.trim()||"explicit ignore",source});
   }
   function ignoreComment(file, comment) {
-    const match=comment.match(/(?:^|\n)[ \t*]*(?:unused-check:ignore-file|unused-check:ignore)(?:[ \t]+([^\n]*))?\s*$/m);
-    if(match)markIgnore(file,match[1],"comment");
+    const match=comment.match(/^[ \t*]*unused-check:(ignore-file|ignore|keep)(?:[ \t]+([^\n]*))?\s*$/m);
+    if(!match)return;
+    const [,directive,reason]=match;
+    if(directive==="keep"){
+      if(reason?.trim())manual.set(file,reason.trim());
+      return;
+    }
+    if(directive==="ignore")diagnostics.push({file,reason:"legacy directive: use unused-check:ignore-file"});
+    markIgnore(file,reason,"comment");
   }
   function rootFile(file, why) { if(files.has(file)) roots.set(file,why); }
   function ref(from, to, reason) {
@@ -121,13 +133,15 @@ export function analyze(root, {
         const item=n.nodes[0]; if(item?.type==="string"||item?.type==="word")resolveRef(from,item.value,why);
       }
     });
-    tree.walkComments(c=>ignoreComment(from,c.text));
+    for(const node of tree.nodes){
+      if(node.type!=="comment")break;
+      ignoreComment(from,node.text);
+    }
     tree.walkDecls(d=>urls(d.value,"CSS url()"));
     tree.walkAtRules("import",a=>{const nodes=valueParser(a.params).nodes;const n=nodes[0];if(n?.type==="string")resolveRef(from,n.value,"CSS @import");else urls(a.params,"CSS @import");});
   }
   function html(from, source) {
     function visit(n) {
-      if(n.nodeName==="#comment")ignoreComment(from,n.data??"");
       for(const a of n.attrs??[]) {
         if(["src","href","poster","data","xlink:href"].includes(a.name))resolveRef(from,a.value,"HTML "+a.name);
         if(a.name==="srcset") for(const part of a.value.split(","))resolveRef(from,part.trim().split(/\s+/)[0],"HTML srcset");
@@ -137,7 +151,13 @@ export function analyze(root, {
       for(const child of n.childNodes??[])visit(child);
       if(n.content)visit(n.content);
     }
-    visit(parse(source));
+    const doc=parse(source);
+    for(const node of doc.childNodes){
+      if(node.nodeName==="#documentType")continue;
+      if(node.nodeName!=="#comment")break;
+      ignoreComment(from,node.data);
+    }
+    visit(doc);
   }
   function js(from, source) {
     const sf=ts.createSourceFile(from,source,ts.ScriptTarget.Latest,true);
@@ -178,12 +198,25 @@ export function analyze(root, {
           }
         }
         const args=n.arguments??[];
-        const first=args[0], val=first?literal(first):null;
+        const first=args[0];
+        const url=name==="URL" && ts.isNewExpression(n) && !paths.declaration(n.expression);
+        const moduleCall=name==="import" || name==="require";
+        const followConst=moduleCall || (url && args[1]?.getText(sf)==="import.meta.url");
+        const val=literal(followConst?paths.unwrap(first):first);
         const read=name==="readFileSync"||name==="readFile";
         const path=read && first ? paths.path(first) : undefined;
         const location=()=>({file:from,line:sf.getLineAndCharacterOfPosition(n.getStart(sf)).line+1,
           expression:first.getText(sf).slice(0,120)});
-        if(path && !/^(?:\/|[A-Za-z]:|\\)/.test(path)){
+        // Without a base URL the constructor cannot resolve a relative project path.
+        if(url && args.length===1 && !ts.isSpreadElement(first)){
+          if(val===null)runtimeUrls.push({...location(),reason:"URL without base"});
+        }else if(moduleCall && val!==null){
+          localImport(from,val,name);
+          if(literal(first)===null && (val.startsWith(".")||val.startsWith("/")) &&
+              !localModules[from]?.[val]?.length){
+            unknown.push({...location(),reason:"untracked module target",target:val});
+          }
+        }else if(path && !/^(?:\/|[A-Za-z]:|\\)/.test(path)){
           const target=posix.normalize(path);
           if(files.has(target)){
             resolvedReads.push({...location(),target});
@@ -200,7 +233,7 @@ export function analyze(root, {
           if(values.every(x=>x&&literal(x)!==null)&&!values.some(x=>literal(x).startsWith("!"))) for(const x of values)glob(from,literal(x),"Vite glob");
           else unknown.push({file:from,reason:"glob requires explicit static positive patterns"});
         } else if(["import","require","fetch","URL","readFileSync","readFile","copyFileSync","cpSync","resolve","join","path.join","path.resolve"].includes(name)&&first){
-          if(val!==null) {if(name==="import"||name==="require")localImport(from,val,name);else if(val.startsWith(".")|| val.startsWith("/")||media.test(val))resolveRef(from,val,name,{based:["readFileSync","readFile","copyFileSync","cpSync","resolve","join","path.join","path.resolve"].includes(name)?".":"",directory:name==="cpSync"});}
+          if(val!==null) {if(val.startsWith(".")|| val.startsWith("/")||media.test(val))resolveRef(from,val,name,{based:["readFileSync","readFile","copyFileSync","cpSync","resolve","join","path.join","path.resolve"].includes(name)?".":"",directory:name==="cpSync"});}
           else if(["import","require","URL","readFileSync","readFile","copyFileSync","cpSync"].includes(name)){
             const detail={...location(),reason:"dynamic "+name};
             const sourceNode=paths.unwrap(first);
@@ -229,13 +262,13 @@ export function analyze(root, {
       ts.forEachChild(n,visit);
     }
     visit(sf);
-    const reason=source.match(/(?:\/\/|\/\*)\s*unused-check:keep\s+([^\n*]+)/)?.[1]?.trim();
-    if(reason) manual.set(from,reason);
   }
   function command(from, value, cwd=".") {
     if(typeof value!=="string")return;
-    const tokens=value.match(/"[^"]*"|'[^']*'|[^\s;&|]+/g)??[];
-    for(let i=0;i<tokens.length;i++){
+    for(const tokens of shellCommands(value)){
+      let i=0;
+      if(["pnpm","npm","npx","env"].includes(tokens[i]))i++;
+      if(tokens[i]==="exec")i++;
       if(tokens[i]==="tsc"){
         const j=tokens.findIndex((t,k)=>k>i&&(t==="-p"||t==="--project"));
         const project=tokens[j+1]?.replace(/^["']|["']$/g,"");
@@ -309,6 +342,7 @@ export function analyze(root, {
   for(const f of entries)rootFile(f,"explicit entry");
   if(files.has(".unused-check-ignore")) {
     rootFile(".unused-check-ignore","ignore configuration");
+    const seen=new Set();
     for(const [index,line] of text(".unused-check-ignore").split(/\r?\n/).entries()){
       const trimmed=line.trim();
       if(!trimmed||trimmed.startsWith("#"))continue;
@@ -316,8 +350,13 @@ export function analyze(root, {
       if(pattern.startsWith("/")||pattern.startsWith("!")||pattern.split("/").includes("..")||pattern.includes("\\")){
         diagnostics.push({file:".unused-check-ignore",line:index+1,reason:"ignore pattern must be a positive repository-relative path or glob"});continue;
       }
+      if(seen.has(pattern)){
+        diagnostics.push({file:".unused-check-ignore",line:index+1,reason:"duplicate ignore pattern",pattern});
+        continue;
+      }
+      seen.add(pattern);
       try {
-        const match=picomatch(pattern,{dot:true});
+        const match=picomatch(pattern,{dot:true,strictBrackets:true});
         const matches=[...files].filter(f=>f!==".unused-check-ignore"&&match(f));
         if(!matches.length)diagnostics.push({file:".unused-check-ignore",line:index+1,reason:"ignore pattern matches no tracked files",pattern});
         for(const f of matches)markIgnore(f,pattern,".unused-check-ignore");
@@ -357,11 +396,11 @@ export function analyze(root, {
         for(const item of [...(JSON.parse(text(f)).icons??[]),...(JSON.parse(text(f)).screenshots??[])])resolveRef(f,item.src,"Web manifest");
       } else if(/\.(?:sh|ps1|cmd|bat)$/.test(f)){
         const source=text(f);
-        const reason=source.match(/(?:#|REM|::)\s*unused-check:keep\s+([^\n]+)/i)?.[1]?.trim();
-        if(reason)manual.set(f,reason);
-        for(const line of source.split(/\r?\n/)) {
+        for(const line of source.split(/\r?\n/)){
+          if(!line.trim())continue;
           const comment=line.match(/^\s*(?:#|REM\s|::)\s*(.*)$/i)?.[1];
-          if(comment!==undefined)ignoreComment(f,comment);
+          if(comment===undefined)break;
+          ignoreComment(f,comment);
         }
         command(f,source);
       } else if(/\.md$/.test(f)){
@@ -385,6 +424,7 @@ export function analyze(root, {
   const possibleDynamicReferences=Object.fromEntries(candidates.map(file=>[file,reachableUnknown.filter(u=>u.possibleFiles?.includes(file)).map(({file,reason,expression})=>({file,reason,expression}))]).filter(([,matches])=>matches.length));
   for(const item of reachableUnknown)if(used.has(item.file))item.trace=used.get(item.file);
   return {
+    runtimeUrls:runtimeUrls.filter(r=>used.has(r.file)&&!ignored.has(r.file)).map(r=>({...r,trace:used.get(r.file)})),
     runtimeBindings:runtimeBindings.filter(r=>used.has(r.file)),
     optionalReads:optionalReads.filter(r=>used.has(r.file)),
     resolvedReads:resolvedReads.filter(r=>used.has(r.file)),
