@@ -1,0 +1,93 @@
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { resolve, relative, isAbsolute, sep } from "node:path";
+import { isBuiltin } from "node:module";
+import ts from "typescript";
+
+// First independent TypeScript/JavaScript analysis slice. Results are evidence,
+// not yet parity with Knip. Workspace, tool plugins, CommonJS and exported
+// symbol fidelity are deliberately qualified until individually tested.
+export function analyzeImports(root, graph) {
+  root=realpathSync(root);
+  const pkgPath=resolve(root,"package.json");
+  const pkg=existsSync(pkgPath)?JSON.parse(readFileSync(pkgPath,"utf8")):{};
+  const packageFiles=Object.keys(graph.used).filter(p=>p==="package.json"||p.endsWith("/package.json")).sort((a,b)=>b.length-a.length);
+  const localPackages=new Map(packageFiles.map(file=>[file,JSON.parse(readFileSync(resolve(root,file),"utf8"))]));
+  function manifestFor(file){
+    const entry=packageFiles.find(p=>p==="package.json"||file.startsWith(p.slice(0,-"package.json".length)));
+    return localPackages.get(entry)??pkg;
+  }
+  const declared=manifest=>new Set(["dependencies","devDependencies","peerDependencies","optionalDependencies"].flatMap(k=>Object.keys(manifest[k]??{})));
+  const configFile=ts.findConfigFile(root,ts.sys.fileExists,"tsconfig.json");
+  let options={allowJs:true,moduleResolution:ts.ModuleResolutionKind.Bundler,module:ts.ModuleKind.ESNext};
+  if(configFile&&relative(root,configFile)!==".."&&!relative(root,configFile).startsWith(".."+sep)) {
+    const r=ts.readConfigFile(configFile,ts.sys.readFile);
+    if(!r.error) options={...options,...ts.parseJsonConfigFileContent(r.config,ts.sys,root).options};
+  }
+  const external=new Map(), unlisted=[], unresolved=[], unknown=[], graphEdges=new Map();
+  const known=new Set(Object.keys(graph.used));
+  const src=[...known].filter(p=>/\.(?:[cm]?[jt]sx?)$/i.test(p));
+  const asset=/\.(?:css|png|jpe?g|svg|ico|webp|avif|gif|woff2?|json|pdf|webmanifest|mp4|webm|wasm)(?:[?#]|$)/i;
+  const pkgName=s=>s.startsWith("@")?s.split("/").slice(0,2).join("/"):s.split("/")[0];
+  const rel=s=>relative(root,s).split(sep).join("/");
+  const str=n=>n&&ts.isStringLiteralLike(n)?n.text:null;
+  for(const file of src){
+    const f=resolve(root,file),manifest=manifestFor(file),allowed=declared(manifest);
+    const sf=ts.createSourceFile(f,readFileSync(f,"utf8"),ts.ScriptTarget.Latest,true);
+    const edges=new Set();graphEdges.set(file,edges);
+    function add(spec,node,typeOnly=false){
+      if(isBuiltin(spec)||/^(?:data:|https?:|virtual:|cloudflare:)/.test(spec))return;
+      const line=sf.getLineAndCharacterOfPosition(node.getStart(sf)).line+1;
+      const mapped=graph.localModules?.[file]?.[spec]??[];
+      if(mapped.length){
+        if(!typeOnly)for(const path of mapped)if(known.has(path)&&/\.(?:[cm]?[jt]sx?)$/.test(path))edges.add(path);
+        return;
+      }
+      const resolved=ts.resolveModuleName(spec,f,options,ts.sys).resolvedModule;
+      if(resolved){
+        const path=rel(resolved.resolvedFileName);
+        if(!isAbsolute(path)&&path!==".."&&!path.startsWith("../")&&!path.includes("node_modules/")){
+          if(!typeOnly&&known.has(path)&&/\.(?:[cm]?[jt]sx?)$/.test(path))edges.add(path);
+          return;
+        }
+      }
+      if(spec.startsWith(".")||spec.startsWith("/")||spec.startsWith("#")){
+        if(!resolved&&!asset.test(spec))unresolved.push({file,line,specifier:spec});
+        return;
+      }
+      const p=pkgName(spec);
+      if(p===manifest.name)return;
+      if(!external.has(p))external.set(p,[]);
+      external.get(p).push({file,line,specifier:spec});
+      if(!allowed.has(p))unlisted.push({file,line,dependency:p});
+    }
+    function visit(n){
+      if(ts.isImportDeclaration(n)||ts.isExportDeclaration(n)){
+        const spec=str(n.moduleSpecifier);
+        if(spec!==null)add(spec,n,Boolean(n.isTypeOnly||n.importClause?.isTypeOnly));
+      }else if(ts.isCallExpression(n)&&(n.expression.kind===ts.SyntaxKind.ImportKeyword||n.expression.getText(sf)==="require"||
+        (ts.isPropertyAccessExpression(n.expression)&&n.expression.name.text==="resolve"&&
+          (n.expression.expression.getText(sf)==="require"||
+          (ts.isCallExpression(n.expression.expression)&&n.expression.expression.expression.getText(sf)==="createRequire"))))){
+        const spec=str(n.arguments[0]);if(spec!==null)add(spec,n);else unknown.push({file,reason:"dynamic module specifier"});
+      }
+      ts.forEachChild(n,visit);
+    }
+    visit(sf);
+  }
+  // Tarjan SCC: runtime import cycles are represented as sets of files, not
+  // mistaken for reference roots. Type-only edges were excluded above.
+  let count=0;const index=new Map(),low=new Map(),stack=[],active=new Set(),cycles=[];
+  function connect(v){
+    index.set(v,count);low.set(v,count++);stack.push(v);active.add(v);
+    for(const w of graphEdges.get(v)??[]){
+      if(!index.has(w)){connect(w);low.set(v,Math.min(low.get(v),low.get(w)));}
+      else if(active.has(w))low.set(v,Math.min(low.get(v),index.get(w)));
+    }
+    if(low.get(v)===index.get(v)){
+      const group=[];let w;do{w=stack.pop();active.delete(w);group.push(w);}while(w!==v);
+      if(group.length>1||graphEdges.get(v)?.has(v))cycles.push(group.sort());
+    }
+  }
+  for(const v of graphEdges.keys())if(!index.has(v))connect(v);
+  return {observedDependencies:Object.fromEntries(external),unlistedImportCandidates:unlisted,unresolvedImportCandidates:unresolved,runtimeCycles:cycles,unknown,coverage:"static reachable source imports only; package scripts, plugin consumers, workspace/catalog dependencies and exported-symbol rules not yet parity"};
+}

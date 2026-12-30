@@ -1,2 +1,32 @@
-# repo-usage
-Independent repository usage analyzer for pnpm and Vite projects
+# unused-check (early prototype)
+
+A standalone, read-only, evidence-based static analyzer for pnpm + Vite repositories. The goal is an independent alternative to Knip rather than a wrapper. Knip is currently only a development comparison reference; it is not used by the analyzer.
+
+## Design and rollout
+
+- Start with pnpm, TypeScript/JavaScript, and Vite projects. GitHub Actions and Cloudflare are independently disableable adapters; keep their assumptions out of the core.
+- Begin from actual entry points: HTML, scripts, tests, triggered workflows, reachable reusable workflows, worker entry points, build outputs mapped to their source.
+- Follow imports, CSS imports/URLs, images, fonts, icons, manifests and static asset paths. A copied public asset is not automatically a used asset.
+- Report unreferenced files even when dynamic references or custom generators remain uncertain. Distinguish lower-confidence suspects from static-only candidates; report the unresolved references separately. Never delete files automatically.
+- Explicit exceptions: repository-relative paths/globs in the tracked `.unused-check-ignore` file, a top-level source comment `// unused-check:ignore-file <reason>` (CSS/HTML/shell equivalent supported), or the existing `unused-check:keep <reason>` manual entry. Ignored files remain graph entry points so their dependencies are traversed. Report ignored paths and stale patterns; no default blanket ignores. File ignores suppress dynamic diagnostics originating in that file, not other files.
+- Run locally and in CI without building or running target-project scripts, fetching services, or accessing secrets. Use stable JSON diagnostics and human-readable summaries once CLI matures.
+
+## Parity target (not all implemented)
+
+| Area | Current prototype | Required before replacement |
+| --- | --- | --- |
+| Unused files and assets | Reachability for common script, HTML, CSS, manifest, image/font references | Improve Vite aliases, publicDir discovery and dynamic patterns; every tracked regular file is a candidate |
+| Imports and dependencies | Observed imports, unused/unlisted candidates, recognized tool binaries, ambient types, catalog/workspace declarations | Full workspace resolution and root discovery, arbitrary plugin binaries, production/dev separation, package exports/subpaths |
+| Exports and members | Unused export/type candidates, named/default re-export graph, duplicate alias detection and semantic enum/namespace member analysis | Additional semantic reference, runtime consumer and public package API cases |
+| Cycles | Runtime import SCC prototype | Accurate type-only and runtime resolution |
+| Framework/tool entry points | Initial script/test, Vite, GitHub Actions, Wrangler | Comprehensive supported-tool fixtures, configuration parsing and plugins |
+| Workspace and production modes | pnpm catalog/workspace checks, local workspace package subpaths, per-package dependencies and TS path aliases | Full monorepo graph and resolution, runtime vs development |
+| CLI and CI | JSON report; opt-in asset and dynamic strict modes | Stable issue codes, actionable text, exit codes, deterministic results; no automatic deletion |
+
+Compare representative pnpm + Vite projects and synthetic fixtures read-only; verify discrepancies before replacing any existing check. No automated deletion.
+
+## Prototype run
+
+`pnpm install --frozen-lockfile`, then `pnpm test`. From an inspected Git checkout run Node on this project's `src/cli.mjs` (the CLI reads the checkout's Git-tracked paths). The experimental output is not yet a production gate. `unusedSuspects` contains every currently unreferenced candidate regardless of unresolved references, with confidence details in `candidates` and `uncertain`. `--strict-assets` fails on all unused suspects and invalid ignore patterns; `--strict-dynamic` also fails on unsuppressed unresolved references.
+
+The package is private (not published to npm) while the initial compatibility checks mature. The reference comparison runs separately with pnpm test:parity; Knip is a development-only dependency. Tooling requirements and pinned versions are in package.json and the lockfile.
