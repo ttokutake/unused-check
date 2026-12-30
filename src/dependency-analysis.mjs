@@ -66,6 +66,7 @@ export function analyzeDependencies(root,graph,imports) {
       while(words[0]&&/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]))words.shift();
       if(words[0]==="pnpm"||words[0]==="npm"||words[0]==="npx"){
         const runner=words.shift();
+        if(runner!=="npx"&&words[0]==="install")continue;
         if(words[0]==="exec"||words[0]==="dlx")words.shift();
         else if(words[0]==="run"||words[0] in (manifests.get(manifest)?.scripts??{}))continue;
         if(runner==="npx"&&words[0]==="--yes")words.shift();

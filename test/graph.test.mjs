@@ -325,3 +325,12 @@ test("import.meta.resolve counts a package as used without importing its entry",
   const g=analyze(f.root,{tracked:f.tracked}),i=analyzeImports(f.root,g),d=analyzeDependencies(f.root,g,i);
   assert.ok(i.observedDependencies.knip);assert.deepEqual(d.unusedDependencyCandidates,[]);
 });
+test("package manager install commands are not binaries, explicit exec still is",async()=>{
+  const {analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const f=fixture({
+    "package.json":JSON.stringify({scripts:{setup:"pnpm install --frozen-lockfile && npm install && pnpm exec install"}})
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  const result=analyzeDependencies(f.root,g,{observedDependencies:{}});
+  assert.deepEqual(result.unlistedBinaryCandidates.map(x=>x.binary),["install"]);
+});
