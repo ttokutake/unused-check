@@ -2,6 +2,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve, relative, isAbsolute, sep } from "node:path";
 import { isBuiltin } from "node:module";
 import ts from "typescript";
+import {staticPaths} from "./static-paths.mjs";
 
 // First independent TypeScript/JavaScript analysis slice. Results are evidence,
 // not yet parity with Knip. Workspace, tool plugins, CommonJS and exported
@@ -23,7 +24,7 @@ export function analyzeImports(root, graph) {
     const r=ts.readConfigFile(configFile,ts.sys.readFile);
     if(!r.error) options={...options,...ts.parseJsonConfigFileContent(r.config,ts.sys,root).options};
   }
-  const external=new Map(), unlisted=[], unresolved=[], unknown=[], graphEdges=new Map();
+  const external=new Map(), observedBinaries=[], unlisted=[], unresolved=[], unknown=[], graphEdges=new Map();
   const known=new Set(Object.keys(graph.used));
   const src=[...known].filter(p=>/\.(?:[cm]?[jt]sx?)$/i.test(p));
   const asset=/\.(?:css|png|jpe?g|svg|ico|webp|avif|gif|woff2?|json|pdf|webmanifest|mp4|webm|wasm)(?:[?#]|$)/i;
@@ -34,7 +35,9 @@ export function analyzeImports(root, graph) {
     const f=resolve(root,file),manifest=manifestFor(file),allowed=declared(manifest);
     const sf=ts.createSourceFile(f,readFileSync(f,"utf8"),ts.ScriptTarget.Latest,true);
     const edges=new Set();graphEdges.set(file,edges);
-    function add(spec,node,typeOnly=false){
+    const paths=staticPaths(sf);
+    const hasChildProcess=sf.text.includes("child_process");
+    function add(spec,node,typeOnly=false,resolver){
       if(isBuiltin(spec)||/^(?:data:|https?:|virtual:|cloudflare:)/.test(spec))return;
       const line=sf.getLineAndCharacterOfPosition(node.getStart(sf)).line+1;
       const mapped=graph.localModules?.[file]?.[spec];
@@ -61,10 +64,17 @@ export function analyzeImports(root, graph) {
       const p=pkgName(spec);
       if(p===manifest.name)return;
       if(!external.has(p))external.set(p,[]);
-      external.get(p).push({file,line,specifier:spec});
+      external.get(p).push({file,line,specifier:spec,resolver});
       if(!allowed.has(p))unlisted.push({file,line,dependency:p});
     }
     function visit(n){
+      if(hasChildProcess && ts.isCallExpression(n) && ts.isIdentifier(n.expression) && str(n.arguments[0])){
+        const d=paths.declaration(n.expression);
+        if(d && ts.isImportSpecifier(d) && ["execFile","execFileSync","spawn","spawnSync"].includes((d.propertyName??d.name).text) &&
+           ["child_process","node:child_process"].includes(ts.findAncestor(d,ts.isImportDeclaration)?.moduleSpecifier.text)){
+          observedBinaries.push({file,line:sf.getLineAndCharacterOfPosition(n.getStart(sf)).line+1,binary:str(n.arguments[0])});
+        }
+      }
       if(ts.isImportDeclaration(n)||ts.isExportDeclaration(n)){
         const spec=str(n.moduleSpecifier);
         if(spec!==null)add(spec,n,Boolean(n.isTypeOnly||n.importClause?.isTypeOnly));
@@ -72,7 +82,7 @@ export function analyzeImports(root, graph) {
         (ts.isPropertyAccessExpression(n.expression)&&n.expression.name.text==="resolve"&&
           (n.expression.expression.getText(sf)==="require"||
           (ts.isCallExpression(n.expression.expression)&&n.expression.expression.expression.getText(sf)==="createRequire"))))){
-        const spec=str(n.arguments[0]);if(spec!==null)add(spec,n);else unknown.push({file,reason:"dynamic module specifier"});
+        const spec=str(n.arguments[0]);if(spec!==null)add(spec,n,false,ts.isPropertyAccessExpression(n.expression)?"module resolution":undefined);else unknown.push({file,reason:"dynamic module specifier"});
       }
       ts.forEachChild(n,visit);
     }
@@ -93,5 +103,5 @@ export function analyzeImports(root, graph) {
     }
   }
   for(const v of graphEdges.keys())if(!index.has(v))connect(v);
-  return {observedDependencies:Object.fromEntries(external),unlistedImportCandidates:unlisted,unresolvedImportCandidates:unresolved,runtimeCycles:cycles,unknown,coverage:"static reachable source imports only; package scripts, plugin consumers, workspace/catalog dependencies and exported-symbol rules not yet parity"};
+  return {observedBinaries,observedDependencies:Object.fromEntries(external),unlistedImportCandidates:unlisted,unresolvedImportCandidates:unresolved,runtimeCycles:cycles,unknown,coverage:"static reachable source imports only; package scripts, plugin consumers, workspace/catalog dependencies and exported-symbol rules not yet parity"};
 }

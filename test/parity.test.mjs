@@ -70,3 +70,21 @@ test("Knip Vite and Playwright plugins retain HTML and configured test entries",
   assert.deepEqual(knip.issues.filter(i=>i.files.length).map(i=>i.file).sort(),expected);
   assert.deepEqual(ours.assets.unusedSuspects,expected);
 });
+
+test("Knip comparison includes local-only exports, dev dependencies and child process binaries",()=>{
+  const {knip,ours}=compare({
+    "package.json":JSON.stringify({name:"tools-fixture",private:true,type:"module",
+      scripts:{build:"node build.js"},devDependencies:{"unused-tool":"1.0.0","live-lib":"1.0.0"}}),
+    "knip.json":JSON.stringify({entry:["build.js"],project:["**/*.js"]}),
+    "build.js":'import {execFileSync} from "node:child_process"; import {live} from "./lib.js"; import "live-lib"; execFileSync("missing-tool",[]); live();',
+    "lib.js":'export function helper(){}\nexport function live(){helper()}'
+  });
+  const names=category=>knip.issues.flatMap(item=>item[category].map(x=>x.name)).sort();
+  assert.deepEqual(names("exports"),["helper"]);
+  assert.deepEqual(ours.exports.unusedExports.map(x=>x.name),names("exports"));
+  assert.deepEqual(ours.exports.unusedExports[0].localCallLines,[2]);
+  assert.deepEqual(names("devDependencies"),["unused-tool"]);
+  assert.deepEqual(ours.dependencies.unusedDependencyCandidates.map(x=>x.name),names("devDependencies"));
+  assert.deepEqual(names("binaries"),["missing-tool"]);
+  assert.deepEqual(ours.dependencies.unlistedBinaryCandidates.map(x=>x.binary),names("binaries"));
+});

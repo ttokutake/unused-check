@@ -2,6 +2,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { resolve, relative, sep, posix } from "node:path";
 import { parse as yaml } from "yaml";
 import ts from "typescript";
+import {shellCommands} from "./shell.mjs";
 import picomatch from "picomatch";
 
 const groups=["dependencies","devDependencies","peerDependencies","optionalDependencies"];
@@ -12,6 +13,8 @@ const binProviders={
   knip:["knip"],tsx:["tsx"],"ts-node":["ts-node"],rollup:["rollup"],esbuild:["esbuild"],
 };
 const shellBuiltins=new Set(["node","npm","npx","pnpm","git","bash","sh","echo","cd","mkdir","rm","cp","mv","test","true","false","python","python3","pwsh","powershell","curl","java","javac","corepack","sleep","printf","cat","exit","env","set","export"]);
+
+const platformTools=new Set(["gh","jq","sha256sum","cmp","tar","cut","sort","find","grep","sed","awk","head","tail","wc","tr","tee"]);
 
 export function analyzeDependencies(root,graph,imports) {
   root=realpathSync(root);
@@ -34,7 +37,7 @@ export function analyzeDependencies(root,graph,imports) {
     const dir=posix.dirname(file);
     if(file==="package.json"||workspacePatterns.some(p=>typeof p==="string"&&!p.startsWith("!")&&picomatch.isMatch(dir,p))&&!workspacePatterns.some(p=>typeof p==="string"&&p.startsWith("!")&&picomatch.isMatch(dir,p.slice(1))))memberNames.set(pkg.name,file);
   }
-  const used=new Map(),unlistedBins=[],catalogIssues=[];
+  const used=new Map(),externalBinaries=[],unlistedBins=[],catalogIssues=[];
   const owner=file=>{
     let dir=posix.dirname(file);
     while(dir!=="."){const p=posix.join(dir,"package.json");if(manifests.has(p))return p;dir=posix.dirname(dir);}
@@ -48,7 +51,7 @@ export function analyzeDependencies(root,graph,imports) {
   }
   for(const [name,refs] of Object.entries(imports.observedDependencies))for(const ref of refs){
     const manifest=owner(ref.file);
-    mark(manifest,name,{file:ref.file,line:ref.line,reason:"module import"});
+    mark(manifest,name,{file:ref.file,line:ref.line,reason:ref.resolver??"module import",specifier:ref.specifier});
     const typePackage="@types/"+name.replace(/^@/,"").replace("/","__");
     if(declared(manifest,typePackage))mark(manifest,typePackage,{file:ref.file,line:ref.line,reason:"types of imported package"});
   }
@@ -57,27 +60,37 @@ export function analyzeDependencies(root,graph,imports) {
     const packagePath=memberNames.get(name);
     if(packagePath&&targets.some(target=>owner(target)===packagePath)&&owner(file)!==packagePath)mark(owner(file),name,{file,reason:"workspace package import",specifier:spec});
   }
+  function binary(manifest,file,bin,{line,runner=false,reason="script binary"}={}){
+    if(!bin || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(bin) || shellBuiltins.has(bin))return;
+    const providers=Object.hasOwn(binProviders,bin)?binProviders[bin]:[bin];
+    const matching=providers.filter(n=>declared(manifest,n));
+    if(matching.length)for(const name of matching)mark(manifest,name,{file,line,reason,binary:bin});
+    else if(!runner && platformTools.has(bin))externalBinaries.push({file,line,binary:bin,reason:"platform tool"});
+    else unlistedBins.push({manifest,file,line,binary:bin,possibleProviders:providers});
+  }
+  for(const {file,line,binary:bin} of imports.observedBinaries??[]){
+    binary(owner(file),file,bin,{line,reason:"child process"});
+  }
   function command(manifest,file,script){
     if(typeof script!=="string")return;
-    // Parse only obvious command segments; unknown tool wrappers stay a
-    // coverage limitation, rather than evaluating shell or package code.
-    for(const segment of script.split(/&&|\|\||[;\n|]/)){
-      const words=segment.match(/"[^"]*"|'[^']*'|[^\s]+/g)??[];
-      while(words[0]&&/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]))words.shift();
-      if(words[0]==="pnpm"||words[0]==="npm"||words[0]==="npx"){
-        const runner=words.shift();
-        if(runner!=="npx"&&words[0]==="install")continue;
-        if(words[0]==="exec"||words[0]==="dlx")words.shift();
-        else if(words[0]==="run"||words[0] in (manifests.get(manifest)?.scripts??{}))continue;
-        if(runner==="npx"&&words[0]==="--yes")words.shift();
+    for(const words of shellCommands(script)){
+      const runner=["pnpm","npm","npx"].includes(words[0])?words.shift():null;
+      if(runner){
+        if(runner==="pnpm" && (words[0]==="dlx" || words[0]?.startsWith("--package=")))continue;
+        if(runner!=="npx" && ["install","ci","run","run-script"].includes(words[0]))continue;
+        if(words[0]==="exec")words.shift();
+        else if(runner!=="npx" && Object.hasOwn(manifests.get(manifest)?.scripts??{},words[0]))continue;
+        if(runner==="npx" && words[0]==="--yes")words.shift();
+        if(words[0]==="--")words.shift();
       }
-      const raw=words[0]?.replace(/^["']|["']$/g,"");
+      const raw=words[0];
       const localBin=raw?.match(/(?:^|\/)node_modules\/\.bin\/([\w.-]+)$/)?.[1];
+      if(localBin && raw.startsWith("$RUNNER_TEMP/")){
+        externalBinaries.push({file,binary:localBin,reason:"runner temporary directory"});
+        continue;
+      }
       const bin=localBin??raw;
-      if(!bin||bin.startsWith("-")||bin.includes("/")||bin.includes("$")||shellBuiltins.has(bin))continue;
-      const providers=binProviders[bin]??[bin],matching=providers.filter(n=>declared(manifest,n));
-      if(matching.length)for(const name of matching)mark(manifest,name,{file,reason:"script binary",binary:bin});
-      else unlistedBins.push({manifest,file,binary:bin,possibleProviders:providers});
+      binary(manifest,file,bin,{runner:!!runner||!!localBin});
       if(bin==="vitest"&&words.some(w=>w.startsWith("--coverage"))&&declared(manifest,"@vitest/coverage-v8"))
         mark(manifest,"@vitest/coverage-v8",{file,reason:"Vitest coverage option"});
     }
@@ -131,5 +144,5 @@ export function analyzeDependencies(root,graph,imports) {
     if(refs)usedDependencies.push({file,group,name,refs});
     else unusedDependencyCandidates.push({file,group,name});
   }
-  return {usedDependencies,unusedDependencyCandidates,unlistedDependencies,unlistedBinaryCandidates:unlistedBins,catalogIssues,diagnostics,workspaceMembers:[...memberNames].map(([name,path])=>({name,path})),coverage:"static imports, recognized script commands, Vitest coverage, tsconfig types/extends, pnpm catalog and workspace declarations; plugin and workspace entry reachability still incomplete"};
+  return {usedDependencies,unusedDependencyCandidates,unlistedDependencies,unlistedBinaryCandidates:unlistedBins,externalBinaries,catalogIssues,diagnostics,workspaceMembers:[...memberNames].map(([name,path])=>({name,path})),coverage:"static imports, recognized script commands, Vitest coverage, tsconfig types/extends, pnpm catalog and workspace declarations; plugin and workspace entry reachability still incomplete"};
 }

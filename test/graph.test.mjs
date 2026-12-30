@@ -212,7 +212,7 @@ test("package resolvers and framework runtime specifiers are not false unlisted 
     "package.json":JSON.stringify({name:"fixture",dependencies:{"pdfjs-dist":"1",react:"1"},devDependencies:{"@types/react":"1",wrangler:"1"}}),
     "index.html":'<script type="module" src="/src/main.ts"></script>',
     "src/main.ts":'import {createRequire} from "node:module"; import "react"; import "cloudflare:workers"; createRequire(import.meta.url).resolve("pdfjs-dist/package.json");',
-    ".github/workflows/ci.yml":'on: push\njobs:\n  build:\n    steps:\n      - run: >-\n          "$RUNNER_TEMP/cli/node_modules/.bin/wrangler" deploy\n'
+    ".github/workflows/ci.yml":'on: push\njobs:\n  build:\n    steps:\n      - run: >-\n          "./node_modules/.bin/wrangler" deploy\n'
   });
   const g=analyze(f.root,{tracked:f.tracked}),i=analyzeImports(f.root,g),d=analyzeDependencies(f.root,g,i);
   assert.ok(i.observedDependencies["pdfjs-dist"]);assert.ok(!i.observedDependencies["cloudflare:workers"]);
@@ -470,4 +470,81 @@ test("Miniflare class consumers require the same worker and a matching Vite bund
   const disabled=analyze(f.root,{tracked:f.tracked,cloudflare:false});
   assert.deepEqual(disabled.runtimeBindings,[]);
   assert.ok(unused(disabled).includes("worker.ts:Store"));
+});
+
+test("workflow commands distinguish shell syntax, platform tools and package binaries",async()=>{
+  const {analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const f=fixture({
+    "package.json":JSON.stringify({devDependencies:{typescript:"1",vite:"1",wrangler:"1",unused:"1"}}),
+    ".github/workflows/ci.yml":`on: push
+jobs:
+  test:
+    steps:
+      - run: |
+          # fake-tool && bogus
+          for n in 1 2; do
+            result=$(gh api /runs | jq -r '
+              .items | select(.name == "abc") |
+              .[0]')
+            case "$result" in
+              ok) pnpm exec tsc ;;
+              *) echo 'bad | bogus' ;;
+            esac
+          done
+          if [[ -f file || flag == true ]]; then
+            MODE=test vite build && unknown-tool
+          else
+            echo "$(sha256sum file | cut -d' ' -f1)"
+          fi
+          "$RUNNER_TEMP/cli/node_modules/.bin/wrangler" deploy
+          case "$mode" in build) pnpm exec missing-build ;; esac
+          pnpm dlx some-remote
+          pnpm exec jq`
+  });
+  const check=githubActions=>analyzeDependencies(f.root,analyze(f.root,{tracked:f.tracked,githubActions}),{observedDependencies:{}});
+  const r=check(true);
+  assert.deepEqual(r.usedDependencies.map(x=>x.name),["typescript","vite"]);
+  assert.deepEqual(r.unusedDependencyCandidates.map(x=>x.name),["wrangler","unused"]);
+  assert.deepEqual(r.externalBinaries.map(x=>x.binary),["gh","jq","sha256sum","cut","wrangler"]);
+  assert.deepEqual(r.unlistedBinaryCandidates.map(x=>x.binary),["unknown-tool","missing-build","jq"]);
+  assert.deepEqual(check(false).usedDependencies,[]);
+});
+
+test("child processes respect import aliases and shadowing, and resolution retains subpaths",async()=>{
+  const {analyzeImports}=await import("../src/js-analysis.mjs");
+  const {analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const f=fixture({
+    "package.json":JSON.stringify({scripts:{build:"node build.mjs"},dependencies:{assets:"1",unused:"1"},devDependencies:{typescript:"1"}}),
+    "build.mjs":`import {execFileSync as run} from "node:child_process";
+      import {createRequire} from "node:module";
+      createRequire(import.meta.url).resolve("assets/package.json");
+      run("tsc",["--noEmit"]);
+      run("missing",[]);
+      run("sha256sum",["out"]);
+      function sample(run){run("unused",[])}`
+  });
+  const g=analyze(f.root,{tracked:f.tracked}),r=analyzeDependencies(f.root,g,analyzeImports(f.root,g));
+  assert.deepEqual(r.unusedDependencyCandidates.map(x=>x.name),["unused"]);
+  assert.deepEqual(r.unlistedBinaryCandidates.map(x=>x.binary),["missing"]);
+  assert.equal(r.externalBinaries[0].binary,"sha256sum");
+  assert.equal(r.usedDependencies.find(x=>x.name==="typescript").refs[0].line,4);
+  const [proof]=r.usedDependencies.find(x=>x.name==="assets").refs;
+  assert.equal(proof.specifier,"assets/package.json");
+  assert.equal(proof.reason,"module resolution");
+});
+
+test("unused export evidence distinguishes local calls from shadowed names and recursion",async()=>{
+  const {analyzeExports}=await import("../src/export-analysis.mjs");
+  const f=fixture({
+    "index.html":'<script src="/main.js"></script>', "main.js":'import "./lib.js";',
+    "lib.js":`export function local(){}
+      export function shadow(){}
+      export function recursive(){recursive()}
+      function test(shadow){shadow()}
+      local();`
+  });
+  const r=analyzeExports(f.root,analyze(f.root,{tracked:f.tracked}));
+  assert.deepEqual(r.unusedExports.map(x=>[x.name,x.localCallLines]),[
+    ["local",[5]],["shadow",undefined],["recursive",undefined]
+  ]);
 });

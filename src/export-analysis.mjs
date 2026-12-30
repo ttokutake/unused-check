@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { resolve, relative, sep, posix, isAbsolute } from "node:path";
 import ts from "typescript";
+import {staticPaths} from "./static-paths.mjs";
 
 const script = /\.[cm]?[jt]sx?$/i;
 const str = node => node && ts.isStringLiteralLike(node) ? node.text : null;
@@ -33,6 +34,7 @@ export function analyzeExports(root, graph) {
   for(const file of [...known].sort()){
     const sf=ts.createSourceFile(file,readFileSync(resolve(root,file),"utf8"),ts.ScriptTarget.Latest,true);
     const table=new Map();tables.set(file,table);
+    const bindingsInFile=staticPaths(sf);
     for(const binding of graph.runtimeBindings??[]){
       if(binding.entry!==file)continue;
       if(sf.statements.some(n=>ts.isClassDeclaration(n) && n.name?.text===binding.name &&
@@ -88,6 +90,15 @@ export function analyzeExports(root, graph) {
       } else if(n.name&&ts.isIdentifier(n.name)) add(n.name.text,n,{local:n.name.text,typeOnly});
     }
     function visit(n){
+      // A local caller needs the function, even if no importer needs its export.
+      if(ts.isCallExpression(n) && ts.isIdentifier(n.expression) && table.has(n.expression.text)){
+        const item=table.get(n.expression.text);
+        const decl=bindingsInFile.declaration(n.expression);
+        if(decl && ts.isFunctionDeclaration(decl) && decl.parent===sf && flag(decl,ts.SyntaxKind.ExportKeyword) &&
+           !ts.findAncestor(n,parent=>parent===decl)){
+          (item.localCallLines??=[]).push(loc(n));
+        }
+      }
       if(ts.isIdentifier(n)&&namespaces.has(n.text)&&!ts.isNamespaceImport(n.parent)){
         const parent=n.parent;
         const set=namespaceUses.get(n.text);
@@ -146,7 +157,7 @@ export function analyzeExports(root, graph) {
       if(seen.has(key(file,record.name)))continue;
       const {name,line,typeOnly}=record;
       const possibleRuntimeConsumers=runtimeClassNames.get(name);
-      (typeOnly?unusedTypes:unusedExports).push({file,name,line,...(possibleRuntimeConsumers?{possibleRuntimeConsumers}:{})});
+      (typeOnly?unusedTypes:unusedExports).push({file,name,line,...(record.localCallLines?{localCallLines:record.localCallLines}:{}),...(possibleRuntimeConsumers?{possibleRuntimeConsumers}:{})});
     }
     for(const [symbol,names] of group)if(names.length>1)sameSymbolAliases.push({file,symbol,names});
   }
