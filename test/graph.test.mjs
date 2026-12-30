@@ -317,3 +317,11 @@ test("dynamic enum value use preserves all members instead of claiming unused",a
   const g=analyze(f.root,{tracked:f.tracked});
   assert.deepEqual(analyzeMembers(f.root,g).enumMembers,[]);
 });
+
+test("import.meta.resolve counts a package as used without importing its entry",async()=>{
+  const {analyzeImports}=await import("../src/js-analysis.mjs");
+  const {analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const f=fixture({"package.json":'{"scripts":{"compare":"node compare.mjs"},"devDependencies":{"knip":"1"}}',"compare.mjs":'console.log(import.meta.resolve("knip"));'});
+  const g=analyze(f.root,{tracked:f.tracked}),i=analyzeImports(f.root,g),d=analyzeDependencies(f.root,g,i);
+  assert.ok(i.observedDependencies.knip);assert.deepEqual(d.unusedDependencyCandidates,[]);
+});

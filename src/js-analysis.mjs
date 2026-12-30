@@ -64,7 +64,7 @@ export function analyzeImports(root, graph) {
       if(ts.isImportDeclaration(n)||ts.isExportDeclaration(n)){
         const spec=str(n.moduleSpecifier);
         if(spec!==null)add(spec,n,Boolean(n.isTypeOnly||n.importClause?.isTypeOnly));
-      }else if(ts.isCallExpression(n)&&(n.expression.kind===ts.SyntaxKind.ImportKeyword||n.expression.getText(sf)==="require"||
+      }else if(ts.isCallExpression(n)&&(n.expression.kind===ts.SyntaxKind.ImportKeyword||["require","import.meta.resolve"].includes(n.expression.getText(sf))||
         (ts.isPropertyAccessExpression(n.expression)&&n.expression.name.text==="resolve"&&
           (n.expression.expression.getText(sf)==="require"||
           (ts.isCallExpression(n.expression.expression)&&n.expression.expression.expression.getText(sf)==="createRequire"))))){
