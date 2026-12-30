@@ -68,5 +68,5 @@ export function staticPaths(sf) {
     }
     return false;
   }
-  return {unwrap,path,guardedRead};
+  return {unwrap,path,guardedRead,declaration};
 }

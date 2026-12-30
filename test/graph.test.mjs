@@ -410,3 +410,64 @@ test("staging a Vite publicDir only retains referenced assets and their source t
   assert.deepEqual(g.unusedSuspects,["src/pwa/dead.png"]);
   assert.match(g.used["src/pwa/used.png"].at(-1).why,/vite.config.ts:4 copy/);
 });
+
+test("literal map inputs retain correlated filenames and one-hop copies only",()=>{
+  const f=fixture({
+    "package.json":'{"scripts":{"seed":"node seed.mjs"}}',
+    "seed.mjs":`import {readFileSync,copyFileSync} from "node:fs";
+      function copy(file){copyFileSync(\`images/\${file}\`, "output");}
+      [{id:"tree"},{id:"sea"}].map(item=>{
+        const video=item.id==="sea";
+        const name=item.id+(video?".mp4":".jpg");
+        readFileSync(\`images/\${name}\`);
+        return {thumb:copy(\`\${item.id}-thumb.jpg\`)};
+      });
+      copy(runtimeInput);`,
+    "images/tree.jpg":"", "images/sea.mp4":"", "images/sea.jpg":"", "images/tree.mp4":"",
+    "images/tree-thumb.jpg":"", "images/sea-thumb.jpg":"", "images/dead-thumb.jpg":""
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unusedSuspects,["images/dead-thumb.jpg","images/sea.jpg","images/tree.mp4"]);
+  assert.equal(g.resolvedReads.length,4);
+  assert.equal(g.resolvedReads.find(r=>r.target==="images/sea-thumb.jpg").viaLine,7);
+  assert.deepEqual(g.unresolved.map(r=>r.line),[2]);
+  assert.ok(g.possibleDynamicReferences["images/dead-thumb.jpg"]);
+});
+
+test("incomplete map rows, shadowed bindings and conditional reads remain uncertain",()=>{
+  const f=fixture({
+    "index.html":'<script src="main.js"></script>',
+    "main.js":`[{id:"used"},{other:"absent"}].map(item=>readFileSync(\`img/\${item.id}.png\`));
+      [{id:"skip"}].map(item=>{if(enabled)readFileSync(\`img/\${item.id}.png\`)});
+      [{id:"skip"}].map(item=>{const readFileSync=mock; readFileSync(\`img/\${item.id}.png\`)});
+      [{id:"skip"}].map(item=>{function nested(item){readFileSync(\`img/\${item.id}.png\`)}});
+      [{id:runtime}].map(item=>readFileSync(\`img/\${item.id}.png\`));`,
+    "img/used.png":"", "img/skip.png":""
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unusedSuspects,["img/skip.png"]);
+  assert.deepEqual(g.unresolved.map(r=>r.line),[1,2,3,4,5]);
+});
+
+test("Miniflare class consumers require the same worker and a matching Vite bundle",async()=>{
+  const {analyzeExports}=await import("../src/export-analysis.mjs");
+  const f=fixture({
+    "index.html":'<script src="/test.ts"></script>',
+    "test.ts":`import {build} from "vite"; import "./other";
+      const bundle=await build({build:{ssr:fileURLToPath(new URL("./worker.ts",import.meta.url))}});
+      new Miniflare(convertV4MiniflareOptions({workers:[
+        {modules:[{contents:bundle.output[0].code}],durableObjects:{
+          DB:{className:"Store"},REMOTE:{className:"Remote",scriptName:"external"}}},
+        {modules:[{contents:unknown.output[0].code}],durableObjects:{OTHER:{className:"Unused"}}}
+      ]}));`,
+    "worker.ts":"export class Store{} export class Unused{} export class Remote{}",
+    "other.ts":"export class Store{}"
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.runtimeBindings,[{file:"test.ts",line:3,entry:"worker.ts",name:"Store",binding:"DB"}]);
+  const unused=graph=>analyzeExports(f.root,graph).unusedExports.map(x=>x.file+":"+x.name).sort();
+  assert.deepEqual(unused(g),["other.ts:Store","worker.ts:Remote","worker.ts:Unused"]);
+  const disabled=analyze(f.root,{tracked:f.tracked,cloudflare:false});
+  assert.deepEqual(disabled.runtimeBindings,[]);
+  assert.ok(unused(disabled).includes("worker.ts:Store"));
+});

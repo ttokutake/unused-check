@@ -8,6 +8,8 @@ import valueParser from "postcss-value-parser";
 import { parse as yaml } from "yaml";
 import picomatch from "picomatch";
 import {viteConfig,aliasTarget} from "./vite.mjs";
+import {workerBindings} from "./miniflare.mjs";
+import {finiteReads} from "./finite-reads.mjs";
 import {staticPaths} from "./static-paths.mjs";
 import {createProjectModel} from "./project-model.mjs";
 
@@ -43,7 +45,7 @@ export function analyze(root, {
   const model=createProjectModel(files,text);
   const vite=viteConfig(files,text,unknown);
   publicDir ??= vite.publicDir ?? "public";
-  const resolvedReads=[], optionalReads=[];
+  const resolvedReads=[], optionalReads=[], runtimeBindings=[];
   const localModules=Object.create(null);
   function localImport(from,specifier,why) {
     const target=aliasTarget(vite.aliases,specifier.split(/[?#]/)[0]);
@@ -140,6 +142,8 @@ export function analyze(root, {
   function js(from, source) {
     const sf=ts.createSourceFile(from,source,ts.ScriptTarget.Latest,true);
     const paths=staticPaths(sf);
+    const lineOf=node=>sf.getLineAndCharacterOfPosition(node.getStart(sf)).line+1;
+    const finite=new Set();
     for(const range of ts.getLeadingCommentRanges(source,0)??[]) {
       const raw=source.slice(range.pos,range.end);
       ignoreComment(from,raw.startsWith("//")?raw.slice(2):raw.slice(2,-2));
@@ -150,7 +154,29 @@ export function analyze(root, {
         const v=literal(n.moduleSpecifier);if(v!==null)localImport(from,v,"module import");
       }
       if(ts.isCallExpression(n)||ts.isNewExpression(n)) {
+        if(cloudflare!==false && ts.isNewExpression(n)){
+          for(const binding of workerBindings(n,paths)){
+            if(!files.has(binding.entry))continue;
+            runtimeBindings.push({...binding,file:from,line:lineOf(n)});
+            ref(from,binding.entry,"Miniflare binding "+binding.binding+" at "+from+":"+lineOf(n));
+          }
+        }
         const name=n.expression.getText(sf);
+        if(ts.isCallExpression(n) && name.endsWith(".map")){
+          const counts=new Map();
+          for(const {call,via,target,rowCount} of finiteReads(n,paths)){
+            const path=posix.normalize(target);
+            if(!files.has(path))continue;
+            const line=lineOf(call), viaLine=via?lineOf(via):undefined;
+            ref(from,path,"literal map at "+from+":"+lineOf(n)+(via?" via line "+viaLine:"")+" read at "+line);
+            resolvedReads.push({file:from,line,viaLine,mapLine:lineOf(n),target:path,expression:call.arguments[0].getText(sf).slice(0,120)});
+            if(!via){
+              const count=(counts.get(call)??0)+1;
+              counts.set(call,count);
+              if(count===rowCount)finite.add(call);
+            }
+          }
+        }
         const args=n.arguments??[];
         const first=args[0], val=first?literal(first):null;
         const read=name==="readFileSync"||name==="readFile";
@@ -187,7 +213,7 @@ export function analyze(root, {
                 detail.possibleFiles=[...files].filter(f=>f.startsWith(prefix)&&f.endsWith(tail)).sort();
               }
             }
-            unknown.push(detail);
+            if(!finite.has(n))unknown.push(detail);
           }
         }
       }
@@ -359,6 +385,7 @@ export function analyze(root, {
   const possibleDynamicReferences=Object.fromEntries(candidates.map(file=>[file,reachableUnknown.filter(u=>u.possibleFiles?.includes(file)).map(({file,reason,expression})=>({file,reason,expression}))]).filter(([,matches])=>matches.length));
   for(const item of reachableUnknown)if(used.has(item.file))item.trace=used.get(item.file);
   return {
+    runtimeBindings:runtimeBindings.filter(r=>used.has(r.file)),
     optionalReads:optionalReads.filter(r=>used.has(r.file)),
     resolvedReads:resolvedReads.filter(r=>used.has(r.file)),
     used:Object.fromEntries(used), localModules, possibleDynamicReferences,
