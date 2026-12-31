@@ -1,0 +1,5 @@
+# Isolated Cargo inputs and experiment notes outside the JS graph.
+prototype/Cargo.toml
+prototype/Cargo.lock
+prototype/src/main.rs
+prototype/README.md

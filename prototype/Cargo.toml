@@ -1,0 +1,15 @@
+[package]
+name = "unused-check-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+oxc_allocator = "0.165.1"
+oxc_parser = "0.165.1"
+oxc_span = "0.165.1"
+serde_json = "1"
+
+[profile.release]
+strip = true

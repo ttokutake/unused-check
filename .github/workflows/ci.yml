@@ -37,6 +37,10 @@ jobs:
         run: pnpm test
       - name: Compare reference fixture
         run: pnpm test:parity
+      - name: Build isolated Rust probe
+        run: cargo build --locked --manifest-path prototype/Cargo.toml
+      - name: Compare native probe, local launcher and TypeScript control
+        run: node --test prototype/test.mjs
   verify:
     if: always()
     needs: [test]

@@ -86,3 +86,5 @@ The [official issue types](https://knip.dev/reference/issue-types) below are com
 | cycles | Verified | duplicate default symbols | `modules.runtimeCycles` identifies a two-file runtime cycle and excludes inline type-only imports. Components may contain multiple cycle paths. Severity and path enumeration can differ |
 
 When GitHub Actions analysis is enabled, a direct local call passing a path joined under a `RUNNER_TEMP` field can add `possibleCallers` to a dynamic read. The field may belong to a function parameter. A direct or destructured `process.env.GITHUB_EVENT_PATH` can supply a `runtimeOrigin`. Neither hint reads the environment or suppresses warnings.
+
+The [isolated Rust experiment](prototype/README.md) compares a limited static module graph. The JS CLI remains the production candidate.
