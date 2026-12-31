@@ -1,140 +1,150 @@
-# Native graph experiment
+<a id="native-graph-experiment"></a>
+# Rust による参照グラフの実験
 
-This developer-only probe takes explicit repository-relative entry paths. It reads Git-tracked JS, JSX, TS, TSX, MJS, CJS, MTS and CTS under `src/`. It follows static relative ESM imports (including types) and re-exports, trying exact paths, extensions and directory indexes in that order. The result contains sorted, deduplicated file edges and unreachable source paths. Exit codes are 0 for no unreachable files, 1 for candidates and 2 for input or parser errors. The experiment assumes a trusted, case-correct checkout with ordinary UTF-8 filenames and no links.
+開発用の試作です。入口をリポジトリ相対パスで指定し、`src/` 以下で Git が追跡する JS、JSX、TS、TSX、MJS、CJS、MTS、CTS を読み取ります。相対パスによる静的な ESM import（型を含む）と再公開を、完全一致、拡張子の補完、ディレクトリの index の順に解決します。ファイル間の参照と到達できないソースのパスを重複なく整列して返します。到達できないファイルがなければ終了コード 0、候補があれば 1、入力または構文解析のエラーは 2 です。信頼できる作業ツリーで、大文字・小文字が正しく、ファイル名が通常の UTF-8 で、リンクがないことを前提とします。
 
-The existing JS CLI remains the reference for full analysis. `reference.mjs` is a smaller TypeScript parser control for this experiment. Each side parses a reachable file once. The Rust side reads Oxc's module record and uses Oxc Resolver against an in-memory index of tracked paths. A shared resolution contract keeps the trial limited to tracked paths. Missing targets, packages, dynamic imports, CommonJS calls, TypeScript aliases and Vite transformations are out of scope. In this explicit-entry mode neither probe discovers test, HTML or Worker entries, interprets ignores, nor reports the other Knip categories. Never delete files based on this output.
+全体解析の基準は既存の JS CLI です。この実験の比較用には TypeScript パーサーを使う小さな `reference.mjs` を用意しました。双方とも到達したファイルを1回ずつ解析します。Rust 側は Oxc のモジュール情報を読み、追跡パスをメモリ上に索引化して Oxc Resolver で解決します。共通の解決規則で対象を追跡パスに限定します。参照先の欠落、パッケージ、動的 import、CommonJS 呼び出し、TypeScript の別名、Vite の変換は範囲外です。この入口指定モードでは双方ともテスト・HTML・Worker の入口を自動検出せず、除外の解釈や Knip の他分類の報告もしません。結果だけでファイルを削除しないでください。
 
-## Reproduce
+<a id="reproduce"></a>
+## 再現方法
 
-From the project root after installing JS dependencies, use these commands.
+JS の依存をインストール後、プロジェクトのルートで以下を実行します。
 
 ```sh
 cargo build --locked --manifest-path prototype/Cargo.toml
 node --test prototype/test.mjs
 cargo build --release --locked --manifest-path prototype/Cargo.toml
 repo=$PWD
-# In the root of an isolated Git checkout with a tracked src/main.ts
+# src/main.ts を追跡する隔離した Git 作業ツリーのルートに移動してから実行
 node "$repo/prototype/reference.mjs" src/main.ts
 "$repo/prototype/target/release/unused-check-probe" src/main.ts
 ```
 
-The test compares both implementations and a staged launcher on a cycle, a type import, directory resolution, an orphan, a connected file, a missing entry and invalid syntax. It also checks failure when the platform package is absent. The experiment uses Cargo's default target directory unless `CARGO_TARGET_DIR` is set.
+テストでは両実装と仮配置したランチャーで、循環、型 import、ディレクトリ解決、孤立ファイル、そのファイルを接続した状態、入口の欠落、構文エラーを比較します。プラットフォーム別パッケージがない場合の失敗も確認します。`CARGO_TARGET_DIR` が未指定なら Cargo の既定の出力先を使います。
 
-## Profile before porting
+<a id="profile-before-porting"></a>
+## 移植前の処理時間
 
-A temporary instrumented copy of the full JS CLI measured seven isolated checkouts on Linux x64. Median time through JSON formatting was 2,110 ms. Node startup and module loading accounted for 448 ms. Median phase times were 514 ms for the asset graph, 130 ms for imports, 231 ms for exports, 15 ms for dependency checks and 746 ms for semantic member checks. Medians are independent. Timers around explicit TypeScript calls measured 429 ms for source creation (125 calls, 62 distinct filename strings), 178 ms for program creation and 45 ms for resolution. Timed synchronous file reads and metadata calls totaled 40 ms. These nested timings overlap the phases and omit internal compiler calls. Absolute and relative spellings can identify the same file.
+Linux x64 で計測用に複製した JS CLI の全体解析を7件の隔離した作業ツリーで測りました。JSON 整形までの中央値は 2,110 ms、Node の起動とモジュール読み込みは 448 ms でした。工程ごとの中央値はアセットグラフ 514 ms、import 130 ms、export 231 ms、依存検査 15 ms、メンバーの意味解析 746 ms です。中央値は個別に求めています。明示的な TypeScript 呼び出しの内訳はソース生成 429 ms（125回、ファイル名文字列62種類）、プログラム生成 178 ms、解決 45 ms でした。計測対象の同期ファイル読み込みとメタデータ取得は計 40 ms でした。これらは工程の計測と重複し、コンパイラ内部の呼び出しは含みません。絶対パスと相対パスが同一ファイルを表す場合もあります。
 
-The next JS control should reuse immutable parsed sources where safe and cache resolution by importer and compiler settings. Avoid sharing mutable bound nodes between incompatible programs. TypeScript type-level behavior still needs an independent parity check.
+次の JS 比較実装では、安全な範囲で解析済みの不変ソースを再利用し、参照元とコンパイラ設定ごとに解決結果をキャッシュします。互換性のないプログラム間で束縛済みの可変ノードを共有しないようにします。TypeScript の型レベルの挙動は別途照合が必要です。
 
-## Measurement
+<a id="measurement"></a>
+## 計測
 
-The table compares **only the static graph slice**. It includes process startup, Git enumeration, source reads, parsing, resolution, traversal and JSON output. All runs used the same Linux x64 host and release binary. Each cell is median cold ms / median warm ms / maximum RSS MiB. A small native parent used a monotonic clock and Linux `wait4`. RSS is a process high-water mark, not the sum of simultaneous launcher and child memory. Each cold sample requested source page eviction with `POSIX_FADV_DONTNEED`. OS metadata, executable and library caches could remain warm. Warm runs are also fresh processes. Three cold and three warm launches per command alternated with rotating command order. This is exploratory, especially for short processes.
+以下は**静的グラフの範囲だけ**の比較です。プロセス起動、Git 列挙、ソース読み込み、構文解析、解決、探索、JSON 出力を含みます。同じ Linux x64 ホストとリリースビルドを使用しました。各欄はコールド時の中央値（ms）／ウォーム時の中央値（ms）／最大 RSS（MiB）です。小さなネイティブの親プロセスが単調時計と Linux の `wait4` で計測しました。RSS は個別プロセスの最大値で、ランチャーと子の同時使用量の合計ではありません。コールド時は毎回 `POSIX_FADV_DONTNEED` でソースのページ破棄を要求しましたが、OS のメタデータ、実行ファイル、ライブラリのキャッシュは残り得ます。ウォーム時も新しいプロセスで起動します。コマンド順を入れ替え、各コマンドをコールドとウォームで交互に3回ずつ起動しました。特に短い処理では参考値です。
 
-| Case | Edges | Unreachable | TS control | Rust | Node + Rust |
+| 対象 | 参照辺 | 未到達 | TS 比較用 | Rust | Node + Rust |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| App 1 | 10 | 0 | 546.3 / 567.8 / 106.1 | 8.0 / 7.9 / 4.2 | 67.8 / 63.0 / 29.3 |
-| App 2 | 1 | 0 | 474.5 / 647.1 / 101.6 | 8.6 / 6.8 / 4.2 | 62.0 / 96.9 / 29.4 |
-| App 3 | 55 | 8 | 564.7 / 551.2 / 106.5 | 10.9 / 6.3 / 4.0 | 66.7 / 62.2 / 29.3 |
-| App 4 | 22 | 4 | 523.7 / 603.0 / 109.7 | 9.2 / 11.6 / 4.2 | 83.9 / 81.9 / 29.2 |
-| App 5 | 2 | 0 | 501.5 / 505.5 / 102.1 | 6.0 / 6.0 / 4.0 | 68.6 / 63.1 / 29.4 |
-| App 6 | 3 | 9 | 522.7 / 505.1 / 101.6 | 9.8 / 7.3 / 4.0 | 69.3 / 94.6 / 29.4 |
-| App 7 | 5 | 4 | 593.0 / 559.4 / 105.5 | 6.8 / 11.9 / 4.0 | 84.9 / 66.8 / 29.3 |
-| 100 files | 98 | 1 | 452.8 / 500.3 / 95.1 | 16.7 / 6.2 / 3.9 | 81.5 / 61.0 / 29.3 |
-| 1000 files | 998 | 1 | 978.4 / 696.6 / 112.4 | 310.9 / 25.2 / 4.8 | 300.9 / 79.9 / 29.3 |
-| 5000 files | 4998 | 1 | 2764.1 / 1127.6 / 117.0 | 1550.8 / 128.3 / 9.1 | 1573.4 / 162.8 / 29.4 |
+| アプリ 1 | 10 | 0 | 546.3 / 567.8 / 106.1 | 8.0 / 7.9 / 4.2 | 67.8 / 63.0 / 29.3 |
+| アプリ 2 | 1 | 0 | 474.5 / 647.1 / 101.6 | 8.6 / 6.8 / 4.2 | 62.0 / 96.9 / 29.4 |
+| アプリ 3 | 55 | 8 | 564.7 / 551.2 / 106.5 | 10.9 / 6.3 / 4.0 | 66.7 / 62.2 / 29.3 |
+| アプリ 4 | 22 | 4 | 523.7 / 603.0 / 109.7 | 9.2 / 11.6 / 4.2 | 83.9 / 81.9 / 29.2 |
+| アプリ 5 | 2 | 0 | 501.5 / 505.5 / 102.1 | 6.0 / 6.0 / 4.0 | 68.6 / 63.1 / 29.4 |
+| アプリ 6 | 3 | 9 | 522.7 / 505.1 / 101.6 | 9.8 / 7.3 / 4.0 | 69.3 / 94.6 / 29.4 |
+| アプリ 7 | 5 | 4 | 593.0 / 559.4 / 105.5 | 6.8 / 11.9 / 4.0 | 84.9 / 66.8 / 29.3 |
+| 100 ファイル | 98 | 1 | 452.8 / 500.3 / 95.1 | 16.7 / 6.2 / 3.9 | 81.5 / 61.0 / 29.3 |
+| 1000 ファイル | 998 | 1 | 978.4 / 696.6 / 112.4 | 310.9 / 25.2 / 4.8 | 300.9 / 79.9 / 29.3 |
+| 5000 ファイル | 4998 | 1 | 2764.1 / 1127.6 / 117.0 | 1550.8 / 128.3 / 9.1 | 1573.4 / 162.8 / 29.4 |
 
-Each app used a fixed local checkout and its primary HTML module as the only entry. The synthetic chains use tracked paths `src/m00000.ts` through `src/m{N-1}.ts` with five-digit indices. Each file declares `export const v{i}:number={i};`. Files before index N−2 also re-export the next module via an extensionless relative path. Entry zero reaches N−1 files and N−2 edges. The last file is isolated.
+各アプリのローカルの作業ツリーを固定し、HTML の主要モジュールだけを入口にしました。合成テストでは5桁の番号で `src/m00000.ts` から `src/m{N-1}.ts` までの追跡ファイルを連結します。各ファイルは `export const v{i}:number={i};` を宣言します。添字 N−2 より前のファイルは次のモジュールを拡張子なしの相対パスで再公開します。添字0を入口に N−1 ファイル、N−2 本の参照辺に到達し、最後のファイルは孤立します。
 
-The three commands returned identical JSON and statuses for all inputs. The synthetic oracle found exactly the single orphan at each size. Adding a tracked isolated TS file to each app and then importing it from the entry produced the expected path deltas in all seven cases. No false positives or misses occurred against the bounded oracle. Against the full JS baseline, the single-entry probes report **25 additional paths** in four apps, including tests and additional runtime entries. Four baseline and four linked cases consequently exit 1 instead of 0. There are no known missed injected orphans. This comparison cannot establish recall for unknown real-world defects.
+3コマンドとも、すべての入力で JSON と終了状態が一致しました。合成テストでは各規模で孤立した1件だけを検出しました。各アプリに孤立した TS ファイルを追加して追跡し、続いて入口から import したときも7件すべてで想定どおりパスが増減しました。限定した期待値に対する誤検出と見逃しはありません。JS 全体解析と比較すると、入口を限定した試作は4アプリでテストや他の実行時入口を含む**追加の25パス**を報告します。このため元の状態4件と接続後4件で終了コードは 0 から 1 になります。意図的に孤立させたファイルに既知の見逃しはありませんが、実プロジェクトの未知の不具合に対する再現率は分かりません。
 
-## Project mode
+<a id="project-mode"></a>
+## プロジェクトモード
 
-Run the release binary from a trusted checkout root with `--project`. This separate experiment reads tracked UTF-8 source and configuration without running project scripts or loading packages. The JSON includes root reasons, reachable edges as [source, target, reason], sorted unused paths, and dynamic warnings as [file, line, reason]. Follow edges from a root for evidence. Exit 1 covers candidates and ignore diagnostics. Add `--strict-dynamic` to fail on unresolved warnings. Invalid input exits 2.
+信頼できる作業ツリーのルートからリリースビルドに `--project` を付けて実行します。追跡中の UTF-8 のソースと設定を読み、プロジェクトのスクリプト実行やパッケージの読み込みは行いません。JSON に入口の根拠、到達可能な参照辺 [参照元, 参照先, 根拠]、整列した未使用パス、動的な警告 [ファイル, 行, 理由] を出します。入口から辺をたどって根拠を確認してください。通常モードは候補や除外の診断があれば終了コード 1、入力が不正なら 2 です。`--strict-dynamic` を付けると未解決の警告でも失敗します。
 
-* Discover index.html, Vite config, package main/bin, simple node/tsx scripts, Vitest scopes, Playwright testDir, documented Node commands, and adjacent ambient declarations for a literal TypeScript *.ts include.
-* Read direct Node commands in simple quoted, folded or literal workflow `run` scalars and Wrangler JSON/JSONC main independently. Use `--no-actions` or `--no-cloudflare` to disable that discovery. A named import at the start of a writeFileSync template targeting the configured Worker resolves from the output path.
-* Oxc semantic bindings distinguish global require/URL and named Node fs imports from local functions. Follow simple const imports, CSS URLs and imports, quoted HTML links, manifest icons, service worker registration and a narrow Vite publicDir copy convention. A build reference does not prove a network request.
-* A positive path or simple *, ** or ? pattern in `.unused-check-ignore` or a leading `unused-check:ignore-file` directive in a parsed comment makes a manual root. Its dependencies stay reachable. Its warnings move to suppressed. Invalid, duplicate and unmatched patterns produce diagnostics.
+* index.html、Vite 設定、パッケージの main/bin、単純な node/tsx スクリプト、Vitest の対象範囲、Playwright の testDir、文書中の Node コマンド、TypeScript の *.ts のリテラル指定に対応する隣接した環境宣言を検出します。
+* ワークフローの引用符付き・折り畳み・リテラル形式の単純な `run` にある直接の Node コマンドと、Wrangler の JSON／JSONC の main を独立に読みます。`--no-actions` または `--no-cloudflare` でそれぞれ無効にできます。設定の Worker に書き出す writeFileSync のテンプレート先頭にある名前付き import は出力先から解決します。
+* Oxc の束縛情報でグローバルの require／URL や Node fs の名前付き import をローカル関数と区別します。単純な const 経由の import、CSS の URL・import、引用符付き HTML リンク、マニフェストのアイコン、サービスワーカー登録、限定した Vite publicDir のコピー規則を追います。ビルド時の参照だけでは通信の発生は分かりません。
+* 通常モードでは `.unused-check-ignore` の対象パスや単純な *、**、? パターン、解析したコメントの先頭にある `unused-check:ignore-file` で手動の入口を指定します。依存先も到達可能になり、そのファイルの警告は suppressed に移ります。不正、重複、該当なしのパターンは報告します。
 
-Every Git-tracked path now enters the candidate set. Root metadata follows explicit repository conventions. Nested documents, script commands and TypeScript declaration includes need a reachable parent. Asset contents such as images and binaries are never opened. Disabling integration discovery can also leave its configuration files in the candidate set.
+Git 追跡パスはすべて候補に含めます。ルートのメタデータにはリポジトリ固有の明示的な規則を使います。入れ子の文書、スクリプトコマンド、TypeScript の宣言の include は親に到達できることが条件です。画像やバイナリなどの内容は開きません。連携の自動検出を無効にするとその設定ファイルも候補に残る場合があります。
 
-A single literal Vite glob supports relative or root paths and simple wildcards. Literal for-of tuples and object arrays passed to map are evaluated one row at a time. Conditions, concatenation and templates use Oxc symbol identities. The evaluator caps arrays at 128 rows, each expression at 64 steps and generated paths at 4096 bytes. A missing target or unknown row keeps the dynamic warning. A direct copy helper can provide edges while retaining a warning for other callers.
+1つのリテラルによる Vite glob は相対パス、ルート基準のパス、単純なワイルドカードに対応します。for-of のタプルや map に渡すオブジェクト配列のリテラルは行ごとに評価します。条件、結合、テンプレートでは Oxc のシンボル識別子を使います。上限は配列128行、式ごとに64ステップ、生成パス4096バイトです。参照先の欠落や未知の行があれば動的警告を残します。直接呼び出すコピー関数は参照辺を作れても、別の呼び出し元があり得るため警告を残します。
 
-Configuration and asset patterns are partial. Complex shell/YAML, Vitest excludes, conditional builds, HTML/CSS escapes, browser fallback icons, nested build configurations, globs, runtime origins and generator provenance still need work. A matched pattern may overstate reachability. Unsupported references can leave live files in the candidate list. The diagnostic comparisons below cover selected cases in each category.
+設定とアセットの解析は部分対応です。複雑なシェル・YAML、Vitest の除外、条件付きビルド、HTML・CSS のエスケープ、ブラウザが暗黙に探すアイコン、入れ子のビルド設定、glob、実行時の由来、生成元の追跡には課題があります。パターン一致で到達範囲を広く見積もる場合や、未対応の参照で使用中のファイルが候補に残る場合があります。以下は各分類から選んだ例の比較です。
 
-### Comparison with the full JS CLI
+<a id="comparison-with-the-full-js-cli"></a>
+### JS CLI 全体との比較
 
-The same seven snapshots were checked offline with `node src/cli.mjs --strict-assets` from the tool checkout (absolute CLI path, application working directory), native `--project` and the locally packed launcher. Each disposable checkout was checked unchanged, with a newly tracked isolated src/unused-check-probe.ts, and after importing that file from the real entry. Expected unused sets were empty, only the probe, then empty. Expected exits were 0, 1, 0. Two additional controls track an isolated Markdown guide, icon, JSON and binary, then link the guide from the README and the other three files from the guide. The expected exits are 1 and 0. Compare reachable and unused sets and warning multisets. Individual edge descriptions may differ.
+同じ7件の固定状態をオフラインで比較しました。ツール側の `node src/cli.mjs --strict-assets`（CLI を絶対パスで指定し、アプリ側を作業ディレクトリに設定）、ネイティブの `--project`、ローカルで梱包したランチャーを使いました。使い捨てコピーごとに、変更前、孤立した src/unused-check-probe.ts を新規追跡した後、実際の入口からそのファイルを import した後を検査しました。未使用の期待値は空、追加したファイルのみ、空で、終了コードは 0、1、0 です。さらに独立した Markdown ガイド、アイコン、JSON、バイナリを追跡し、次に README からガイドへ、ガイドから他の3件へリンクしました。期待する終了コードは 1、0 です。到達・未使用のパス集合と、重複を含む警告を比較します。個別の辺の説明には差があります。
 
-| Input | Extra single-entry candidates | JS warnings | Project warnings |
+| 入力 | 単一入口での追加候補 | JS の警告 | プロジェクトモードの警告 |
 | --- | ---: | ---: | ---: |
-| App 1 | 0 | 5 | 5 |
-| App 2 | 0 | 24 | 24 |
-| App 3 | 8 | 9 | 9 |
-| App 4 | 4 | 4 | 4 |
-| App 5 | 0 | 7 | 7 |
-| App 6 | 9 | 21 | 21 |
-| App 7 | 4 | 0 | 0 |
+| アプリ 1 | 0 | 5 | 5 |
+| アプリ 2 | 0 | 24 | 24 |
+| アプリ 3 | 8 | 9 | 9 |
+| アプリ 4 | 4 | 4 | 4 |
+| アプリ 5 | 0 | 7 | 7 |
+| アプリ 6 | 9 | 21 | 21 |
+| アプリ 7 | 4 | 0 | 0 |
 
-The 25 paths are 21 Vitest entries and four modules reached through tests, configuration or Worker imports. No application ignores were added. Comparing warning multisets by file, line and reason preserves all 70 JS occurrences. The two additional warnings in the earlier probe now resolve from literal rows. Both implementations reach the same 397 paths across baseline inputs. The 128 paths previously missing break down as follows.
+25パスの内訳は Vitest の入口21件と、テスト、設定、Worker の import から到達するモジュール4件です。アプリの除外は追加していません。ファイル、行、理由ごとに重複も含めると、JS の警告70件すべてが一致しました。以前の試作で余分だった警告2件はリテラルの行から解決できました。基準入力全体で同じ397パスに到達しました。以前不足していた128パスの内訳は次のとおりです。
 
-| Reference source | Paths |
+| 参照元 | パス数 |
 | --- | ---: |
-| Conventional project entries, package manifests and repository metadata | 71 |
-| Actions workflows and command targets | 19 |
-| Markdown links | 19 |
+| 一般的なプロジェクト入口、パッケージマニフェスト、リポジトリのメタデータ | 71 |
+| Actions ワークフローと実行対象 | 19 |
+| Markdown リンク | 19 |
 | Vite glob | 10 |
-| TypeScript project selections | 2 |
-| Cloudflare config and static metadata | 4 |
-| Literal rows and helper calls | 3 |
+| TypeScript プロジェクトの選択 | 2 |
+| Cloudflare の設定と静的メタデータ | 4 |
+| リテラルの行と補助関数の呼び出し | 3 |
 
-These checks establish agreement on the sampled inputs. The native output still provides less context than the JS trace. No end-to-end performance ratio is inferred from these different analysis scopes.
+一致を確認したのは比較した入力の範囲です。ネイティブ版の出力は JS の経路情報よりも文脈が少なく、解析範囲が異なるためツール全体の速度比は算出していません。
 
-## Knip fixture scope
+<a id="knip-fixture-scope"></a>
+## Knip 比較テストの範囲
 
-CI sets `UNUSED_CHECK_NATIVE_PARITY=1` after building the debug binary. Run `pnpm test:parity` with this environment to compare the native JSON with the JS and Knip expectations. All 18 categories have representative assertions. This is a fixture coverage measure. It does not establish feature completeness.
+CI はデバッグ版をビルドした後で `UNUSED_CHECK_NATIVE_PARITY=1` を設定します。この環境で `pnpm test:parity` を実行すると、ネイティブの JSON を JS と Knip の期待値と比較できます。18分類すべてに代表例の検証があります。テスト例の網羅状況であり、機能全体の完成を示すものではありません。
 
-| Fixture | Categories | Native evidence and limits |
+| テスト例 | 分類 | ネイティブ版の根拠と制約 |
 | --- | --- | --- |
-| Core, Vite/Playwright, SVG | files, exports | Reachability and named/default ESM exports. Complex aliases and implicit plugin consumers remain incomplete. |
-| Core and tooling | dependencies, devDependencies, binaries | Root and selected workspace manifests, imported packages, selected tool providers, TypeScript types and literal child process calls. Platform binaries vary. |
-| Catalog and peers | catalog, catalogReferences, optionalPeerDependencies, unlisted, unresolved | Simple block catalogs, imported optional peers and missing local requests. Complex YAML remains incomplete. |
-| Package imports | subpaths | Exact relative package import targets. Wildcards and conditional maps need more work. |
-| Direct types and workspace imports | types, namespaceMembers, enumMembers | Oxc bindings, direct members and basic workspace entry resolution. Dynamic keys conservatively keep members. |
-| Whole namespace call arguments | nsExports, nsTypes | Separates opaque namespace consumers from ordinary export findings. Escapes through other data structures remain conservative. |
-| Default aliases and runtime components | duplicates, cycles | Named declaration plus default identifier. Multi-file static runtime components exclude type-only edges. |
+| 基本、Vite／Playwright、SVG | files, exports | 到達性と ESM の名前付き・既定 export。複雑な別名やプラグインの暗黙の利用は部分対応 |
+| 基本とツール | dependencies, devDependencies, binaries | ルートと選択したワークスペースのマニフェスト、import したパッケージ、一部のツール提供元、TypeScript の型、リテラルによる子プロセス呼び出し。実行コマンドは環境で異なる |
+| カタログと peer 依存 | catalog, catalogReferences, optionalPeerDependencies, unlisted, unresolved | 単純なブロック形式のカタログ、import した任意の peer 依存、ローカル参照先の欠落。複雑な YAML は部分対応 |
+| パッケージの imports | subpaths | 相対パスの完全一致。ワイルドカードと条件マップは要改善 |
+| 直接の型とワークスペースの import | types, namespaceMembers, enumMembers | Oxc の束縛、直接のメンバー、基本的なワークスペース入口解決。動的キーの場合はメンバーを残す |
+| 名前空間全体を渡す引数 | nsExports, nsTypes | 利用方法が不明な名前空間を通常の export 検出から分離。他のデータ構造を経て渡される場合は保守的に判断 |
+| 既定の別名と実行時の連結成分 | duplicates, cycles | 名前付き宣言と既定の識別子の組。複数ファイルにまたがる静的な実行時成分から型専用の辺を除外 |
 
-Project mode reuses the parser module record and semantic bindings. It retains compact per-file facts, then propagates use through named and star re-exports. `modules.issues` contains nonempty groups. Export positions are zero-based UTF-8 byte offsets. `modules.cycles` lists sorted strongly connected components. `catalogs` is null for recognized unsupported catalog syntax. `staticImports.withoutStaticImport` is the raw import comparison. `staticImports.unusedDependencyCandidates` also accounts for `evidence` from scripts, type providers and package resolution. These additional diagnostics are informational and do not change exit codes. A missing static reference alone is insufficient evidence for removal.
+プロジェクトモードはパーサーのモジュール情報と束縛を再利用します。ファイル別に小さくまとめた情報を保持し、名前付きとスターによる再公開を通じて利用状況を伝えます。`modules.issues` には空でないグループが入ります。export の位置は0始まりの UTF-8 バイト位置です。`modules.cycles` は整列した強連結成分です。未対応と判別したカタログ構文では `catalogs` は null です。`staticImports.withoutStaticImport` は単純な import 比較で、`staticImports.unusedDependencyCandidates` はスクリプト、型提供元、パッケージ解決の `evidence` も考慮します。通常モードではこれらの追加診断は参考情報で、終了コードに影響しません。静的参照がないだけでは削除の根拠になりません。
 
-On the seven fixed baseline inputs, name and path sets agreed with the JS reference for the 13 groups compared (exports, types, nsExports, nsTypes, enumMembers, namespaceMembers, duplicates, binaries, cycles, dependencies, devDependencies, unlisted and unresolved). Only four exports, one type and two unresolved references were positive. The other ten groups require the synthetic controls to exercise positive findings. The baseline reachability sets and dynamic warnings stayed unchanged.
+固定した7件の基準入力で、比較した13分類（exports、types、nsExports、nsTypes、enumMembers、namespaceMembers、duplicates、binaries、cycles、dependencies、devDependencies、unlisted、unresolved）の名前とパスの集合が JS 基準と一致しました。検出は export 4件、型1件、未解決参照2件だけでした。残り10分類の検出確認には合成テストが必要です。基準の到達集合と動的警告は変わりませんでした。
 
-A focused Linux release check used 1,000 tracked TypeScript files. A package main reaches a chain of 999 files through side-effect imports. Each file exports one constant and the last file is isolated. After one warm-up per binary, seven alternating fresh-process runs measured median elapsed time and maximum RSS with the same parent as above. Project mode went from 27.26 ms and 6.27 MiB to 34.49 ms and 9.11 MiB including 998 new export findings. These timings characterize additional work on this input only.
+Linux のリリース版を使い、追跡対象の TypeScript 1,000ファイルで追加計測しました。パッケージの main から副作用 import で999ファイルが連なり、各ファイルは定数1つを公開し、最後のファイルだけが孤立します。各実行ファイルを1回ずつ予熱後、同じ親プロセスから新しいプロセスを交互に7回起動して経過時間の中央値と最大 RSS を測りました。プロジェクトモードは 27.26 ms・6.27 MiB から、新たな export 検出998件を含め 34.49 ms・9.11 MiB になりました。この入力で増えた処理の計測値です。
 
-## Workspace controls in project mode
+<a id="workspace-controls-in-project-mode"></a>
+## プロジェクトモードのワークスペース
 
-The nearest selected manifest owns import, tool and type evidence. Read the root report in `staticImports` and member reports in `workspaceImports` keyed by manifest path. Selection accepts a workspaces array and simple pnpm block or inline package lists. Exclusions win. The script reader follows literal commands, quoted paths and exec wrappers. In package scripts and workflow runs, a single leading literal assignment can resolve a Node or tsx target such as `DIR=src && node "$DIR/main.js"`. Unresolved variable targets in this form produce dynamic warnings. The probe never reads environment values. The first simple command substitution can supply a command reference, but its result is never inferred. Node preloads, local environment file arguments and a script entry are distinct from option values and arguments after the entry. Working directory changes, nested substitutions and full shell grammar remain outside this model.
+import、ツール、型の根拠は選択した中で最も近いマニフェストに帰属させます。ルートの結果は `staticImports`、メンバーの結果は `workspaceImports` でマニフェストのパスをキーに確認します。workspaces 配列と pnpm の単純なブロック形式・インライン形式のパッケージ一覧に対応し、除外を優先します。スクリプトはリテラルのコマンド、引用符付きのパス、exec ラッパーを追跡します。パッケージスクリプトとワークフロー実行で、先頭のリテラル代入が1つなら `DIR=src && node "$DIR/main.js"` のような Node・tsx の対象を解決できます。この形で未解決の変数は動的警告になります。環境変数の値は取得しません。最初の単純なコマンド置換から参照は得られますが、置換結果は推定しません。Node の事前読み込み、ローカル環境ファイルの引数、スクリプト入口を、オプションの値や入口以降の引数と区別します。作業ディレクトリの変更、入れ子の置換、シェル文法全体は対象外です。
 
-For block-style Actions workflows the [working directory](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax) for a script comes from the step, then job defaults, then workflow defaults, then the workspace root. A dynamic directory is insufficient evidence for a root script. The shared regression checks both analyzers against explicit expected paths without executing the scripts. npm workspace commands likewise use the package directory.
+ブロック形式の Actions ワークフローでは、スクリプトの[作業ディレクトリ](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)をステップ、ジョブの既定、ワークフローの既定、ワークスペースのルートの順に決めます。動的なディレクトリだけではルートのスクリプトが使われたと判断しません。共通の回帰試験はスクリプトを実行せず、両解析器の結果を明示的な期待パスと照合します。npm のワークスペースコマンドもパッケージディレクトリを使います。
 
-In Actions steps, a run alias can reuse a preceding scalar anchor in the same workflow. Edges include both line numbers. Alias copies are limited to 4 MiB per document. Unresolved run aliases warn and participate in `--strict-dynamic`. This reader does not expand YAML collections, merge keys or pnpm catalog anchors.
+Actions のステップでは run の別名が同じワークフロー内で先に現れたスカラーのアンカーを再利用できます。参照辺に両方の行番号を含めます。別名によるコピーは文書ごとに 4 MiB までです。未解決の run の別名は警告となり `--strict-dynamic` の判定対象です。YAML のコレクション、マージキー、pnpm カタログのアンカーは展開しません。
 
-Oxc reads selected tracked manifests in their original key order. The conditional fixture checks import and require against Node self-resolution, with separate controls for a type import, wildcard, first matching default and explicit null block. This models import, require and types conditions. Pass repeatable `--condition=worker` or `--condition=development` flags after `--project` to opt into additional conditions. Key order in the package still controls precedence. The probe does not infer platform conditions, installed dependency trees or external redirects. Unused private subpath reporting covers exact local string targets only. The alias fixtures cover literal TypeScript paths with fallbacks and Vite object aliases using an imported path resolver. They do not cover inherited configs or arbitrary config functions.
+Oxc は選択した追跡中のマニフェストを元のキー順に読みます。条件付きの比較例で import と require を Node の自己解決と照合し、型 import、ワイルドカード、最初に一致する default、明示的な null による遮断を個別に確認します。import、require、types の条件を扱います。`--project` の後に `--condition=worker` や `--condition=development` を繰り返し指定すると条件を追加できます。優先順位はパッケージ内のキー順です。プラットフォーム条件、インストール済みの依存ツリー、外部転送は推定しません。非公開サブパスの未使用報告はローカルの文字列による完全一致だけが対象です。別名の比較例では代替先を持つ TypeScript のリテラルパスと、import したパス解決関数を使う Vite のオブジェクト別名を確認します。継承した設定や任意の設定関数は対象外です。
 
-A Linux release control used 40 members and a root, each declaring the same dependency and a main file. Only the odd-numbered members import it. The previous probe at 59d9ed4 reported the root dependency only and left 40 entry files unused. The new probe found all 21 unused declarations with no false positives and reached every entry. After one warm-up per binary, seven alternating fresh processes per build measured median elapsed time of 7.65 and 8.29 ms respectively, with maximum RSS of 5.83 and 6.07 MiB. The builds perform different amounts of work.
+Linux リリース版の比較では40メンバーとルートに同じ依存と main ファイルを宣言し、奇数番のメンバーだけで import しました。旧版 59d9ed4 はルートの依存だけを報告し、入口40件を未使用としました。新版は未使用宣言21件を誤検出なく見つけ、すべての入口に到達しました。各実行ファイルを1回予熱後、ビルドごとに7回ずつ新しいプロセスを交互に起動しました。経過時間の中央値は順に 7.65 ms と 8.29 ms、最大 RSS は 5.83 MiB と 6.07 MiB でした。両ビルドで処理量は異なります。
 
-## Following indirect references
+<a id="following-indirect-references"></a>
+## 間接参照の追跡
 
-Local immutable identifier aliases carry static member reads across multiple assignments. The collector follows symbol identities and keeps mutable, exported, dynamically indexed and escaped enum aliases open. Object declarations and standalone destructuring assignments use the original property keys even for renamed bindings and defaults. Rest patterns, computed unknown keys and assignment results passed to a consumer remain conservative. This is not general data-flow analysis.
+ローカルの変更されない識別子の別名は、複数の代入をまたいで静的なメンバー参照を伝えます。シンボルの同一性を追い、可変、外部公開、動的インデックス、他へ渡された enum の別名は用途を限定しません。オブジェクトの分割宣言や独立した分割代入では別名や既定値があっても元のプロパティキーを使います。残余パターン、未知の計算キー、利用先に渡す代入結果は保守的に扱います。一般的なデータフロー解析には対応していません。
 
-`possibleOutputs` pairs unresolved relative requests with reachable literal `writeFileSync` calls imported from Node fs. Each record includes the consumer, specifier, candidate output, writer and line. The comparison assumes the owning package directory as the working directory and accepts a missing script extension. With `--project --verify-outputs`, the probe checks filesystem metadata for those candidates only. A regular file is `present`, a missing path is `missing`, and links, directories and inaccessible paths are `unknown`. The probe never runs the writer. For a regular file with readable timestamps, `writerModifiedAfterOutput` flags whether the candidate writer has a later modification time. A later writer suggests possible staleness. Neither timestamp ordering establishes freshness, actual provenance or contents. A constant fs read outside the tracked set keeps an unresolved warning and records the normalized relative target in `untrackedReads`. The test runs its own synthetic writer between two checks while keeping the Git index fixed. These matches leave unresolved diagnostics and exit status intact.
+`possibleOutputs` は未解決の相対参照と、Node fs から import した到達可能な `writeFileSync` のリテラル呼び出しを組にします。利用元、指定子、出力候補、書き込み元、行を記録します。所属パッケージのディレクトリを作業ディレクトリと仮定し、スクリプトの拡張子省略も許します。`--project --verify-outputs` ではその候補だけのメタデータを確認します。通常ファイルは `present`、パスがなければ `missing`、リンク、ディレクトリ、アクセス不能のパスは `unknown` です。書き込み元は実行しません。更新時刻を読める通常ファイルでは `writerModifiedAfterOutput` が書き込み元の更新の方が新しいかを示します。新しい場合は出力が古い可能性があります。時刻の順序だけでは鮮度、実際の由来、内容は保証できません。追跡外の定数パスへの fs 読み込みは未解決警告を残し、正規化した相対パスを `untrackedReads` に記録します。試験では Git インデックスを固定し、2回の検査の間にテスト用の書き込み処理を実行します。一致しても未解決診断と終了状態を変えません。
 
-On a second set of seven React snapshots, both project analyzers reached the same 412 files and returned the same 77 dynamic warnings. Two missing Worker imports had possible writers. The checks used network-isolated copies without executing builds. A matching diagnosis alone does not establish that a file can be deleted.
+別の React 版7件の固定状態では、両方のプロジェクト解析器が同じ412ファイルに到達し、同じ動的警告77件を返しました。欠落した Worker の import 2件には書き込み元の候補がありました。ネットワークから隔離したコピーでビルドせずに検査しました。診断の一致だけでファイルを削除できるとは判断できません。
 
-### Equal-scope React measurement
+<a id="equal-scope-react-measurement"></a>
+### React 版で解析範囲をそろえた計測
 
-For each of those seven snapshots, pass the tracked TSX script in index.html to both `prototype/reference.mjs` and the release probe in explicit-entry mode. Compare their entire JSON graphs and exit codes before counting a run. Both reported 134 edges and 25 paths outside these single-entry graphs, with matching exits in every case. Those 25 paths may have other entries and are not project findings.
+7件それぞれで index.html の追跡対象 TSX を `prototype/reference.mjs` とリリース版の入口指定モードに渡し、JSON グラフ全体と終了コードを比較してから集計しました。双方とも参照辺134本、単一入口グラフ外25パスで、すべて終了状態が一致しました。25パスは他の入口があり得るためプロジェクト全体の検出には数えません。
 
-On Linux x64 the first sequential pass took 4168.3 ms for the TypeScript control and 61.1 ms for Rust. Five subsequent passes alternating order gave median totals of 4348.2 ms and 49.5 ms, with peak per-process RSS of 115.4 MiB and 4.5 MiB. Each invocation used a fresh process, including startup and Git. Filesystem caches were not cleared. This compares only static relative imports and re-exports under src, excluding project mode, plugins and full diagnostics.
+Linux x64 の初回の逐次実行では TypeScript 比較用が 4168.3 ms、Rust が 61.1 ms でした。その後、順序を変えて5回実行した合計時間の中央値は 4348.2 ms と 49.5 ms、プロセスごとの最大 RSS は 115.4 MiB と 4.5 MiB でした。毎回新しいプロセスで起動と Git を含め、ファイルシステムのキャッシュは消去していません。比較対象は src 以下の静的な相対 import と再公開だけで、プロジェクトモード、プラグイン、全診断は含みません。
 
 <a id="confidence-based-ci-preview"></a>
 
@@ -180,16 +190,18 @@ JSON 形式は `schemaVersion` 2。未除外の件数は `errors`、各検出は
 
 呼び出し側で対象の実行 ID と成果物の対応を確認し、展開前にパス、リンク、サイズを検査する。JSON は固定ファイルか API で渡し、シェルや式に埋め込まない。アダプターは成果物の取得、認証、権限設定を行わない。
 
-## Security checks
+<a id="security-checks"></a>
+## セキュリティ検査
 
-The crate forbids unsafe code in its own sources. CI runs locked builds, Clippy with warnings denied and integration tests. These do not audit dependencies. GitHub [supports Rust with CodeQL build mode none](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/manage-your-configuration/codeql-for-compiled-languages). Check for an actual Rust analysis job before counting that coverage. Preserve the Actions and JavaScript/TypeScript analyses.
+このクレートの自作ソースでは unsafe コードを禁止しています。CI はロックした依存でのビルド、警告をエラーにする Clippy、結合テストを実行します。依存パッケージの監査は別途必要です。GitHub は [CodeQL のビルドモード none で Rust に対応](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/manage-your-configuration/codeql-for-compiled-languages)しています。検査済みと判断する前に実際の Rust 解析ジョブを確認し、Actions と JavaScript／TypeScript の解析も維持します。
 
-## Local npm rehearsal and next steps
+<a id="local-npm-rehearsal-and-next-steps"></a>
+## npm のローカル配布試験と今後の作業
 
-`stage.mjs` takes a native binary for the current host, an existing empty staging directory and a reviewed third-party notices file. It creates private CLI and platform package directories with exact matching optional dependency versions. Run `npm pack --ignore-scripts` in each directory, then `npm install --offline --ignore-scripts --no-audit --no-fund` with both local tarball paths in a clean consumer. The CLI resolves the platform package without a shell or install hook. Git and Node are required on the consumer host. Missing optional dependencies produce an error. There is no download or compile fallback.
+`stage.mjs` に現在のホスト用のネイティブ実行ファイル、作成済みの空の作業ディレクトリ、確認済みの第三者ライセンス告知ファイルを渡します。任意依存のバージョンを完全一致させた非公開の CLI とプラットフォーム別パッケージのディレクトリを作成します。各ディレクトリで `npm pack --ignore-scripts` を実行し、新しい利用側の環境で両方のローカルアーカイブのパスを指定して `npm install --offline --ignore-scripts --no-audit --no-fund` を実行します。CLI はシェルやインストールフックを使わずにプラットフォーム別パッケージを解決します。利用側には Git と Node が必要です。任意依存がなければエラーにし、ダウンロードやコンパイルへの切り替えはしません。
 
-CI checks the eight optional dependency entries and runs the npm-installed command on the host. It packs both private packages and installs their local tarballs offline with scripts disabled on Windows, Linux glibc and macOS for both x64 and arm64. The test checks the Node architecture and Rust host against the runner architecture. Linux x64 glibc was also packed and installed locally with reviewed notices. Linux musl on x64 and arm64 still requires native validation. The Linux launcher assumes musl when glibc is absent. Verify actual binaries, supported libc baselines, executable permissions and package-manager platform selection on every target before distribution. No registry publication or cross-target release automation is included.
+CI では任意依存8件の宣言を検証し、npm で導入したコマンドをホスト上で実行します。Windows、Linux glibc、macOS の x64 と arm64 で非公開パッケージ2つを梱包し、スクリプトを無効にしてローカルアーカイブからオフラインで導入します。Node のアーキテクチャと Rust のホストをランナーのアーキテクチャと照合します。Linux x64 glibc は確認済みの告知を含めてローカルでも梱包と導入を試しました。Linux musl の x64 と arm64 は実環境での検証が残っています。Linux のランチャーは glibc が見つからなければ musl と仮定します。配布前に全対象で実際のバイナリ、対応する libc の下限、実行権限、パッケージマネージャーによるプラットフォーム選択を検証してください。レジストリへの公開や複数ターゲットのリリース自動化は含みません。
 
-The locked Cargo metadata for 136 third-party packages includes MIT, Apache-2.0, Unicode-3.0 and Zlib terms. One dual-licensed crate allows Apache-2.0 or GPL-2.0-only. Use the Apache option for redistribution. The local native tarball included upstream license texts and notices, using upstream MIT licenses at the corresponding Oxc, resolver and built-in modules revisions for crates missing a license file. Review target-specific notices, attribution and redistribution obligations before any release.
+ロック済みの Cargo メタデータで、第三者パッケージ136件に MIT、Apache-2.0、Unicode-3.0、Zlib の条件が含まれます。デュアルライセンスのクレート1件は Apache-2.0 または GPL-2.0-only を選べます。再配布では Apache を選択します。ローカルのネイティブアーカイブには上流のライセンス本文と告知を含めました。ライセンスファイルがないクレートには、対応するリビジョンの Oxc、リゾルバー、組み込みモジュールの上流 MIT ライセンスを使いました。リリース前に対象別の告知、帰属表示、再配布義務を確認してください。
 
-Keep the full JS CLI and its 18-category comparison fixtures during migration. Next extend shell and YAML coverage and test nested member access. Keep GitHub Actions and Cloudflare independently switchable. Recheck multi-entry app parity, dynamic warnings, memory and end-to-end time before deciding on a production implementation.
+移植中も JS CLI 全体と18分類の比較テストを残します。次はシェルと YAML の解析範囲を広げ、入れ子のメンバー参照を検証します。GitHub Actions と Cloudflare は独立して切り替えられるようにします。製品実装を決める前に、複数入口のあるアプリの判定一致、動的警告、メモリ、処理全体の時間を再確認します。

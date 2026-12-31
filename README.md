@@ -2,91 +2,98 @@
 
 Rust 試作の [CI 判定と理由付き除外](prototype/README.md#confidence-based-ci-preview)では、未除外の未使用候補や判定不能な参照があれば失敗します。製品版の JS コマンドは従来どおりです。
 
-A standalone, read-only, evidence-based static analyzer for pnpm + Vite repositories. The goal is an independent alternative to Knip rather than a wrapper. Knip is currently only a development comparison reference; it is not used by the analyzer.
+pnpm と Vite を使うリポジトリを読み取り専用で静的解析し、未使用候補と判定の根拠を示します。Knip を独立した実装で置き換えるのが目標です。Knip は開発時の比較だけに使い、解析器からは呼び出しません。
 
-## Design and rollout
+<a id="design-and-rollout"></a>
+## 設計と導入方針
 
-- Start with pnpm, TypeScript/JavaScript, and Vite projects. GitHub Actions and Cloudflare are independently disableable adapters; keep their assumptions out of the core.
-- Begin from actual entry points: HTML, scripts, tests, triggered workflows, reachable reusable workflows, worker entry points, build outputs mapped to their source.
-- Follow imports, CSS imports/URLs, images, fonts, icons, manifests and static asset paths. A copied public asset is not automatically a used asset.
-- Report unreferenced files even when dynamic references or custom generators remain uncertain. Distinguish lower-confidence suspects from static-only candidates; report the unresolved references separately. Never delete files automatically.
-- Explicit exceptions: repository-relative paths/globs in the tracked `.unused-check-ignore` file, a leading source comment `// unused-check:ignore-file <reason>` (CSS/HTML/shell equivalent supported), or the existing `unused-check:keep <reason>` manual entry. Ignored files remain graph entry points so their dependencies are traversed. Unmatched, malformed and duplicate patterns produce diagnostics. The legacy comment `unused-check:ignore` still suppresses the file and produces a migration diagnostic. File ignores suppress dynamic diagnostics originating in that file, not other files.
-- Run locally and in CI without building or running target-project scripts, fetching services, or accessing secrets. Use stable JSON diagnostics and human-readable summaries once CLI matures.
+- まず pnpm、TypeScript／JavaScript、Vite を対象にします。GitHub Actions と Cloudflare の固有処理はそれぞれ無効化できるアダプターに分けます。
+- HTML、スクリプト、テスト、起動条件のあるワークフロー、そこから呼ばれる再利用ワークフロー、Worker の入口などから追跡します。ビルド出力は元のソースに対応付けます。
+- import、CSS の import と URL、画像、フォント、アイコン、マニフェスト、静的アセットのパスをたどります。公開ディレクトリへのコピーだけでは使用済みと判定しません。
+- 動的参照や独自の生成処理が不明でも未参照ファイルを報告します。静的に判定できた候補と確度の低い候補を区別し、未解決の参照も別に示します。自動削除はしません。
+- JS 版の明示的な除外には、Git で追跡する `.unused-check-ignore` のリポジトリ相対パスや glob、ソースの先頭コメント `// unused-check:ignore-file <reason>`（CSS、HTML、シェルでも該当のコメント記法を使用）、手動の入口指定 `unused-check:keep <reason>` が使えます。除外ファイルも入口として依存先をたどります。該当なし、不正、重複のパターンは報告します。旧コメント `unused-check:ignore` も除外に使えますが、移行を促す診断を出します。動的参照の除外は該当ファイル内に限ります。
+- ローカルと CI で、対象のビルドやスクリプトの実行、外部サービスへの接続、秘密情報の取得をせずに動作させます。CLI の整備に合わせて安定した JSON 診断と読みやすい要約を提供します。
 
-## Parity target (not all implemented)
+<a id="parity-target-not-all-implemented"></a>
+## Knip 置き換えの目標と現在地
 
-| Area | Current prototype | Required before replacement |
+| 分野 | 現在の試作 | 置き換えまでの課題 |
 | --- | --- | --- |
-| Unused files and assets | Reachability for common script, HTML, CSS, manifest, image/font references | Support nested Vite roots, computed aliases and more dynamic patterns; every tracked regular file is a candidate |
-| Imports and dependencies | Observed imports, unused/unlisted candidates, recognized tool binaries, ambient types, catalog/workspace declarations | Full workspace resolution and root discovery, arbitrary plugin binaries, production/dev separation, package exports/subpaths |
-| Exports and members | Unused export/type candidates, named/default re-export graph, duplicate alias detection and semantic enum/namespace member analysis | Additional semantic reference, runtime consumer and public package API cases |
-| Cycles | Runtime import SCC prototype | Accurate type-only and runtime resolution |
-| Framework/tool entry points | Initial script/test, Vite, GitHub Actions, Wrangler | Comprehensive supported-tool fixtures, configuration parsing and plugins |
-| Workspace and production modes | pnpm catalog/workspace checks, local workspace package subpaths, per-package dependencies and TS path aliases | Full monorepo graph and resolution, runtime vs development |
-| CLI and CI | JSON report; opt-in asset and dynamic strict modes | Stable issue codes, actionable text, exit codes, deterministic results; no automatic deletion |
+| 未使用ファイルとアセット | 一般的なスクリプト、HTML、CSS、マニフェスト、画像・フォントへの到達判定 | 入れ子の Vite ルート、計算で決まる別名、動的パターンの拡充。追跡中の通常ファイルすべてを候補にする |
+| import と依存 | 実際の import、未使用・未宣言候補、既知のツールの実行コマンド、環境型、カタログとワークスペースの宣言 | ワークスペース全体の解決とルート検出、任意のプラグインの実行コマンド、本番用と開発用の区別、パッケージの exports とサブパス |
+| export とメンバー | 未使用の export・型候補、名前付き・既定の再公開、別名の重複、enum と名前空間のメンバーの意味解析 | 参照の意味解析の拡充、実行時の利用元、パッケージの公開 API |
+| 循環 | 実行時 import の強連結成分（SCC）の試作 | 型専用と実行時の正確な解決 |
+| フレームワークとツールの入口 | スクリプト・テスト、Vite、GitHub Actions、Wrangler の初期対応 | 対応ツールの網羅的なテスト例、設定解析、プラグイン |
+| ワークスペースと本番モード | pnpm カタログ・ワークスペース検査、ローカルパッケージのサブパス、パッケージ別の依存、TS のパス別名 | モノレポ全体のグラフと解決、実行用と開発用の区別 |
+| CLI と CI | JSON レポート、アセットと動的参照の厳格モードを任意指定 | 安定した診断コード、対応方法の分かる説明、終了コード、再現可能な結果。自動削除はしない |
 
-Compare representative pnpm + Vite projects and synthetic fixtures read-only; verify discrepancies before replacing any existing check. No automated deletion.
+既存の検査を置き換える前に、代表的な pnpm・Vite プロジェクトと合成テストを読み取り専用で比較し、差を確認します。
 
-## Prototype run
+<a id="prototype-run"></a>
+## 試作の実行
 
-`pnpm install --frozen-lockfile`, then `pnpm test`. From an inspected Git checkout run Node on this project's `src/cli.mjs` (the CLI reads the checkout's Git-tracked paths). The experimental output is not yet a production gate. `unusedSuspects` contains every currently unreferenced candidate regardless of unresolved references, with confidence details in `candidates` and `uncertain`. `--strict-assets` fails on all unused suspects and invalid ignore patterns; `--strict-dynamic` also fails on unsuppressed unresolved references.
+`pnpm install --frozen-lockfile` の後に `pnpm test` を実行します。内容を確認済みの Git 作業ディレクトリで、このプロジェクトの `src/cli.mjs` を Node で実行すると、そのディレクトリの Git 追跡パスを読み取ります。試作の出力はまだ本番の合否基準には使いません。`unusedSuspects` は未解決の参照があっても現時点の未参照候補をすべて含みます。確度は `candidates` と `uncertain` で確認します。`--strict-assets` では未使用候補と不正な除外パターンで失敗し、`--strict-dynamic` では未除外の未解決参照でも失敗します。
 
-The package is private (not published to npm) while the initial compatibility checks mature. The reference comparison runs separately with pnpm test:parity; Knip is a development-only dependency. Tooling requirements and pinned versions are in package.json and the lockfile.
+初期の互換性を検証しているためパッケージは非公開で、npm に公開していません。開発用依存の Knip との比較は pnpm test:parity で別途実行します。必要なツールと固定版は package.json とロックファイルを参照してください。
 
-## Reading file evidence
+<a id="reading-file-evidence"></a>
+## ファイルの判定根拠を読む
 
-- `assets.used[path]` traces a reachable file back to its entry. For a root Vite config, the analyzer reads static default exports and simple `defineConfig` callbacks without executing them. String aliases apply to imports, CSS URLs and positive globs. A custom `publicDir`, including `false`, overrides the default. An explicit analyzer setting takes precedence.
-- HTML icon links, CSS URLs, Vite imports and Worker file reads can each supply an icon trace. Web manifests and HTML-linked JSON manifests also supply icon paths, including shortcut icons. A filename such as `favicon.ico` alone supplies no evidence. Review implicit browser requests and external consumers before removing an icon.
-- `assets.possibleBrowserFallbacks` separates two possible implicit requests from both confirmed references and unused suspects. A reachable HTML page must lack the corresponding icon link, and the exact file must be at the root of the detected [Vite public directory](https://vite.dev/guide/assets#the-public-directory). This covers [HTML favicon lookup](https://html.spec.whatwg.org/multipage/links.html#rel-icon) at `/favicon.ico` and [Apple home screen lookup](https://developer.apple.com/library/archive/documentation/AppleApplications/Reference/SafariWebContent/ConfiguringWebApplications/ConfiguringWebApplications.html) at `/apple-touch-icon.png`. Size variants, non-root deployments and server rewrites need manual review. Shipping a file in a build does not demonstrate a network request or measure transferred bytes.
-- For a simple root `vite build` script, `assets.unresolved[].possibleBuild` identifies reads consistent with the configured output directory. Evidence can include literal loop targets, a template prefix or a Node directory entry's parent and name. A prefix can still contain runtime traversal. The analyzer neither runs the build nor assumes that outputs exist, and these warnings still count in strict dynamic mode.
-- A recursive `cpSync` into the configured public directory can link an absolute URL to the tracked source. The trace names the config line. This describes a possible build path across modes. Files in the copied directory still need a consumer.
-- `assets.resolvedReads` records tracked targets identified from literals, local constants and simple Node path expressions, assuming the checkout root as the working directory. `assets.optionalReads` records untracked targets behind a matching `existsSync` conditional. This says nothing about whether an untracked file exists on disk.
-- A single conditional interpolation can contribute a literal output path to `possibleBuild.targets`. For a local arrow helper, `possibleArguments` records relative filename literals from direct callers. The working directory may change, so these hints leave the read unresolved.
-- Dynamic Node reads can include `existsSyncLine` for a matching positive guard on a local constant or its template. `runtimeOrigin` identifies a possible temporary directory, runner path, Playwright download or test output. A local helper's final shorthand return can provide a directory hint even though later mutation is possible.
-- `possibleWriters` lists reachable Node writes and appends whose single-variable templates share a literal directory and compatible filename prefixes and suffixes. Variable values and execution order may differ. These hints leave reads unresolved and never mark matching files as used. The analyzer does not inspect environment values or open generated output to verify a match.
-- A one-argument `new URL(value)` needs an absolute URL. Dynamic calls of this form appear in `assets.runtimeUrls` with their entry trace, outside the relative-path checks in `--strict-dynamic`. This does not determine the URL scheme or whether the resource exists. Module-relative URLs and imports follow simple local string constants. For a dynamic import of a module-relative URL via `.href`, `possibleGenerators` lists reachable Node `writeFileSync` calls with a matching literal path. Execution order remains unknown and the import stays unresolved.
-- Workspace exports honor exact subpaths, including null exclusions, before wildcard patterns. A public entry does not automatically make every export and enum member of its internal imports public.
-- `assets.unresolved` includes the reachable path and, for dynamic calls, the line and argument expression. Runtime inputs, generated names and paths passed across functions can remain unknown. Review `possibleDynamicReferences` before acting on any suspect. Regex aliases, arbitrary config functions and generated build trees are outside this analysis.
+- `assets.used[path]` で到達可能なファイルから入口へさかのぼれます。ルートの Vite 設定では静的な既定 export と単純な `defineConfig` コールバックを実行せずに読みます。文字列の別名は import、CSS の URL、対象を含める glob に適用します。`false` を含む `publicDir` の指定は既定値を上書きし、解析器の明示設定が最優先です。
+- アイコンは HTML のリンク、CSS の URL、Vite の import、Worker のファイル読み込みから追跡できます。ウェブマニフェストと HTML からリンクされた JSON マニフェストではショートカットのアイコンも対象です。`favicon.ico` という名前だけでは根拠になりません。削除前にブラウザの暗黙の要求と外部利用を確認してください。
+- `assets.possibleBrowserFallbacks` では、ブラウザから暗黙に要求される可能性のある2種類を、確認済み参照や未使用候補と分けます。到達可能な HTML に対応するアイコンのリンクがなく、検出した [Vite の公開ディレクトリ](https://vite.dev/guide/assets#the-public-directory)直下に該当ファイルがあることが条件です。[HTML のファビコン探索](https://html.spec.whatwg.org/multipage/links.html#rel-icon)の `/favicon.ico` と [Apple のホーム画面用アイコン探索](https://developer.apple.com/library/archive/documentation/AppleApplications/Reference/SafariWebContent/ConfiguringWebApplications/ConfiguringWebApplications.html)の `/apple-touch-icon.png` が対象です。サイズ違い、ルート以外への配置、サーバーでの書き換えは手動確認が必要です。ビルドに含まれるだけでは実際の通信の有無や転送量は分かりません。
+- ルートの単純な `vite build` スクリプトでは `assets.unresolved[].possibleBuild` が出力ディレクトリと整合する読み込みを示します。ループ内のリテラル、テンプレートの接頭辞、Node のディレクトリエントリーの親と名前が根拠になります。接頭辞が一致しても実行時に別の階層へ移動する可能性があります。ビルドは実行せず、出力の存在も仮定しません。動的参照の厳格モードでは失敗対象です。
+- 公開ディレクトリへの再帰的な `cpSync` から絶対 URL と追跡中のコピー元を対応付け、設定の行を示せます。ビルドモードによって通り得る経路なので、コピー先の各ファイルには利用元の確認が必要です。
+- `assets.resolvedReads` は作業ディレクトリをリポジトリのルートと仮定し、リテラル、ローカル定数、単純な Node のパス式から特定した追跡対象を記録します。`assets.optionalReads` は対応する `existsSync` 条件の内側にある未追跡の読み込み先を記録します。ディスク上の実在は確認しません。
+- 条件付きの補間が1つなら `possibleBuild.targets` にリテラルの出力パスを加えられます。ローカルのアロー関数では `possibleArguments` が直接の呼び出し元の相対ファイル名リテラルを記録します。作業ディレクトリが変わり得るため、読み込みは未解決のままです。
+- Node の動的な読み込みではローカル定数やそのテンプレートに対応する肯定条件の行を `existsSyncLine` に記録できます。`runtimeOrigin` は一時ディレクトリ、ランナーのパス、Playwright のダウンロード、テスト出力の可能性を示します。ローカル関数末尾の省略記法による戻り値もディレクトリの手掛かりになりますが、後から変更され得ます。
+- `possibleWriters` は、変数1つのテンプレートでディレクトリのリテラルが同じで、ファイル名の先頭・末尾が整合する到達可能な Node の書き込み・追記を列挙します。変数の値や実行順は一致するとは限りません。読み込みは未解決のままで、一致したファイルも使用済みにはしません。環境変数の値や生成物の内容は確認しません。
+- 引数1つの `new URL(value)` には絶対 URL が必要です。動的な呼び出しは `assets.runtimeUrls` に入口からの経路とともに示し、`--strict-dynamic` の相対パス検査から分けます。スキームや実在は未確定です。モジュール相対 URL と import は単純なローカル文字列定数を追跡します。`.href` 経由のモジュール相対 URL の動的 import では、`possibleGenerators` がパスのリテラルと一致する到達可能な Node の `writeFileSync` 呼び出しを示します。実行順は不明で、import は未解決のままです。
+- ワークスペースの exports は null による除外も含め、ワイルドカードより完全一致のサブパスを優先します。公開入口の内部 import にあるすべての export や enum メンバーまで公開扱いにはしません。
+- `assets.unresolved` は入口からの経路、動的呼び出しでは行と引数式も含みます。実行時の入力、生成名、関数をまたぐパスは不明な場合があります。候補に対処する前に `possibleDynamicReferences` を確認してください。正規表現の別名、任意の設定関数、生成済みビルドツリーは解析対象外です。
 
-## Bounded references and comparison
+<a id="bounded-references-and-comparison"></a>
+## 範囲を限定した参照解析と比較
 
-- For an inline array of at most 128 string-valued records followed by `.map`, the analyzer can combine fields, local constants, strict string comparisons, conditional suffixes and templates. It traces direct file reads and one local helper call. Look for `mapLine`, `viaLine` and the read location in `assets.resolvedReads`. A helper may have other callers, so its dynamic argument remains visible. Unknown inputs do not mark every matching file as used.
-- A `for...of` loop over up to 128 inline strings or tuples can supply file paths via simple const bindings. `loopLine` identifies the loop. Rows stay paired. A partially resolved read still produces a warning.
-- With Cloudflare analysis enabled, `assets.runtimeBindings` connects a Miniflare Durable Object to the Vite SSR entry supplying the same worker's single bundled module. Only an explicitly exported class at that entry consumes the matching name. An unrelated string alone remains a possible consumer. External worker bindings, arbitrary build pipelines and computed module lists need manual review.
-- `pnpm test:parity` compares isolated fixtures with Knip, including workspace enum members, Vite HTML and Playwright test entries. For a real project use `pnpm compare:knip /path/to/trusted-copy` after a frozen install in a disposable copy. Knip plugins can execute project configuration and write generated files. Keep credentials out of the copy, inspect the configuration first, and treat plugin load failures as an incomplete comparison. The standalone analyzer does not invoke Knip.
+- 文字列の値を持つレコードをその場で最大128件並べた配列に `.map` を適用する場合、フィールド、ローカル定数、文字列の厳密比較、条件付きの接尾辞、テンプレートを組み合わせて解析できます。直接のファイル読み込みとローカル関数の呼び出し1段を追います。`assets.resolvedReads` の `mapLine`、`viaLine`、読み込み位置を確認してください。他にも呼び出し元があり得るため、関数の動的な引数も表示します。入力が不明でも一致し得るファイルを一律に使用済みにはしません。
+- 最大128件の文字列かタプルをその場で列挙した `for...of` では単純な const 束縛を通じてパスを得られます。`loopLine` はループの位置です。各行の値の組み合わせを保ち、一部だけ解決できた読み込みにも警告を出します。
+- Cloudflare 解析を有効にすると、`assets.runtimeBindings` が Miniflare の Durable Object と、同じ Worker の単一のバンドル済みモジュールを提供する Vite SSR の入口を結びます。その入口で明示的に公開した同名クラスだけを使用済みとします。無関係かもしれない文字列は利用元の候補にとどめます。外部 Worker のバインディング、任意のビルド工程、計算で決まるモジュール一覧は手動で確認します。
+- `pnpm test:parity` は隔離したテスト例でワークスペースの enum メンバー、Vite の HTML、Playwright のテスト入口などを Knip と比較します。実プロジェクトでは使い捨てコピーで凍結インストール後に `pnpm compare:knip /path/to/trusted-copy` を使います。Knip プラグインはプロジェクトの設定を実行し、生成ファイルを書き込む場合があります。認証情報を持ち込まず、設定を事前確認し、プラグインの読み込みが失敗した比較は未完了と扱います。単体解析器は Knip を呼び出しません。
 
-## Reviewing export and dependency findings
+<a id="reviewing-export-and-dependency-findings"></a>
+## export と依存の検出を確認する
 
-- A function can have an unused export and still have callers inside its module. For directly exported functions, `localCallLines` shows direct calls in that file outside the function body. Review the export separately from the implementation. Missing line evidence does not prove there are no callers.
-- `usedDependencies[].refs` distinguishes imports, package resolution, script binaries and literal child-process calls. The module specifier can point to a package subpath used only during a build.
-- `externalBinaries` records recognized platform commands and tools run from the runner's temporary directory. It does not verify that a command is installed. Explicit package invocations such as `pnpm exec` are checked against dependency declarations.
-- Shell analysis handles common quotes, comments, pipelines, command substitutions and control flow without executing scripts. Arithmetic expansions skip operands and retain nested command substitutions. Simple here-document bodies are treated as data. Expansions inside those bodies, computed commands, complex wrappers and shell-specific syntax may need manual review. Compare the configured entry and project paths before interpreting differences with Knip.
+- export が未使用でもモジュール内で関数を呼んでいる場合があります。直接公開した関数の `localCallLines` は、同一ファイルでその関数本体の外から直接呼び出す行を示します。実装を残す必要性と公開の必要性は個別に判断します。行の情報がなくても呼び出し元がないとは限りません。
+- `usedDependencies[].refs` は import、パッケージ解決、スクリプトの実行コマンド、リテラルによる子プロセスの呼び出しを区別します。モジュール指定子がビルド時だけ使うパッケージのサブパスを指す場合もあります。
+- `externalBinaries` は既知のプラットフォームコマンドとランナーの一時ディレクトリ内で実行するツールを記録します。インストールの有無は確認しません。`pnpm exec` など明示的なパッケージ呼び出しは依存宣言と照合します。
+- シェルの一般的な引用、コメント、パイプ、コマンド置換、制御構文を実行せずに解析します。算術展開ではオペランドを読み飛ばし、入れ子のコマンド置換を残します。単純なヒアドキュメントの本文はデータとして扱います。その中の展開、計算で決まるコマンド、複雑なラッパー、シェル固有の構文には手動確認が必要な場合があります。Knip との差を判断する前に設定した入口とプロジェクトパスを比較します。
 
-## Knip issue coverage
+<a id="knip-issue-coverage"></a>
+## Knip の診断分類別の対応状況
 
-The [official issue types](https://knip.dev/reference/issue-types) below are compared by finding, including separate dependency groups. **Verified** means the named [parity fixture](test/parity.test.mjs) asserts the same finding in both tools. The [local tests](test/graph.test.mjs) also exercise shadowing, dynamic keys, overloads and type-only imports. Namespace and cycle comparisons explicitly request the corresponding Knip categories. These checks do not establish complete compatibility. Run `pnpm test` and `pnpm test:parity` from a frozen install. Fixture names below are searchable prefixes.
+[公式の診断分類](https://knip.dev/reference/issue-types)を依存グループも分けて検出ごとに比較します。「確認済み」は該当の[比較テスト](test/parity.test.mjs)で両ツールが同じ検出を返すことを確認した範囲です。[単体テスト](test/graph.test.mjs)では同名変数による隠蔽、動的なキー、オーバーロード、型専用 import も試します。名前空間と循環は Knip の該当分類を明示指定します。完全な互換性を保証するものではありません。凍結インストール後に `pnpm test` と `pnpm test:parity` を実行してください。テスト名は検索用の先頭部分です。
 
-| Issue | Status | Fixture | CLI evidence and limits |
+| 分類 | 状態 | テスト名 | CLI の根拠と制約 |
 | --- | --- | --- | --- |
-| files | Verified | independent checker agrees | `assets.unusedSuspects` includes non-code assets beyond Knip's project scope |
-| subpaths | Verified | exact package imports | `assets.unusedSubpaths` covers exact local `imports` keys. Wildcards, conditional maps and external redirects remain unsupported |
-| dependencies | Verified | independent checker agrees | `dependencies.unusedDependencyCandidates` by group |
-| devDependencies | Verified | Knip comparison includes local-only | Same field, default mode only |
-| optionalPeerDependencies | Verified | pnpm catalogs | `dependencies.referencedOptionalPeers` reports imported optional peers. Unreferenced optional peers are allowed |
-| unlisted | Verified | pnpm catalogs | `dependencies.unlistedDependencies` for direct package imports |
-| binaries | Verified | Knip comparison includes local-only | `dependencies.unlistedBinaryCandidates` for literal commands. Platform tool policies can differ |
-| catalog | Verified | pnpm catalogs | `dependencies.unusedCatalogEntries` checks pnpm default and named catalog declarations against workspace package dependency groups |
-| catalogReferences | Verified | pnpm catalogs | `dependencies.catalogIssues` includes missing entries with namespace. Non-manifest references such as overrides need review |
-| unresolved | Verified | pnpm catalogs | `modules.unresolvedImportCandidates` covers a missing relative module |
-| exports | Verified | SVG components | `exports.unusedExports` on reachable modules |
-| types | Verified | named types | `exports.unusedTypes` for a named interface |
-| nsExports | Verified | namespace arguments | `exports.nsExports` for whole namespace arguments with no static member access. Computed keys conservatively preserve all members |
-| nsTypes | Verified | namespace arguments | `exports.nsTypes` separates type candidates for the same argument and records the call site. Indirect namespace escapes remain conservative |
-| enumMembers | Verified | Knip comparison covers enum | `members.enumMembers` for a workspace import |
-| namespaceMembers | Verified | named types | `members.namespaceMembers` for an exported TypeScript namespace |
-| duplicates | Verified | duplicate default symbols | `exports.duplicateAliases` pairs a direct named declaration with a default assignment. Other local aliases stay in `sameSymbolAliases`. Cross-module aliases are unverified |
-| cycles | Verified | duplicate default symbols | `modules.runtimeCycles` identifies a two-file runtime cycle and excludes inline type-only imports. Components may contain multiple cycle paths. Severity and path enumeration can differ |
+| files | 確認済み | independent checker agrees | `assets.unusedSuspects` は Knip のプロジェクト範囲外の非コード資産も含む |
+| subpaths | 確認済み | exact package imports | `assets.unusedSubpaths` はローカルの `imports` キーの完全一致に対応。ワイルドカード、条件マップ、外部転送は未対応 |
+| dependencies | 確認済み | independent checker agrees | `dependencies.unusedDependencyCandidates` をグループごとに表示 |
+| devDependencies | 確認済み | Knip comparison includes local-only | 同じ項目で既定モードのみ確認 |
+| optionalPeerDependencies | 確認済み | pnpm catalogs | `dependencies.referencedOptionalPeers` は import された任意の peer 依存を報告。未参照でも可 |
+| unlisted | 確認済み | pnpm catalogs | `dependencies.unlistedDependencies` で直接のパッケージ import を確認 |
+| binaries | 確認済み | Knip comparison includes local-only | `dependencies.unlistedBinaryCandidates` はリテラルのコマンドに対応。プラットフォームのツールの扱いには差がある |
+| catalog | 確認済み | pnpm catalogs | `dependencies.unusedCatalogEntries` で pnpm の既定・名前付きカタログ宣言とワークスペースのパッケージの依存グループを照合 |
+| catalogReferences | 確認済み | pnpm catalogs | `dependencies.catalogIssues` に名前空間付きの欠落項目を記録。overrides などマニフェスト以外の参照は要確認 |
+| unresolved | 確認済み | pnpm catalogs | `modules.unresolvedImportCandidates` で相対モジュールの欠落を確認 |
+| exports | 確認済み | SVG components | `exports.unusedExports` は到達可能なモジュールを対象とする |
+| types | 確認済み | named types | `exports.unusedTypes` で名前付きインターフェースを確認 |
+| nsExports | 確認済み | namespace arguments | `exports.nsExports` は名前空間全体を引数にし、静的なメンバー参照がない場合に対応。計算されたキーでは全メンバーを残す |
+| nsTypes | 確認済み | namespace arguments | `exports.nsTypes` は同じ引数の型候補を分離して呼び出し位置を記録。間接的に名前空間が外に渡る場合は保守的に判断 |
+| enumMembers | 確認済み | Knip comparison covers enum | `members.enumMembers` でワークスペースからの import を確認 |
+| namespaceMembers | 確認済み | named types | `members.namespaceMembers` で公開された TypeScript 名前空間を確認 |
+| duplicates | 確認済み | duplicate default symbols | `exports.duplicateAliases` は直接の名前付き宣言と既定の代入を組にする。他のローカル別名は `sameSymbolAliases` に残す。モジュール間の別名は未検証 |
+| cycles | 確認済み | duplicate default symbols | `modules.runtimeCycles` で2ファイルの実行時循環を検出し、インラインの型専用 import を除外。強連結成分に複数の循環経路が含まれる場合があり、重大度や経路の列挙には差がある |
 
-When GitHub Actions analysis is enabled, a direct local call passing a path joined under a `RUNNER_TEMP` field can add `possibleCallers` to a dynamic read. The field may belong to a function parameter. A direct or destructured `process.env.GITHUB_EVENT_PATH` can supply a `runtimeOrigin`. Neither hint reads the environment or suppresses warnings.
+GitHub Actions 解析が有効な場合、`RUNNER_TEMP` フィールド配下に結合したパスをローカル関数に直接渡すと、動的読み込みに `possibleCallers` を付けられます。フィールドが関数の引数に属する場合もあります。`process.env.GITHUB_EVENT_PATH` の直接参照または分割代入は `runtimeOrigin` の根拠になります。環境変数を実際に読んだり警告を抑制したりはしません。
 
-The [isolated Rust experiment](prototype/README.md) compares a static module graph and tests opt-in project discovery. The JS CLI remains the production candidate.
+[独立した Rust 試作](prototype/README.md)では静的モジュールグラフの比較と、任意指定のプロジェクト検出を検証しています。引き続き JS CLI が製品版の候補です。
