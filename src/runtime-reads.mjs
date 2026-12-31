@@ -154,6 +154,29 @@ function callerOrigins(value,paths,lineOf) {
   return results;
 }
 
+// Literal arguments remain relative to the process cwd, which can change.
+// Record call sites without adding graph edges to similarly named source files.
+function literalArguments(value,paths,lineOf) {
+  if (!ts.isIdentifier(value)) return [];
+  const param=paths.declaration(value);
+  if (!param || !ts.isParameter(param) || param.dotDotDotToken || !ts.isArrowFunction(param.parent)) return [];
+  const fn=param.parent, binding=fn.parent;
+  if (!ts.isVariableDeclaration(binding) || !ts.isIdentifier(binding.name) ||
+      !(binding.parent.flags & ts.NodeFlags.Const)) return [];
+  const index=fn.parameters.indexOf(param), results=[];
+  function visit(n) {
+    if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text===binding.name.text &&
+        paths.declaration(n.expression)===binding && !n.arguments.some(ts.isSpreadElement)) {
+      const arg=n.arguments[index];
+      if (arg && ts.isStringLiteralLike(arg) && /^(?!\/)[\w./-]+\.[a-z0-9]+$/i.test(arg.text))
+        results.push({line:lineOf(n),argument:arg.text});
+    }
+    ts.forEachChild(n,visit);
+  }
+  visit(fn.getSourceFile());
+  return results;
+}
+
 export function runtimeReads(githubActions) {
   const writers=[], readers=[];
   function record(call,paths,file,lineOf,detail) {
@@ -170,6 +193,10 @@ export function runtimeReads(githubActions) {
     const value=paths.unwrap(arg);
     if (!value) return;
     const origin=directoryOrigin(value,paths,githubActions)??playwrightOrigin(value,paths)??(githubActions?environmentField(value,paths):undefined);
+    if (!origin && ts.isIdentifier(value)) {
+      const args=literalArguments(value,paths,lineOf);
+      if (args.length) detail.possibleArguments=args;
+    }
     if (!origin && githubActions) {
       const callers=callerOrigins(value,paths,lineOf);
       if (callers.length) detail.possibleCallers=callers;

@@ -879,3 +879,50 @@ test("catalog usage and exact subpaths are scoped to the declaring workspace",as
   assert.deepEqual(report.catalogIssues,[]);
   assert.deepEqual(report.unusedCatalogEntries,[{file:"pnpm-workspace.yaml",namespace:"other",name:"dep"}]);
 });
+
+test("namespace findings respect shadowing, named consumers and dynamic keys",async()=>{
+  const {analyzeExports}=await import("../src/export-analysis.mjs");
+  const f=fixture({"index.html":'<script src="/main.ts"></script>',
+    "main.ts":'import * as ns from "./lib"; import {live} from "./lib"; consume(ns); function f(ns:any){return ns.hidden;} live();',
+    "lib.ts":"export const hidden=1;export function live(){} export type Spare=number;"});
+  const result=analyzeExports(f.root,analyze(f.root,{tracked:f.tracked}));
+  assert.deepEqual(result.nsExports.map(x=>x.name),["hidden"]);
+  assert.deepEqual(result.nsTypes.map(x=>x.name),["Spare"]);
+  writeFileSync(join(f.root,"main.ts"),'import * as ns from "./lib"; consume(ns); consume(ns[key]);');
+  const dynamic=analyzeExports(f.root,analyze(f.root,{tracked:f.tracked}));
+  assert.deepEqual(dynamic.nsExports,[]);
+  assert.deepEqual(dynamic.nsTypes,[]);
+});
+
+test("overloads, resolution calls and type re-exports do not invent duplicates or cycles",async()=>{
+  const {analyzeExports}=await import("../src/export-analysis.mjs");
+  const {analyzeImports}=await import("../src/js-analysis.mjs");
+  const f=fixture({"index.html":'<script src="/main.ts"></script>',
+    "main.ts":'import "./a";import "./b";import "./c";',
+    "a.ts":'export {type T} from "./b"; require.resolve("./c"); export function f(x:string):string; export function f(x:any){return x;}',
+    "b.ts":'import "./a"; export type T=number;',
+    "c.ts":'import "./a";'});
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(analyzeImports(f.root,g).runtimeCycles,[]);
+  assert.deepEqual(analyzeExports(f.root,g).duplicateExports,[]);
+  writeFileSync(join(f.root,"a.ts"),'import {type T, live} from "./b";console.log(live);');
+  writeFileSync(join(f.root,"b.ts"),'import "./a";export type T=number;export const live=1;');
+  assert.deepEqual(analyzeImports(f.root,analyze(f.root,{tracked:f.tracked})).runtimeCycles,[["a.ts","b.ts"]]);
+});
+
+test("dynamic reads report literal build arms and helper arguments without consuming tracked lookalikes",()=>{
+  const f=fixture({
+    "package.json":'{"scripts":{"build":"vite build && node pack.js"}}',
+    "pack.js":'import {readFileSync} from "node:fs"; process.chdir("build");\n'+
+      'const read=(path)=>readFileSync(path);read("worker.js");read(runtime);\n'+
+      '{const read=custom;read("fake.js");}\n'+
+      'readFileSync(`dist${path==="/" ? "/index.html" : path}`);\n'+
+      'readFileSync(`dist${path==="/" ? "/../outside.html" : path}`);',
+    "worker.js":"","fake.js":"","outside.html":""});
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unusedSuspects,["fake.js","outside.html","worker.js"]);
+  assert.equal(g.unresolved.length,3);
+  assert.deepEqual(g.unresolved[0].possibleArguments,[{line:2,argument:"worker.js"}]);
+  assert.deepEqual(g.unresolved[1].possibleBuild.targets,["dist/index.html"]);
+  assert.equal(g.unresolved[2].possibleBuild,undefined);
+});

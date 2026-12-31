@@ -39,6 +39,7 @@ The package is private (not published to npm) while the initial compatibility ch
 - For a simple root `vite build` script, `assets.unresolved[].possibleBuild` identifies reads consistent with the configured output directory. Evidence can include literal loop targets, a template prefix or a Node directory entry's parent and name. A prefix can still contain runtime traversal. The analyzer neither runs the build nor assumes that outputs exist, and these warnings still count in strict dynamic mode.
 - A recursive `cpSync` into the configured public directory can link an absolute URL to the tracked source. The trace names the config line. This describes a possible build path across modes. Files in the copied directory still need a consumer.
 - `assets.resolvedReads` records tracked targets identified from literals, local constants and simple Node path expressions, assuming the checkout root as the working directory. `assets.optionalReads` records untracked targets behind a matching `existsSync` conditional. This says nothing about whether an untracked file exists on disk.
+- A single conditional interpolation can contribute a literal output path to `possibleBuild.targets`. For a local arrow helper, `possibleArguments` records relative filename literals from direct callers. The working directory may change, so these hints leave the read unresolved.
 - Dynamic Node reads can include `existsSyncLine` for a matching positive guard on a local constant or its template. `runtimeOrigin` identifies a possible temporary directory, runner path, Playwright download or test output. A local helper's final shorthand return can provide a directory hint even though later mutation is possible.
 - `possibleWriters` lists reachable Node writes and appends whose single-variable templates share a literal directory and compatible filename prefixes and suffixes. Variable values and execution order may differ. These hints leave reads unresolved and never mark matching files as used. The analyzer does not inspect environment values or open generated output to verify a match.
 - A one-argument `new URL(value)` needs an absolute URL. Dynamic calls of this form appear in `assets.runtimeUrls` with their entry trace, outside the relative-path checks in `--strict-dynamic`. This does not determine the URL scheme or whether the resource exists. Module-relative URLs and imports follow simple local string constants. For a dynamic import of a module-relative URL via `.href`, `possibleGenerators` lists reachable Node `writeFileSync` calls with a matching literal path. Execution order remains unknown and the import stays unresolved.
@@ -61,7 +62,7 @@ The package is private (not published to npm) while the initial compatibility ch
 
 ## Knip issue coverage
 
-The [official issue types](https://knip.dev/reference/issue-types) below are compared by finding, including separate dependency groups. **Verified** means the named [parity fixture](test/parity.test.mjs) asserts the same finding in both tools. **Partial** means a related result has a [local test](test/graph.test.mjs) only. **Missing** means the separate category is unavailable. These checks do not establish complete compatibility. Run `pnpm test` and `pnpm test:parity` from a frozen install. Fixture names below are searchable prefixes.
+The [official issue types](https://knip.dev/reference/issue-types) below are compared by finding, including separate dependency groups. **Verified** means the named [parity fixture](test/parity.test.mjs) asserts the same finding in both tools. The [local tests](test/graph.test.mjs) also exercise shadowing, dynamic keys, overloads and type-only imports. Namespace and cycle comparisons explicitly request the corresponding Knip categories. These checks do not establish complete compatibility. Run `pnpm test` and `pnpm test:parity` from a frozen install. Fixture names below are searchable prefixes.
 
 | Issue | Status | Fixture | CLI evidence and limits |
 | --- | --- | --- | --- |
@@ -77,11 +78,11 @@ The [official issue types](https://knip.dev/reference/issue-types) below are com
 | unresolved | Verified | pnpm catalogs | `modules.unresolvedImportCandidates` covers a missing relative module |
 | exports | Verified | SVG components | `exports.unusedExports` on reachable modules |
 | types | Verified | named types | `exports.unusedTypes` for a named interface |
-| nsExports | Missing | namespace property and type member | Static properties contribute to ordinary unused exports. No separate namespace-import issue |
-| nsTypes | Missing | namespace property and type member | Static types contribute to ordinary unused types. No separate namespace-import issue |
+| nsExports | Verified | namespace arguments | `exports.nsExports` for whole namespace arguments with no static member access. Computed keys conservatively preserve all members |
+| nsTypes | Verified | namespace arguments | `exports.nsTypes` separates type candidates for the same argument and records the call site. Indirect namespace escapes remain conservative |
 | enumMembers | Verified | Knip comparison covers enum | `members.enumMembers` for a workspace import |
 | namespaceMembers | Verified | named types | `members.namespaceMembers` for an exported TypeScript namespace |
-| duplicates | Partial | unknown namespace consumption | `exports.sameSymbolAliases` groups local aliases. Equivalence across re-exports is unverified |
-| cycles | Partial | independent source import analysis | `modules.runtimeCycles` reports runtime strongly connected components. Knip cycle paths and severity are unverified |
+| duplicates | Verified | duplicate default symbols | `exports.duplicateAliases` pairs a direct named declaration with a default assignment. Other local aliases stay in `sameSymbolAliases`. Cross-module aliases are unverified |
+| cycles | Verified | duplicate default symbols | `modules.runtimeCycles` identifies a two-file runtime cycle and excludes inline type-only imports. Components may contain multiple cycle paths. Severity and path enumeration can differ |
 
 When GitHub Actions analysis is enabled, a direct local call passing a path joined under a `RUNNER_TEMP` field can add `possibleCallers` to a dynamic read. The field may belong to a function parameter. A direct or destructured `process.env.GITHUB_EVENT_PATH` can supply a `runtimeOrigin`. Neither hint reads the environment or suppresses warnings.

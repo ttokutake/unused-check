@@ -287,7 +287,18 @@ export function analyze(root, {
               if(source && !binding.propertyName && ["node:fs","fs","node:fs/promises","fs/promises"].includes(source.moduleSpecifier.text)){
                 const directory=paths.directoryRead(sourceNode);
                 const prefix=directory===build.outDir ? directory+"/" : paths.templatePrefix(sourceNode);
-                const targets=[...(outputs.get(n)??[])];
+                const knownTargets=outputs.get(n)??new Set();
+                if(sourceNode && ts.isTemplateExpression(sourceNode) && sourceNode.templateSpans.length===1){
+                  const span=sourceNode.templateSpans[0], branch=span.expression;
+                  if(ts.isConditionalExpression(branch)){
+                    for(const arm of [branch.whenTrue,branch.whenFalse]){
+                      if(!ts.isStringLiteralLike(arm))continue;
+                      const target=posix.normalize(sourceNode.head.text+arm.text+span.literal.text);
+                      if(target.startsWith(build.outDir+"/") && !files.has(target))knownTargets.add(target);
+                    }
+                  }
+                }
+                const targets=[...knownTargets];
                 if(targets.length || (prefix && posix.normalize(prefix).startsWith(build.outDir+"/")))
                   detail.possibleBuild={...build,prefix,targets,...(directory?{via:"readdirSync"}:{})};
               }

@@ -5,7 +5,7 @@ import { dirname,join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-function compare(files) {
+function compare(files,args=[]) {
   const root=mkdtempSync(join(tmpdir(),"unused-check-parity-"));
   try {
     for(const [name,value] of Object.entries(files)){
@@ -16,7 +16,7 @@ function compare(files) {
     execFileSync("git",["init","-q",root]);
     execFileSync("git",["-C",root,"add","."]);
     const comparator=fileURLToPath(new URL("../scripts/compare-knip.mjs",import.meta.url));
-    return JSON.parse(execFileSync(process.execPath,[comparator,root],{encoding:"utf8"}));
+    return JSON.parse(execFileSync(process.execPath,[comparator,root,...args],{encoding:"utf8"}));
   } finally {rmSync(root,{recursive:true,force:true});}
 }
 
@@ -166,4 +166,36 @@ test("named types and namespace members match Knip on direct imports",()=>{
   assert.deepEqual(ours.exports.unusedTypes.map(x=>x.name),["Spare"]);
   assert.deepEqual(knip.issues.flatMap(i=>i.namespaceMembers.map(x=>x.name)),["dead"]);
   assert.deepEqual(ours.members.namespaceMembers.map(x=>x.name),["dead"]);
+});
+
+test("namespace arguments separate values and types from ordinary findings",()=>{
+  const {knip,ours}=compare({
+    "package.json":'{"private":true,"scripts":{"start":"tsx main.ts"}}',
+    "knip.json":'{"entry":["main.ts"],"project":["*.ts"]}',
+    "main.ts":'import * as lib from "./lib"; console.log(lib);',
+    "lib.ts":"export const value=1; export type Shape=number;"
+  },["--include","nsExports,nsTypes,exports,types"]);
+  for(const [key,expected] of [["nsExports",["value"]],["nsTypes",["Shape"]]]){
+    assert.deepEqual(knip.issues.flatMap(i=>i[key].map(x=>x.name)),expected);
+    assert.deepEqual(ours.exports[key].map(x=>x.name),expected);
+    assert.deepEqual(ours.exports[key][0].refs,[{file:"main.ts",line:1,namespace:"lib"}]);
+  }
+  assert.deepEqual(ours.exports.unusedExports,[]);
+  assert.deepEqual(ours.exports.unusedTypes,[]);
+});
+
+test("duplicate default symbols and runtime cycles exclude inline type-only edges",()=>{
+  const {knip,ours}=compare({
+    "package.json":'{"private":true,"scripts":{"start":"tsx main.ts"}}',
+    "knip.json":'{"entry":["main.ts"],"project":["*.ts"]}',
+    "main.ts":'import "./a";import "./c";import "./dup";',
+    "a.ts":'import "./b";',"b.ts":'import "./a";',
+    "c.ts":'import {type U} from "./d"; export const c:U=1;',
+    "d.ts":'import "./c";export type U=number;',
+    "dup.ts":'export const f=1;export default f; const x=2; export {x,x as y};'
+  },["--include","duplicates,cycles"]);
+  assert.deepEqual(knip.issues.flatMap(i=>i.duplicates.map(group=>group.map(x=>x.name))),[["f","default"]]);
+  assert.deepEqual(ours.exports.duplicateAliases.map(x=>x.names),[["f","default"]]);
+  assert.deepEqual(knip.issues.flatMap(i=>i.cycles.map(group=>group.map(x=>x.name).sort())),[["a.ts","b.ts"]]);
+  assert.deepEqual(ours.modules.runtimeCycles,[["a.ts","b.ts"]]);
 });
