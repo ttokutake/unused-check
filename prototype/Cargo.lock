@@ -1052,12 +1052,14 @@ name = "unused-check-probe"
 version = "0.0.0"
 dependencies = [
  "json-strip-comments",
+ "nodejs-built-in-modules",
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",
  "oxc_resolver",
  "oxc_semantic",
  "oxc_span",
+ "oxc_syntax",
  "regex",
  "serde_json",
 ]
