@@ -1,5 +1,6 @@
 // 修正対象は入口が1つの非公開 ESM アプリに限定する。引数のパスからファイルを探索しない。
 mod typed;
+mod workflow;
 use super::*;
 use oxc_ast::ast::Statement;
 use std::{io::Write, process::Command};
@@ -347,6 +348,7 @@ pub(super) enum Mode {
     Preview,
     Apply,
     Trial(String, String),
+    TrialBatch(BTreeMap<String, String>),
     Verify(Vec<Value>),
 }
 
@@ -360,12 +362,18 @@ fn git(args: &[&str]) -> Result<Vec<u8>> {
 
 // 許可した追跡入力を検証し、フィルターやフックを実行しない。
 pub(super) fn clean(files: &HashSet<String>) -> Result<bool> {
+    clean_after(files, &BTreeMap::new())
+}
+
+fn clean_after(files: &HashSet<String>, written: &BTreeMap<String, String>) -> Result<bool> {
     let react = typed::profile(files);
+    let jobs = workflow::profile(files);
     if !fs::symlink_metadata(".git")?.is_dir()
         || !git(&["rev-parse", "--show-prefix"])?
             .iter()
             .all(u8::is_ascii_whitespace)
         || !react
+            && !jobs
             && files.iter().any(|p| {
                 !source(p)
                     && !(p == "pnpm-lock.yaml" && files.contains("index.html"))
@@ -382,10 +390,12 @@ pub(super) fn clean(files: &HashSet<String>) -> Result<bool> {
     {
         return Err("unsupported autofix project".into());
     }
-    if react {
+    if jobs {
+        workflow::inputs(files)?;
+    } else if react {
         typed::inputs(files)?;
     }
-    if !fs::symlink_metadata("src")?.is_dir()
+    if !jobs && !fs::symlink_metadata("src")?.is_dir()
         || git(&["ls-files", "--stage", "-z"])?
             .split(|b| *b == 0)
             .any(|row| !row.is_empty() && !row.starts_with(b"100644 "))
@@ -430,7 +440,16 @@ pub(super) fn clean(files: &HashSet<String>) -> Result<bool> {
         {
             return Err("linked or executable input".into());
         }
-        if read(file)?.as_bytes() != git(&["cat-file", "blob", &format!("HEAD:{file}")])? {
+        let path = std::env::current_dir()?.canonicalize()?.join(file);
+        if path.canonicalize()? != path {
+            return Err("unsafe input path".into());
+        }
+        let expected = if let Some(text) = written.get(file) {
+            text.as_bytes().to_vec()
+        } else {
+            git(&["cat-file", "blob", &format!("HEAD:{file}")])?
+        };
+        if fs::read(path)? != expected {
             return Ok(false);
         }
     }
@@ -512,11 +531,17 @@ pub(super) fn automatic(
     if let Mode::Trial(file, _) = mode {
         return typed::verify(g, used, findings, &file);
     }
+    if let Mode::TrialBatch(_) = mode {
+        return workflow::verify(g, used, findings);
+    }
     if let Mode::Verify(expected) = mode {
         if expected != findings {
             return Err("unexpected diagnostics after autofix".into());
         }
         return Ok(false);
+    }
+    if workflow::profile(&g.files) {
+        return workflow::run(g, used, findings, ignores, matches!(mode, Mode::Apply));
     }
     if typed::profile(&g.files) {
         return typed::run(g, used, findings, ignores, matches!(mode, Mode::Apply));
@@ -622,4 +647,58 @@ pub(super) fn automatic(
     }
     println!("{}", json!({"applied":apply,"changes":changes}));
     Ok(false)
+}
+
+// 型の違う入口でも、補助関数への束縛と直接呼び出しの条件は共通にする。
+fn local_calls(
+    sem: &oxc_semantic::Semantic,
+    text: &str,
+    name: &str,
+    scopes: &[oxc_span::Span],
+) -> Result<Vec<usize>> {
+    let id = sem
+        .scoping()
+        .get_root_binding(name.into())
+        .ok_or("unknown helper")?;
+    let mut refs = vec![];
+    for r in sem.symbol_references(id) {
+        let span = sem.reference_span(r);
+        if !scopes.iter().any(|s| s.contains_inclusive(span))
+            || !matches!(sem.nodes().parent_kind(r.node_id()),AstKind::CallExpression(c) if c.callee.span()==span && !c.optional)
+        {
+            return Err("indirect helper use".into());
+        }
+        refs.push(span.start as usize);
+    }
+    if refs.is_empty()
+        || text.matches(name).count() != refs.len() + 1
+        || sem
+            .nodes()
+            .iter()
+            .filter(|n| matches!(n.kind(),AstKind::BindingIdentifier(b) if b.name==name))
+            .count()
+            != 1
+    {
+        return Err("ambiguous helper binding".into());
+    }
+    Ok(refs)
+}
+
+fn edit_helper(
+    text: &str,
+    inspect: impl Fn(&str, bool) -> Result<(usize, Vec<usize>)>,
+) -> Result<(String, usize)> {
+    let (start, refs) = inspect(text, true)?;
+    let mut after = text.to_owned();
+    after.replace_range(start..start + "export ".len(), "");
+    let (offset, updated) = inspect(&after, false)?;
+    if start != offset
+        || !updated
+            .iter()
+            .map(|p| if *p >= start { p + "export ".len() } else { *p })
+            .eq(refs)
+    {
+        return Err("helper references changed".into());
+    }
+    Ok((after, start))
 }
