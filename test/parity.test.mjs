@@ -5,6 +5,9 @@ import { dirname,join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync,spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+function nativeNames(native,category){
+  return (native.modules.issues[category]??[]).map(x=>x.name).sort();
+}
 function compare(files,args=[]) {
   const root=mkdtempSync(join(tmpdir(),"unused-check-parity-"));
   try {
@@ -42,7 +45,8 @@ test("independent checker agrees with Knip for core unused file/export/dependenc
   assert.deepEqual(ours.dependencies.unusedDependencyCandidates.filter(x=>x.group==="dependencies").map(x=>[x.file,x.name].join(":")).sort(),flatten("dependencies"));
   if(native){
     assert.deepEqual(native.unused,ours.assets.unusedSuspects);
-    assert.deepEqual(native.staticImports.withoutStaticImport.dependencies,["left-pad"]);
+    assert.deepEqual(native.staticImports.unusedDependencyCandidates.dependencies,["left-pad"]);
+    assert.deepEqual(nativeNames(native,"exports"),["dead"]);
   }
 });
 
@@ -103,12 +107,14 @@ test("Knip comparison includes local-only exports, dev dependencies and child pr
   assert.deepEqual(names("binaries"),["missing-tool"]);
   assert.deepEqual(ours.dependencies.unlistedBinaryCandidates.map(x=>x.binary),names("binaries"));
   if(native){
-    assert.deepEqual(native.staticImports.withoutStaticImport.devDependencies,names("devDependencies"));
+    assert.deepEqual(native.staticImports.unusedDependencyCandidates.devDependencies,names("devDependencies"));
+    assert.deepEqual(nativeNames(native,"binaries"),names("binaries"));
+    assert.deepEqual(nativeNames(native,"exports"),names("exports"));
   }
 });
 
 test("Knip comparison covers enum members directly imported through a workspace",()=>{
-  const {knip,ours}=compare({
+  const {knip,ours,native}=compare({
     "package.json":JSON.stringify({name:"workspace-root",private:true,workspaces:["packages/*"],
       scripts:{start:"node main.ts"},dependencies:{colors:"workspace:*"}}),
     "pnpm-workspace.yaml":"packages:\n  - packages/*\n",
@@ -123,6 +129,11 @@ test("Knip comparison covers enum members directly imported through a workspace"
   assert.deepEqual(ours.exports.unusedExports.map(x=>x.name),["dead"]);
   assert.deepEqual(knip.issues.flatMap(i=>i.exports.map(x=>x.name)),["dead"]);
   assert.deepEqual(knip.issues.flatMap(i=>i.enumMembers.map(x=>x.name)),["Blue"]);
+  if(native){
+    assert.deepEqual(native.unused,[]);
+    assert.deepEqual(nativeNames(native,"enumMembers"),["Blue"]);
+    assert.deepEqual(nativeNames(native,"exports"),["dead"]);
+  }
 });
 
 test("SVG components distinguish unused exports from orphan files in both tools",()=>{
@@ -139,6 +150,7 @@ test("SVG components distinguish unused exports from orphan files in both tools"
   assert.deepEqual(ours.exports.unusedExports.map(e=>e.name),["Dead"]);
   if(native){
     assert.deepEqual(native.unused,ours.assets.unusedSuspects);
+    assert.deepEqual(nativeNames(native,"exports"),["Dead"]);
   }
 });
 
@@ -166,11 +178,13 @@ test("pnpm catalogs, optional peer imports and missing references agree with Kni
     check("optionalPeerDependencies",native.staticImports.optionalPeerDependencies,["opt"]);
     check("unlisted",native.staticImports.unlisted,["not-declared"]);
     check("unresolved",native.staticImports.unresolved.map(([,path])=>path),["./broken.js"]);
+    check("catalog",native.catalogs.catalog,["default/gamma","next/delta"]);
+    check("catalogReferences",native.catalogs.catalogReferences,["next/missing"]);
   }
 });
 
 test("exact package imports distinguish an unused subpath from a used target",()=>{
-  const {knip,ours}=compare({
+  const {knip,ours,native}=compare({
     "package.json":JSON.stringify({name:"probe",private:true,type:"module",scripts:{start:"node index.js"},
       imports:{"#live":"./live.js","#unused":"./used.js"}}),
     "index.js":'import "#live"; import "./used.js";',"live.js":"export {};","used.js":"export {};"
@@ -179,10 +193,15 @@ test("exact package imports distinguish an unused subpath from a used target",()
   assert.deepEqual(ours.assets.unusedSubpaths.map(x=>x.name),["#unused"]);
   assert.deepEqual(ours.assets.unusedSuspects,[]);
   assert.deepEqual(ours.modules.unresolvedImportCandidates,[]);
+  if(native){
+    assert.deepEqual(native.staticImports.subpaths,["#unused"]);
+    assert.deepEqual(native.unused,[]);
+    assert.deepEqual(native.staticImports.unresolved,[]);
+  }
 });
 
 test("named types and namespace members match Knip on direct imports",()=>{
-  const {knip,ours}=compare({
+  const {knip,ours,native}=compare({
     "package.json":JSON.stringify({name:"types",private:true,scripts:{start:"tsx main.ts"}}),
     "knip.json":'{"entry":["main.ts"],"project":["*.ts"]}',
     "main.ts":'import {Helpers,type Used} from "./lib"; const n:Used=Helpers.live();console.log(n);',
@@ -192,10 +211,15 @@ test("named types and namespace members match Knip on direct imports",()=>{
   assert.deepEqual(ours.exports.unusedTypes.map(x=>x.name),["Spare"]);
   assert.deepEqual(knip.issues.flatMap(i=>i.namespaceMembers.map(x=>x.name)),["dead"]);
   assert.deepEqual(ours.members.namespaceMembers.map(x=>x.name),["dead"]);
+  if(native){
+    assert.deepEqual(nativeNames(native,"types"),["Spare"]);
+    assert.deepEqual(nativeNames(native,"namespaceMembers"),["dead"]);
+    assert.deepEqual(nativeNames(native,"exports"),[]);
+  }
 });
 
 test("namespace arguments separate values and types from ordinary findings",()=>{
-  const {knip,ours}=compare({
+  const {knip,ours,native}=compare({
     "package.json":'{"private":true,"scripts":{"start":"tsx main.ts"}}',
     "knip.json":'{"entry":["main.ts"],"project":["*.ts"]}',
     "main.ts":'import * as lib from "./lib"; console.log(lib);',
@@ -208,10 +232,16 @@ test("namespace arguments separate values and types from ordinary findings",()=>
   }
   assert.deepEqual(ours.exports.unusedExports,[]);
   assert.deepEqual(ours.exports.unusedTypes,[]);
+  if(native){
+    assert.deepEqual(nativeNames(native,"nsExports"),["value"]);
+    assert.deepEqual(nativeNames(native,"nsTypes"),["Shape"]);
+    assert.deepEqual(nativeNames(native,"exports"),[]);
+    assert.deepEqual(nativeNames(native,"types"),[]);
+  }
 });
 
 test("duplicate default symbols and runtime cycles exclude inline type-only edges",()=>{
-  const {knip,ours}=compare({
+  const {knip,ours,native}=compare({
     "package.json":'{"private":true,"scripts":{"start":"tsx main.ts"}}',
     "knip.json":'{"entry":["main.ts"],"project":["*.ts"]}',
     "main.ts":'import "./a";import "./c";import "./dup";',
@@ -224,4 +254,8 @@ test("duplicate default symbols and runtime cycles exclude inline type-only edge
   assert.deepEqual(ours.exports.duplicateAliases.map(x=>x.names),[["f","default"]]);
   assert.deepEqual(knip.issues.flatMap(i=>i.cycles.map(group=>group.map(x=>x.name).sort())),[["a.ts","b.ts"]]);
   assert.deepEqual(ours.modules.runtimeCycles,[["a.ts","b.ts"]]);
+  if(native){
+    assert.deepEqual(native.modules.cycles,ours.modules.runtimeCycles);
+    assert.deepEqual(native.modules.issues.duplicates,[{file:"dup.ts",names:["f","default"]}]);
+  }
 });

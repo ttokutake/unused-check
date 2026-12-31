@@ -241,3 +241,91 @@ test("packed private platform and launcher install offline without scripts",t=>{
   execFileSync("git",["add","index.html"],{cwd});
   assert.deepEqual(JSON.parse(execFileSync(process.execPath,[installed,"--project"],{cwd})).unused,[]);
 });
+
+test("native module evidence follows named re-exports and ignores shadowed member uses",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"main":"index.ts"}');
+  put("index.ts",[
+    'import {Color as C, type Point} from "./colors";',
+    'import {alias} from "./barrel";',
+    'const n:Point={x:C.Red}; alias();',
+    'function unrelated(C:{Blue:number}) {return C.Blue}'
+  ].join("\n"));
+  put("colors.ts","export enum Color {Red,Blue} export interface Point{x:number} export type Spare=string");
+  put("barrel.ts",'export {fn as alias} from "./lib"');
+  put("lib.ts","export function fn(){} export const dead=0");
+  const issues=check(0).modules.issues;
+  assert.deepEqual(issues.enumMembers,[{file:"colors.ts",owner:"Color",name:"Blue"}]);
+  assert.deepEqual(issues.exports.map(x=>[x.file,x.name]),[["lib.ts","dead"]]);
+  assert.deepEqual(issues.types.map(x=>x.name),["Spare"]);
+  put("index.ts",'import {Color} from "./colors"; import "./barrel";console.log(Color[key]);');
+  assert.equal(check(0).modules.issues.enumMembers,undefined);
+});
+
+test("only reachable runtime edges form components, including mixed imports",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"main":"index.ts"}');
+  put("index.ts",'import "./a"; import "./types";');
+  put("a.ts",'import {type T,live} from "./b";export const a:T=live;');
+  put("b.ts",'import "./c"; export type T=number; export const live=1;');
+  put("c.ts",'import "./a";');
+  put("types.ts",'export {type U} from "./other";');
+  put("other.ts",'import "./types";export interface U{}');
+  put("dead.ts",'import "./lost";');
+  put("lost.ts",'import "./dead";');
+  const r=check(1);
+  assert.deepEqual(r.unused,["dead.ts","lost.ts"]);
+  assert.deepEqual(r.modules.cycles,[["a.ts","b.ts","c.ts"]]);
+  put("a.ts",'import type {T} from "./b";export const a:T=1;');
+  assert.deepEqual(check(1).modules.cycles,[]);
+});
+
+test("dependency evidence distinguishes type providers, executable aliases and unused tooling",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({scripts:{check:"tsc -p server && biome ci .",start:"node app.js"},
+    devDependencies:{"typescript":"*","@types/node":"*","@biomejs/biome":"*","unused":"*","@vitest/coverage-v8":"*"},
+    dependencies:{lib:"*",spare:"*"}}));
+  put("server/tsconfig.json",'{"compilerOptions":{"types":["node"]}}');
+  put("app.js",[
+    'import {execFileSync as run} from "node:child_process";import "fs";',
+    'import {createRequire as creator} from "node:module";',
+    'const req=creator(import.meta.url);req.resolve("lib/package.json");',
+    'function shadow(req,run){req.resolve("spare/package.json");run("spare-tool")}',
+    'run("missing-tool");run("sha256sum");'
+  ].join("\n"));
+  const r=check(0);
+  assert.deepEqual(r.staticImports.unlisted,[]);
+  assert.deepEqual(r.staticImports.unusedDependencyCandidates.dependencies,["spare"]);
+  assert.deepEqual(r.staticImports.unusedDependencyCandidates.devDependencies,["@vitest/coverage-v8","unused"]);
+  assert.deepEqual(r.modules.issues.binaries,[{file:"app.js",name:"missing-tool"}]);
+});
+
+test("a local Worker class is tied to its own Vite SSR output",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"main":"entry.ts"}');
+  put("entry.ts",[
+    'import {build} from "vite";import {fileURLToPath} from "node:url";',
+    'const bundle=await build({build:{ssr:fileURLToPath(new URL("./worker.ts",import.meta.url))}});',
+    'new Miniflare({workers:[{modules:[{contents:bundle.output[0].code}],durableObjects:{A:{className:"Bound"},B:{className:"Remote",scriptName:"elsewhere"}}}]});',
+    'const unrelated={className:"Spare"};'
+  ].join("\n"));
+  put("worker.ts","export class Bound{} export class Remote{} export class Spare{}");
+  assert.deepEqual(check(0).modules.issues.exports.map(x=>x.name),["Remote","Spare"]);
+  assert.deepEqual(check(0,"--no-cloudflare").modules.issues.exports.map(x=>x.name),["Bound","Remote","Spare"]);
+});
+
+test("workspace aliases propagate member usage and missing catalog references stay distinct",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({main:"app.ts",dependencies:{colors:"workspace:*"}}));
+  put("pnpm-workspace.yaml","packages:\n  - 'packages/*'\ncatalog:\n  live: '1'\n  spare: '1'\n");
+  put("packages/colors/package.json",JSON.stringify({name:"colors",exports:{".":"./index.ts"},dependencies:{live:"catalog:",other:"catalog:next"}}));
+  put("packages/colors/index.ts",'export {Color as Shade} from "./defs";');
+  put("packages/colors/defs.ts","export enum Color {Green,Red}");
+  put("app.ts",'import {Shade as S} from "colors"; console.log(S.Green);');
+  const r=check(0);
+  assert.deepEqual(r.catalogs,{catalog:["default/spare"],catalogReferences:["next/other"]});
+  assert.deepEqual(r.modules.issues.enumMembers,[{file:"packages/colors/defs.ts",owner:"Color",name:"Red"}]);
+  assert.deepEqual(r.staticImports.unresolved,[]);
+  put("pnpm-workspace.yaml","packages:\n  - 'packages/*'\ncatalog: {live: '1'}\n");
+  assert.equal(check(0).catalogs,null);
+});

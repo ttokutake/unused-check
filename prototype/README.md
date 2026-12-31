@@ -60,7 +60,7 @@ Every Git-tracked path now enters the candidate set. Root metadata follows expli
 
 A single literal Vite glob supports relative or root paths and simple wildcards. Literal for-of tuples and object arrays passed to map are evaluated one row at a time. Conditions, concatenation and templates use Oxc symbol identities. The evaluator caps arrays at 128 rows, each expression at 64 steps and generated paths at 4096 bytes. A missing target or unknown row keeps the dynamic warning. A direct copy helper can provide edges while retaining a warning for other callers.
 
-Configuration and asset patterns are partial. Complex shell/YAML, Vitest excludes, conditional builds, HTML/CSS escapes, browser fallback icons, nested workspace resolution, globs, runtime origins and generator provenance still need work. A matched pattern may overstate reachability. Unsupported references can leave live files in the candidate list. This probe does not implement all 18 issue categories.
+Configuration and asset patterns are partial. Complex shell/YAML, Vitest excludes, conditional builds, HTML/CSS escapes, browser fallback icons, nested workspace resolution, globs, runtime origins and generator provenance still need work. A matched pattern may overstate reachability. Unsupported references can leave live files in the candidate list. The diagnostic comparisons below cover selected cases in each category.
 
 ### Comparison with the full JS CLI
 
@@ -92,15 +92,23 @@ These checks establish agreement on the sampled inputs. The native output still 
 
 ## Knip fixture scope
 
-CI sets `UNUSED_CHECK_NATIVE_PARITY=1` after building the debug binary. The existing JS comparison covers 18 issue categories. Native assertions cover six categories on selected fixtures.
+CI sets `UNUSED_CHECK_NATIVE_PARITY=1` after building the debug binary. Run `pnpm test:parity` with this environment to compare the native JSON with the JS and Knip expectations. All 18 categories have representative assertions. This is a fixture coverage measure. It does not establish feature completeness.
 
-| Fixture | Native comparison |
-| --- | --- |
-| Core, Vite/Playwright and SVG components | files |
-| Core and local tooling | dependencies and devDependencies |
-| Catalog and peer imports | optionalPeerDependencies, unlisted and unresolved |
+| Fixture | Categories | Native evidence and limits |
+| --- | --- | --- |
+| Core, Vite/Playwright, SVG | files, exports | Reachability and named/default ESM exports. Complex aliases and implicit plugin consumers remain incomplete. |
+| Core and tooling | dependencies, devDependencies, binaries | Root manifest, imported packages, selected tool providers, TypeScript types and literal child process calls. Platform binaries vary. |
+| Catalog and peers | catalog, catalogReferences, optionalPeerDependencies, unlisted, unresolved | Simple block catalogs, imported optional peers and missing local requests. Complex YAML and per-workspace ownership remain incomplete. |
+| Package imports | subpaths | Exact relative package import targets. Wildcards and conditional maps need more work. |
+| Direct types and workspace imports | types, namespaceMembers, enumMembers | Oxc bindings, direct members and basic workspace entry resolution. Dynamic keys conservatively keep members. |
+| Whole namespace call arguments | nsExports, nsTypes | Separates opaque namespace consumers from ordinary export findings. Escapes through other data structures remain conservative. |
+| Default aliases and runtime components | duplicates, cycles | Named declaration plus default identifier. Multi-file static runtime components exclude type-only edges. |
 
-The `staticImports` field summarizes reachable ESM requests against the root manifest. It is informational and does not affect exit codes. Bare built-ins, aliases, tool binaries, workspace packages, implicit plugins and dynamic imports can change dependency conclusions. Do not use this summary to remove packages. Export, type, member, catalog, subpath, binary, duplicate and cycle diagnostics still rely on the JS implementation.
+Project mode reuses the parser module record and semantic bindings. It retains compact per-file facts, then propagates use through named and star re-exports. `modules.issues` contains nonempty groups. Export positions are zero-based UTF-8 byte offsets. `modules.cycles` lists sorted strongly connected components. `catalogs` is null for recognized unsupported catalog syntax. `staticImports.withoutStaticImport` is the raw import comparison. `staticImports.unusedDependencyCandidates` also accounts for `evidence` from scripts, type providers and package resolution. These additional diagnostics are informational and do not change exit codes. A missing static reference alone is insufficient evidence for removal.
+
+On the seven fixed baseline inputs, name and path sets agreed with the JS reference for the 13 groups compared (exports, types, nsExports, nsTypes, enumMembers, namespaceMembers, duplicates, binaries, cycles, dependencies, devDependencies, unlisted and unresolved). Only four exports, one type and two unresolved references were positive. The other ten groups require the synthetic controls to exercise positive findings. The baseline reachability sets and dynamic warnings stayed unchanged.
+
+A focused Linux release check used 1,000 tracked TypeScript files. A package main reaches a chain of 999 files through side-effect imports. Each file exports one constant and the last file is isolated. After one warm-up per binary, seven alternating fresh-process runs measured median elapsed time and maximum RSS with the same parent as above. Project mode went from 27.26 ms and 6.27 MiB to 34.49 ms and 9.11 MiB including 998 new export findings. These timings characterize additional work on this input only.
 
 ## Security checks
 
@@ -114,4 +122,4 @@ CI packs both private packages and installs their local tarballs offline on Wind
 
 The locked Cargo metadata for 136 third-party packages includes MIT, Apache-2.0, Unicode-3.0 and Zlib terms. One dual-licensed crate allows Apache-2.0 or GPL-2.0-only. Use the Apache option for redistribution. The local native tarball included upstream license texts and notices, using upstream MIT licenses at the corresponding Oxc, resolver and built-in modules revisions for crates missing a license file. Review target-specific notices, attribution and redistribution obligations before any release.
 
-Keep the full JS CLI and its 18-category comparison fixtures during migration. Next extend workspace resolution and dynamic read evidence. Keep GitHub Actions and Cloudflare independently switchable. Recheck multi-entry app parity, dynamic warnings, memory and end-to-end time before deciding on a production implementation.
+Keep the full JS CLI and its 18-category comparison fixtures during migration. Next extend per-workspace dependency ownership, conditional exports and indirect member evidence. Keep GitHub Actions and Cloudflare independently switchable. Recheck multi-entry app parity, dynamic warnings, memory and end-to-end time before deciding on a production implementation.
