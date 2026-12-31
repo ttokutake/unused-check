@@ -1932,3 +1932,23 @@ test("複雑な SVG でも参照の根拠を残し、未知の参照・外部公
     unchanged();
   }
 });
+
+test("SVG の style からだけ参照される CSS は両方の @import 形式で保護する",t=>{
+  for(const spec of ['"./palette.css"','url("./palette.css")']){
+    const from="src/assets/theme.svg",to="src/assets/palette.css",spare="src/assets/spare.css";
+    const {inspect,unchanged,run}=committed(t,{
+      "package.json":JSON.stringify(vitePackage),"index.html":viteFiles["index.html"],
+      "src/main.ts":'import "./assets/theme.svg";',
+      [from]:'<svg xmlns="http://www.w3.org/2000/svg">\n<style>/* @import "./spare.css"; */ @import '+spec+';</style></svg>',
+      [to]:".palette { color: red; }",[spare]:".spare { color: blue; }"
+    },false);
+    const graph=inspect(1);
+    assert.deepEqual(graph.unused,[spare]);
+    assert.ok(graph.edges.some(([a,b])=>a===from && b===to));
+    const report=inspect(1,"--ci");
+    assert.deepEqual(report.findings.map(x=>[x.file,x.confidence]),[[spare,"review"]]);
+    assert.deepEqual(report.referenceEvidence,[{file:from,line:2,kind:"svg-display-dependent",detail:"./palette.css"}]);
+    assert.equal(run("--autofix").status,2);
+    unchanged();
+  }
+});

@@ -92,6 +92,7 @@ export function analyze(root, {
   const manifests=new Set(), writes=[];
   function ref(from, to, reason) {
     if(!files.has(to)) return;
+    if(/\.svg$/i.test(from))reason+=" (SVG display-dependent)";
     if(reason.startsWith("HTML manifest") && /\.json$/i.test(to))manifests.add(to);
     const m=edges.get(from)??new Map(); if(!m.has(to)) m.set(to,reason); edges.set(from,m);
   }

@@ -951,3 +951,17 @@ test("CSS から参照する SVG 内の画像と別 SVG の断片を追跡し、
   for(const name of ["used.svg","live.png","paint.svg"])
     assert.deepEqual(r.used["src/"+name].map(x=>x.file),["index.html","src/start.ts","src/style.css","src/sprite.svg","src/"+name]);
 });
+
+test("SVG の style 内の @import は表示方法に依存する参照として扱う",()=>{
+  for(const spec of ['"./palette.css"','url("./palette.css")']){
+    const f=fixture({
+      "index.html":'<script type="module" src="/src/main.ts"></script>',
+      "src/main.ts":'import "./assets/theme.svg";',
+      "src/assets/theme.svg":'<svg xmlns="http://www.w3.org/2000/svg"><style>/* @import "./spare.css"; */ @import '+spec+';</style></svg>',
+      "src/assets/palette.css":".palette { color: red; }","src/assets/spare.css":".spare { color: blue; }"
+    });
+    const r=analyze(f.root,{tracked:f.tracked});
+    assert.deepEqual(r.candidates,["src/assets/spare.css"]);
+    assert.match(r.used["src/assets/palette.css"].at(-1).why,/SVG display-dependent/);
+  }
+});
