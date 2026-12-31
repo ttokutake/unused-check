@@ -788,3 +788,59 @@ test("directory reads require the same Node Dirent binding and output directory"
   const g=analyze(f.root,{tracked:f.tracked});
   assert.deepEqual(g.unresolved.map(x=>x.possibleBuild?.via),["readdirSync",undefined,undefined,undefined]);
 });
+
+test("runtime writers need compatible directories and suffixes, Node bindings and reachability",()=>{
+  const f=fixture({
+    "package.json":'{"scripts":{"build":"node writer.js && node check.js"}}',
+    "writer.js":'import {appendFileSync} from "node:fs"; const base=`art/${id}`;\n'+
+      'appendFileSync(`${base}.trace`,"ok");\nappendFileSync(`art/old/${id}.trace`,"");\n'+
+      'appendFileSync(`art/${id}.log`,""); { function writeFileSync(){} writeFileSync(`art/${id}.trace`,""); }',
+    "dead.js":'import {writeFileSync} from "node:fs"; writeFileSync(`art/${id}.trace`,"");',
+    "check.js":'import {readFileSync} from "node:fs"; readFileSync(`art/${id}.png.trace`);',
+    "art/old.png.trace":""
+  });
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unusedSuspects,["art/old.png.trace","dead.js"]);
+  assert.equal(g.unresolved.length,1);
+  assert.deepEqual(g.unresolved[0].possibleWriters,[{file:"writer.js",line:2,operation:"appendFileSync",
+    shape:{prefix:"art/",suffix:".trace"}}]);
+  assert.deepEqual(g.unresolved[0].possibleFiles,["art/old.png.trace"]);
+});
+
+test("runtime guards require the same const binding in the positive branch",()=>{
+  const f=fixture({"package.json":'{"scripts":{"test":"node check.js"}}',
+    "check.js":'import {readFileSync,existsSync} from "node:fs"; const path=choose?one:two;\n'+
+      'if(existsSync(path)) readFileSync(path); else readFileSync(path);\n'+
+      'existsSync(`${path}.meta`) ? readFileSync(`${path}.meta`) : "";\n'+
+      'if(existsSync(path)){const path=other; readFileSync(path);}\n'+
+      'if(existsSync(`${path}.log`)) readFileSync(`${path}.meta`);\n'+
+      'if(existsSync(path)) later(()=>readFileSync(path));\n'+
+      '{const existsSync=custom; if(existsSync(path)) readFileSync(path);}'});
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unresolved.map(x=>x.existsSyncLine),[2,undefined,3,undefined,undefined,undefined,undefined]);
+});
+
+test("temporary paths include local factory returns and keep ignored reads separate",()=>{
+  const f=fixture({"package.json":'{"scripts":{"test":"node check.js"}}',
+    "check.js":'import {mkdtempSync,readFileSync} from "node:fs"; import {join} from "node:path";\n'+
+      'function setup(){const dir=join(mkdtempSync(prefix),"out");return {dir};}\n'+
+      'const state=setup(); const {dir}=state; readFileSync(join(dir,"entry.js"));\n'+
+      'readFileSync(join(process.env.RUNNER_TEMP,name));\n'+
+      'function fake(process){readFileSync(join(process.env.RUNNER_TEMP,name));}\n'+
+      'function other(){const mkdtempSync=custom;readFileSync(join(mkdtempSync(prefix),name));}',
+    "manual.js":'// unused-check:ignore-file private fixture\nimport {readFileSync} from "node:fs";readFileSync(dynamic);'});
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unresolved.map(x=>x.runtimeOrigin),[{kind:"mkdtempSync",line:2},{kind:"RUNNER_TEMP",line:4},undefined,undefined]);
+  assert.deepEqual(g.suppressedUnknown.map(x=>x.file),["manual.js"]);
+});
+
+test("Playwright paths require the test import and the matching callback parameters",()=>{
+  const f=fixture({"package.json":'{"scripts":{"test":"node check.js"}}',
+    "check.js":'import {readFileSync} from "node:fs";import {test} from "@playwright/test";\n'+
+      'test("x",async({page},info)=>{const event=page.waitForEvent("download"); const file=await event;\n'+
+      'readFileSync(await file.path());readFileSync(info.outputPath("out.json"));\n'+
+      'const other=await page.waitForEvent("close");readFileSync(await other.path());});\n'+
+      'custom("x",({},info)=>readFileSync(info.outputPath("out.json")));'});
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unresolved.map(x=>x.runtimeOrigin?.kind),["Playwright download","Playwright outputPath",undefined,undefined]);
+});
