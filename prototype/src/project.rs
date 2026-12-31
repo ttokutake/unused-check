@@ -1,4 +1,5 @@
 mod ci;
+mod fix;
 mod proof;
 mod workspace;
 use super::{EXT, tracked::Resolver};
@@ -269,6 +270,7 @@ fn workflow_runs(text: &str) -> Vec<Run> {
 }
 
 struct Graph {
+    hints: BTreeSet<proof::Hint>,
     references: BTreeSet<(String, usize, &'static str, String)>,
     web_exports: BTreeSet<(String, String)>,
     pending_web: Vec<(String, usize, String, (String, String))>,
@@ -895,6 +897,17 @@ impl Graph {
                                 ));
                             }
                         } else {
+                            if let Expression::TemplateLiteral(t) = &i.source
+                                && let Some(h) = proof::Hint::new(
+                                    f,
+                                    line(),
+                                    "module",
+                                    t,
+                                    f.rsplit_once('/').map_or("", |(d, _)| d),
+                                )
+                            {
+                                self.hints.insert(h);
+                            }
                             warn(self, "import")
                         }
                     }
@@ -925,6 +938,20 @@ impl Graph {
                             self.references
                                 .insert((f.into(), line(), "module-url", path.into()));
                             continue;
+                        }
+                        if let Some(Argument::TemplateLiteral(t)) = n.arguments.first()
+                            && n.arguments
+                                .get(1)
+                                .is_some_and(|v| v.span().source_text(s) == "import.meta.url")
+                            && let Some(h) = proof::Hint::new(
+                                f,
+                                line(),
+                                "module",
+                                t,
+                                f.rsplit_once('/').map_or("", |(d, _)| d),
+                            )
+                        {
+                            self.hints.insert(h);
                         }
                         warn(self, "URL")
                     }
@@ -1084,6 +1111,19 @@ impl Graph {
                                         )
                                     })
                             }) {
+                                if let Some(Argument::TemplateLiteral(t)) = arg
+                                    && let Some(h) = proof::Hint::new(
+                                        f,
+                                        line(),
+                                        "read",
+                                        t,
+                                        self.owner(f)
+                                            .trim_end_matches("package.json")
+                                            .trim_end_matches('/'),
+                                    )
+                                {
+                                    self.hints.insert(h);
+                                }
                                 warn(self, op)
                             }
                         }
@@ -1173,6 +1213,12 @@ impl Graph {
                                         .insert((f.into(), line(), kind, attr.into()));
                                     continue;
                                 }
+                                if let JSXExpression::TemplateLiteral(t) = &c.expression
+                                    && let Some(dir) = &self.public
+                                    && let Some(h) = proof::Hint::new(f, line(), "jsx", t, dir)
+                                {
+                                    self.hints.insert(h);
+                                }
                                 if let JSXExpression::Identifier(id) = &c.expression
                                     && let Some(request) = proof::imported(&semantic, id, &targets)
                                 {
@@ -1236,6 +1282,15 @@ impl Graph {
 }
 
 pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
+    let fix = args.first().and_then(|a| {
+        a.strip_prefix("--preview-exports=")
+            .map(|p| (p, false))
+            .or_else(|| a.strip_prefix("--fix-exports=").map(|p| (p, true)))
+    });
+    if fix.is_some() && args.len() != 1 {
+        return Err("export fix requires an exclusive project option".into());
+    }
+    let args = if fix.is_some() { &args[..0] } else { args };
     let ci_mode = args.iter().any(|a| a == "--ci");
     let markdown = args.iter().any(|a| a == "--format=markdown");
     if args.iter().filter(|a| a.starts_with("--format=")).count() > 1
@@ -1273,6 +1328,7 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         return Err("unknown project option".into());
     }
     let mut g = Graph {
+        hints: BTreeSet::new(),
         references: BTreeSet::new(),
         web_exports: BTreeSet::new(),
         pending_web: vec![],
@@ -1434,6 +1490,9 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         .collect();
     let (root_imports, workspaces) = g.import_reports(&used);
     let report = json!({"untrackedReads":reads,"possibleOutputs":possible_outputs,"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics});
+    if let Some((target, apply)) = fix {
+        return fix::run(&g, &used, &report, target, apply);
+    }
     if ci_mode {
         return ci::report(&g, &used, &report, markdown);
     }

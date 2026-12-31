@@ -145,7 +145,7 @@ On Linux x64 the first sequential pass took 4168.3 ms for the TypeScript control
 | 終了コード | 意味 |
 | --- | --- |
 | 0 | 未除外の検出がない。不要になった可能性のある除外は見直し一覧に残る |
-| 1 | 未使用候補、判定不能な参照、無効な除外などが残る |
+| 1 | 未使用候補、静的な未解決 import、無効な除外などが残る |
 | 2 | 構文エラー、読み取り失敗、引数の誤りなどにより解析を完了できない |
 
 [確度の判定](src/project/ci.rs)は調査の順序を決めるために使う。`high` と `review` はどちらも未除外なら失敗する。削除の安全性を保証しない。
@@ -158,13 +158,23 @@ On Linux x64 the first sequential pass took 4168.3 ms for the TypeScript control
 
 `usedLocally: true` は同じモジュール内での参照があることを示す。見直すのは外部に公開する必要性で、定義を削除できるという意味ではない。`possibleOutputs` には取得できた範囲で import の行、書き込み元の入口、ルートの build スクリプトを `&&` で分けた実行順（`buildStep`、1 始まり）を含める。実行順は単純なコマンド列での記載位置で、実行や成功の確認には使えない。
 
+動的参照や未追跡の読み込み先は、単独では CI 違反にしない。固定部分のある1か所の補間について、読み込み元、モジュール相対の import・URL、公開ディレクトリ内の JSX パスと整合する候補には、参照の可能性を `possibleReferences` として示す。該当する未使用候補は引き続き失敗対象で、使用済みとは断定しない。候補と結び付けられない動的参照は通常の `--project` の `unresolved` で調べられる。従来の `--strict-dynamic` は別の検査。静的な未解決 import、未対応のカタログやワークフロー設定は引き続き個別に報告する。
+
+### 不要な export だけを修正する試作
+
+まず `unused-check-probe --project --preview-exports=src/storage.ts` で名前・行・バイト位置・取り除く語を確認する。適用する場合だけ `unused-check-probe --project --fix-exports=src/storage.ts` を実行する。指定した1ファイルの `export` だけを取り除く。他のオプションとは併用できず、既定の解析や CI からは書き込まない。
+
+[修正対象の判定](src/project/fix.rs)は、信頼できる Git ルートにある非公開の ESM アプリで、明示された main、src 直下の通常の JS・TS、拡張子付きの相対 import と単純な宣言に限定する。依存や設定のある一般のアプリ、未追跡の入力、リンク、入口、既定 export、再公開、宣言の結合、複数変数の同時宣言、未知の参照、最後のモジュール識別子を失う変更などは対象外。判定できなければ書き込まずに終了コード 2 を返す。適用時は対象と Git インデックスの一致を求める。
+
+置換前に変更案を再解析し、対象の検出が消えること、宣言・内部参照数・残りの export が保たれることを確認する。変更中は別のプロセスで作業ツリーを編集しない。試作自体は型検査やビルドを実行しないため、適用後は差分と対象の検査結果を確認する。
+
 ### 理由を残して除外する
 
 [除外規則](src/project/ci/ignores.rs)は解析後の検出にだけ適用する。追跡対象の `.unused-check-ignore` に1行ずつ書き、空白と `#` に続けて理由を必ず記す。
 
 ```text
 src/manual/*.ts # 手動実行用の入口
-uncertain:42 src/view.tsx # 配信元が実行時に決める画像 URL
+types=Entry src/view.tsx # 外部ツールが参照する型
 exports=handler src/api.ts # ホストが名前で呼び出す
 dependencies=adapter package.json # 実行環境から読み込む
 unresolved=../.worker/assets server/worker.ts # 配布時に別工程で生成

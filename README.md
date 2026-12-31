@@ -1,6 +1,6 @@
 # unused-check（試作）
 
-Rust 試作の [CI 判定と理由付き除外](prototype/README.md#confidence-based-ci-preview)では、未除外の未使用候補や判定不能な参照があれば失敗します。製品版の JS コマンドは従来どおりです。
+Rust 試作の [CI 判定と理由付き除外](prototype/README.md#confidence-based-ci-preview)では、未除外の未使用候補や静的な未解決 import があれば失敗します。動的参照だけでは失敗しません。製品版の JS コマンドは従来どおりです。
 
 A standalone, read-only, evidence-based static analyzer for pnpm + Vite repositories. The goal is an independent alternative to Knip rather than a wrapper. Knip is currently only a development comparison reference; it is not used by the analyzer.
 

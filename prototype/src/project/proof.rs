@@ -151,3 +151,63 @@ pub(super) fn build_step(script: &str, writer: &str) -> Option<usize> {
     }
     result
 }
+
+#[derive(Ord, PartialOrd, PartialEq, Eq)]
+pub(super) struct Hint {
+    pub file: String,
+    pub line: usize,
+    pub kind: &'static str,
+    prefix: String,
+    suffix: String,
+}
+impl Hint {
+    // 補間は一つに限定し、前後の固定部分が一致する候補にだけ紐付ける。
+    pub(super) fn new(
+        file: &str,
+        line: usize,
+        kind: &'static str,
+        t: &TemplateLiteral,
+        base: &str,
+    ) -> Option<Self> {
+        let [first, last] = t.quasis.as_slice() else {
+            return None;
+        };
+        let prefix = first.value.cooked?.as_str()?;
+        let suffix = last.value.cooked?.as_str()?;
+        if prefix.contains(['\\', ':', '?', '#'])
+            || suffix.contains(['\\', ':', '?', '#'])
+            || prefix.starts_with("//")
+            || prefix.contains("..")
+            || suffix.contains("..")
+            || prefix.is_empty() && suffix.is_empty()
+        {
+            return None;
+        }
+        if kind == "module" && !prefix.starts_with("./") {
+            return None;
+        }
+        if kind == "read" && prefix.starts_with('/') {
+            return None;
+        }
+        let prefix = prefix
+            .strip_prefix("./")
+            .unwrap_or(prefix)
+            .trim_start_matches('/');
+        let prefix = if base.is_empty() {
+            prefix.into()
+        } else {
+            format!("{base}/{prefix}")
+        };
+        Some(Self {
+            file: file.into(),
+            line,
+            kind,
+            prefix,
+            suffix: suffix.into(),
+        })
+    }
+    pub(super) fn matches(&self, path: &str) -> bool {
+        path.strip_prefix(&self.prefix)
+            .is_some_and(|s| s.ends_with(&self.suffix))
+    }
+}

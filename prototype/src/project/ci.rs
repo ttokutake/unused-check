@@ -236,19 +236,15 @@ pub(super) fn report(
     let mut detect = |kind: &str, file: &str, line: usize, detail: String| {
         rows.insert((false, kind.into(), file.into(), line, detail));
     };
+    // 動的参照自体は未使用候補ではない。通常モードの根拠はグラフに保持する。
     for (file, line, reason) in &g.warnings {
-        if used.contains(file) {
-            if reason == "untracked read target" {
-                for (_, _, path) in g
-                    .untracked_reads
-                    .iter()
-                    .filter(|(f, n, _)| f == file && n == line)
-                {
-                    detect("uncertain", file, *line, format!("{reason} {path}"));
-                }
-            } else {
-                detect("uncertain", file, *line, reason.clone());
-            }
+        if used.contains(file)
+            && matches!(
+                reason.as_str(),
+                "unresolved workflow run alias" | "unknown workflow working-directory"
+            )
+        {
+            detect("uncertain", file, *line, reason.clone());
         }
     }
     for (category, items) in data["modules"]["issues"].as_object().unwrap() {
@@ -364,7 +360,30 @@ pub(super) fn report(
         );
     }
     for (index, (high, kind, file, line, detail)) in rows.into_iter().rev().enumerate() {
-        let confidence = if high { "high" } else { "review" };
+        let hints: Vec<_> = g
+            .hints
+            .iter()
+            .filter(|h| {
+                used.contains(&h.file)
+                    && h.matches(&file)
+                    && (kind == "files"
+                        || h.kind == "module"
+                            && matches!(
+                                kind.as_str(),
+                                "exports"
+                                    | "types"
+                                    | "enumMembers"
+                                    | "namespaceMembers"
+                                    | "nsExports"
+                                    | "nsTypes"
+                            ))
+            })
+            .collect();
+        let confidence = if high && hints.is_empty() {
+            "high"
+        } else {
+            "review"
+        };
         if markdown {
             if index < 60 {
                 let location = if line == 0 {
@@ -376,11 +395,27 @@ pub(super) fn report(
                     "- **error** {kind} ({confidence}) `{location}` — `{}`",
                     safe(&detail)
                 );
+                for h in hints.iter().take(3) {
+                    println!(
+                        "  - 参照の可能性 `{} L{}` ({})",
+                        safe(&h.file),
+                        h.line,
+                        h.kind
+                    );
+                }
             }
         } else {
             let local = matches!(kind.as_str(), "exports" | "types")
                 && g.local_use.contains(&(file.clone(), detail.clone()));
             findings.push(json!({"severity":"error","confidence":confidence,"category":kind,"file":file,"line":if line==0{None}else{Some(line)},"detail":detail}));
+            if !hints.is_empty() {
+                findings.last_mut().unwrap()["possibleReferences"] = json!(
+                    hints
+                        .iter()
+                        .map(|h| json!({"file":h.file,"line":h.line,"kind":h.kind}))
+                        .collect::<Vec<_>>()
+                );
+            }
             if local {
                 findings.last_mut().unwrap()["usedLocally"] = json!(true);
             }

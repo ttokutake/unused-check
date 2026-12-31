@@ -1,7 +1,7 @@
 // unused-check:keep Native probe test entry in CI
 import assert from "node:assert/strict";
 import {execFileSync,spawnSync} from "node:child_process";
-import {mkdirSync,mkdtempSync,writeFileSync,renameSync,rmSync,symlinkSync,utimesSync,readFileSync} from "node:fs";
+import {chmodSync,mkdirSync,mkdtempSync,writeFileSync,renameSync,rmSync,symlinkSync,utimesSync,readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {delimiter,dirname,join,resolve} from "node:path";
 import {fileURLToPath} from "node:url";
@@ -507,7 +507,7 @@ test("verify outputs inspects only metadata and never changes graph reachability
   put("package.json",'{"main":"app.js","scripts":{"build":"node build.mjs"}}');
   put("app.js",'import "./out/data";');
 
-  put("build.mjs",'import {mkdirSync,writeFileSync} from "node:fs";mkdirSync("out");writeFileSync("out/data.js","export default 1");');
+  put("build.mjs",'import {chmodSync,mkdirSync,writeFileSync} from "node:fs";mkdirSync("out");writeFileSync("out/data.js","export default 1");');
   const base=check(0);
   const inspect=(status,extra={})=>{
     const report=readIndex(0,"--verify-outputs");
@@ -711,7 +711,7 @@ test("CI blocks both high confidence and review findings",t=>{
     assert.ok(out.findings.some(x=>x.file==="src/orphan.js"&&x.confidence==="review"));
   }
   put("src/main.js","import(target);");
-  assert.ok(check(1,"--ci").findings.some(x=>x.category==="uncertain"&&x.line===1));
+  assert.ok(!check(1,"--ci").findings.some(x=>x.category==="uncertain"));
   check(1,"--strict-dynamic");
 });
 
@@ -899,8 +899,8 @@ test("CI filters only the named detection and reports obsolete exceptions withou
   put("src/other.ts","export const x=1;");
   put(".unused-check-ignore","uncertain:1 src/main.ts # 実行時に選択\n");
   const r=check(1,"--ci");
-  assert.deepEqual(r.findings.map(x=>[x.file,x.line]).sort(),[["src/main.ts",2],["src/other.ts",null]]);
-  assert.deepEqual(r.ignores.map(x=>[x.reason,x.matches]),[["実行時に選択",1],["external client",1]]);
+  assert.deepEqual(r.findings.map(x=>[x.file,x.line]),[["src/other.ts",null]]);
+  assert.deepEqual(r.ignores.map(x=>[x.reason,x.matches]),[["実行時に選択",0],["external client",1]]);
   put(".unused-check-ignore","uncertain:1 src/main.ts # runtime\nuncertain:2 src/main.ts # remote\nsrc/other.ts # external");
   assert.equal(check(0,"--ci").ignores.length,4);
   put("src/main.ts",'import "./old";');
@@ -929,7 +929,7 @@ test("CI follows the JSX binding and keeps a shadowing parameter uncertain",t=>{
   const r=check(1,"--ci");
   assert.ok(!r.findings.some(x=>x.category==="uncertain"||x.detail==="react"));
   put("src/App.tsx",'import logo from "./assets/logo.png";\nexport default function App(logo){return <img src={logo}/>;}');
-  assert.ok(check(1,"--ci").findings.some(x=>x.category==="uncertain"&&x.line===2));
+  assert.ok(check(1).unresolved.some(x=>x[1]===2));
   put("src/App.tsx",'import "./absent";');
   assert.ok(check(1,"--ci").findings.some(x=>x.category==="unresolved"&&x.line===1));
 });
@@ -955,7 +955,7 @@ test("CI records static JSX imports, fixed hosts and fragments without accepting
     'const site=<a href={local}/>;','function shadow(a){return <img src={a}/>}',
     'import raw from "./b.svg?raw";const el=<img src={raw}/>;',
     'const path=<a href={`/${id}`}/>;'].join("\n"));
-  assert.deepEqual(check(1,"--ci").findings.filter(x=>x.category==="uncertain").map(x=>x.line),[10,9,8,7,6]);
+  assert.deepEqual(check(1).unresolved.map(x=>x[1]),[6,7,8,9,10]);
 });
 
 test("CI traces module-relative const URL and distinguishes object URLs from overridden names",t=>{
@@ -969,9 +969,9 @@ test("CI traces module-relative const URL and distinguishes object URLs from ove
     'new URL(path,base);','new URL(unknown,import.meta.url);',
     'const gone="./gone.png";new URL(gone,import.meta.url);'
   ].join("\n"));
-  const r=check(1,"--ci");
+  const r=check(0,"--ci");
   assert.deepEqual(r.referenceEvidence.map(x=>x.kind),["module-url","object-url"]);
-  assert.deepEqual(r.findings.map(x=>x.line),[6,5,4,3]);
+  assert.deepEqual(check(0).unresolved.map(x=>x[1]),[3,4,5,6]);
 });
 
 test("CI recognizes newly allocated temp paths only through bound Node functions and safe segments",t=>{
@@ -984,7 +984,7 @@ test("CI recognizes newly allocated temp paths only through bound Node functions
   assert.equal(check(0,"--ci").referenceEvidence[0].kind,"mkdtemp");
   put("main.js",[...code,'read(j(dir,"..","input.json"));','read(j(dir,name));',
     'function local(j){read(j(dir,"test"))}','function f(dir){read(j(dir,"x"))}'].join("\n"));
-  assert.deepEqual(check(1,"--ci").findings.map(x=>x.line),[7,6,5,4]);
+  assert.deepEqual(check(0).unresolved.map(x=>x[1]),[4,5,6,7]);
 });
 
 test("CI reports local use separately and never equates writer commands with a resolved import",t=>{
@@ -1000,4 +1000,110 @@ test("CI reports local use separately and never equates writer commands with a r
   assert.deepEqual(r.possibleOutputs.map(x=>[x.importLine,x.buildStep,x.status]),[[1,2,"missing"]]);
   put("package.json",JSON.stringify({main:"index.ts",scripts:{build:"node scripts/write.mjs || echo failed"}}));
   assert.equal(check(1,"--ci").possibleOutputs[0]?.buildStep,undefined);
+});
+
+test("CI only associates path-compatible dynamic references with actual candidates",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"main":"src/app.tsx"}');
+  put("src/app.tsx",[
+    'import {readFileSync} from "node:fs";',
+    'const logo=<Logo src={g[s].logo}/>;',
+    'readFileSync(`images/${name}.png`);',
+    'const cat=<img src={`/images/${id}.png`}/>;',
+    'import(`./pages/${page}.ts`);'
+  ].join("\n"));
+  assert.equal(check(0,"--ci").errors,0);
+  put("images/cat.png");put("images/cat.jpg");put("public/images/fox.png");
+  put("src/pages/index.ts","export const page=1;");
+  put("src/pages/side.ts","export const side=1;");
+  const r=check(1,"--ci");
+  assert.equal(r.errors,5);
+  const lines=f=>r.findings.find(x=>x.file===f).possibleReferences?.map(x=>x.line);
+  assert.deepEqual(lines("images/cat.png"),[3]);
+  assert.deepEqual(lines("public/images/fox.png"),[4]);
+  assert.equal(lines("images/cat.jpg"),undefined);
+  assert.deepEqual(lines("src/pages/side.ts"),[5]);
+  put("src/app.tsx",'const image=<Logo src={g[s].logo}/>; import "./missing";');
+  const staticIssue=check(1,"--ci");
+  assert.ok(staticIssue.findings.some(x=>x.category==="unresolved"));
+  assert.ok(staticIssue.findings.every(x=>!x.possibleReferences));
+});
+
+test("export preview and explicit application preserve internal type usage, runtime declarations and CRLF",t=>{
+  const {put,cwd,check,inspect}=project(t);
+  put("package.json",'{"private":true,"type":"module","main":"src/main.ts"}');
+  put("src/main.ts",'import {type Entry,live} from "./storage.ts";\ntype Result=Entry;\nconst use=live;');
+  const file="src/storage.ts";
+  const text=["export type EpisodePlayback=string;","export type Entry=EpisodePlayback;",
+    "export const hidden=1;","export function helper(){return hidden;}","export const live=helper;",""].join("\r\n");
+  put(file,text);
+  const read=()=>readFileSync(join(cwd,file),"utf8");
+  const typecheck=()=>execFileSync(process.execPath,[join(here,"../node_modules/typescript/bin/tsc"),
+    "--noEmit","--skipLibCheck","--strict","--allowImportingTsExtensions","--module","nodenext","src/main.ts"],{cwd});
+  const fix="--fix-exports="+file;
+  const preview=check(0,"--preview-exports="+file);
+  assert.equal(preview.applied,false);
+  assert.deepEqual(preview.edits.map(x=>[x.name,x.line]),[["EpisodePlayback",1],["hidden",3],["helper",4]]);
+  assert.equal(inspect(1,"--ci").errors,3);
+  assert.equal(read(),text);
+  typecheck();
+  assert.equal(inspect(0,fix).applied,true);
+  assert.equal(read(),text.replace(/export(?= type Episode| const hidden| function helper)/g,""));
+  typecheck();
+  assert.equal(inspect(0,"--ci").errors,0);
+  assert.deepEqual(inspect(0,fix).edits,[]);
+});
+
+test("export fix refuses last TS marker, public APIs, re-exports, dynamic consumers and unsafe paths",t=>{
+  const {put,cwd}=project(t);
+  const pkg={private:true,type:"module",main:"src/main.ts"};
+  const src="src/lib.ts",option="--fix-exports="+src;
+  const main='import {live} from "./lib.ts";';
+  const safe='export const x=1;export const live=x;';
+  const reject=(...args)=>{
+    const before=readFileSync(join(cwd,src));
+    const r=spawnSync(native,["--project",...args],{cwd,encoding:"utf8"});
+    assert.equal(r.status,2,r.stdout);
+    assert.deepEqual(readFileSync(join(cwd,src)),before);
+    return r.stderr;
+  };
+  for(const [entry,lib,change] of [
+    ['import "./lib.ts";',"export type Only=string;",{}],
+    [main,safe,{private:false}],[main,safe,{exports:"./src/lib.ts"}],
+    [main,safe,{scripts:{build:"vite build"}}],
+    ['export { live } from "./lib.ts";',safe,{}],
+    [main,"export const live=1; export default live;",{}],
+    [main,"export const live=1,x=2;",{}],
+    [main,"export interface T{} export interface T{} export const live=1;",{}],
+    [main+" import(path);",safe,{}],[main+" import.meta.glob('./*');",safe,{}],
+    [main+" import * as ns from './lib.ts';",safe,{}],
+  ]){
+    put("package.json",JSON.stringify({...pkg,...change}));put(src,lib);put("src/main.ts",entry);
+    execFileSync("git",["add","."],{cwd});
+    const error=reject(option);
+    if(lib.includes("Only"))assert.match(error,/module scope/);
+  }
+  put("src/main.ts",main);
+  execFileSync("git",["add","."],{cwd});
+  reject("--ci",option);reject(option,"--ci");reject("--fix-exports=../lib.ts");reject("--fix-exports=src/main.ts");
+  put(src,safe+"\n");reject(option);
+  put(src,safe);
+  if(process.platform!=="win32"){
+    chmodSync(join(cwd,src),0o444);
+    try{reject(option);}finally{chmodSync(join(cwd,src),0o644);}
+  }
+  put("src/untracked.ts",safe);
+  reject("--fix-exports=src/untracked.ts");reject(option);
+});
+
+test("export fix refuses symlinks",{skip:process.platform==="win32"},t=>{
+  const {put,cwd}=project(t);
+  put("package.json",'{"private":true,"type":"module","main":"src/main.js"}');
+  put("src/main.js",'import {live} from "./link.js";');
+  const original='export const x=1;export const live=x;';
+  put("src/real.js",original);
+  symlinkSync("real.js",join(cwd,"src/link.js"));
+  execFileSync("git",["add","."],{cwd});
+  assert.equal(spawnSync(native,["--project","--fix-exports=src/link.js"],{cwd}).status,2);
+  assert.equal(readFileSync(join(cwd,"src/real.js"),"utf8"),original);
 });
