@@ -1034,7 +1034,7 @@ test("export preview and explicit application preserve internal type usage, runt
   put("package.json",'{"private":true,"type":"module","main":"src/main.ts"}');
   put("src/main.ts",'import {type Entry,live} from "./storage.ts";\ntype Result=Entry;\nconst use=live;');
   const file="src/storage.ts";
-  const text=["export type EpisodePlayback=string;","export type Entry=EpisodePlayback;",
+  const text=["export type EpisodePlayback = { position: number; played: boolean };","export type Entry = { playback: EpisodePlayback; };",
     "export const hidden=1;","export function helper(){return hidden;}","export const live=helper;",""].join("\r\n");
   put(file,text);
   const read=()=>readFileSync(join(cwd,file),"utf8");

@@ -121,9 +121,16 @@ fn scan(
     }
     let mut scan = Scan::default();
     let mut module = false;
+    // 型リテラルは静的なプロパティ名と単純な型名だけに制限する。
     static SIMPLE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(
-        r"^(?:export[ \t]+)?(?:const[ \t]+([A-Za-z_]\w*)\s*=\s*(?:[A-Za-z_]\w*|[0-9]+)|type[ \t]+([A-Za-z_]\w*)\s*=\s*[A-Za-z_]\w*|function[ \t]+([A-Za-z_]\w*)\s*\(\s*\)\s*\{\s*return[ \t]+(?:[A-Za-z_]\w*|[0-9]+);?\s*\});?$").unwrap()
+        r"(?x)^ (?:export[\x20\t]+)?
+        (?:
+          const[\x20\t]+([A-Za-z_]\w*)\s*=\s*(?:[A-Za-z_]\w*|[0-9]+)
+        | type[\x20\t]+([A-Za-z_]\w*)\s*=\s*
+          (?:[A-Za-z_]\w*|\{\s*(?:[A-Za-z_]\w*\s*:\s*[A-Za-z_]\w*\s*;?\s*)+\})
+        | function[\x20\t]+([A-Za-z_]\w*)\s*\(\s*\)\s*\{\s*return[\x20\t]+(?:[A-Za-z_]\w*|[0-9]+);?\s*\}
+        );?$").unwrap()
     });
     for stmt in &parsed.program.body {
         if let Statement::ImportDeclaration(d) = stmt {
