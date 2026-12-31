@@ -68,5 +68,48 @@ export function staticPaths(sf) {
     }
     return false;
   }
-  return {unwrap,path,guardedRead,declaration};
+  function templatePrefix(node) {
+    if (!node || !ts.isTemplateExpression(node)) return;
+    let prefix=node.head.text;
+    for (const span of node.templateSpans) {
+      const part=unwrap(span.expression);
+      if (!part || !ts.isStringLiteralLike(part)) break;
+      prefix+=part.text+span.literal.text;
+    }
+    return prefix;
+  }
+  // Follow the same Dirent parameter through a single map callback.
+  function directoryRead(node) {
+    if (!node) return;
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text==="replaceAll" && node.arguments.length===2 &&
+        node.arguments.every(ts.isStringLiteral) && node.arguments[0].text==="\\" && node.arguments[1].text==="/")
+      node=node.expression.expression;
+    if (!ts.isTemplateExpression(node) || node.head.text || node.templateSpans.length!==2) return;
+    const [a,b]=node.templateSpans;
+    if (a.literal.text!=="/" || b.literal.text) return;
+    const parent=a.expression, name=b.expression;
+    if (!ts.isPropertyAccessExpression(parent) || !ts.isPropertyAccessExpression(name) ||
+        parent.name.text!=="parentPath" || name.name.text!=="name" ||
+        !ts.isIdentifier(parent.expression) || !ts.isIdentifier(name.expression)) return;
+    const param=declaration(parent.expression);
+    if (!param || param!==declaration(name.expression) || !ts.isParameter(param) ||
+        !ts.isArrowFunction(param.parent) || param.parent.parameters[0]!==param) return;
+    const map=param.parent.parent;
+    if (!ts.isCallExpression(map) || map.arguments[0]!==param.parent ||
+        !ts.isPropertyAccessExpression(map.expression) || map.expression.name.text!=="map") return;
+    let call=unwrap(map.expression.expression);
+    if (call && ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) &&
+        call.expression.name.text==="filter") call=unwrap(call.expression.expression);
+    if (!call || !ts.isCallExpression(call) || !ts.isIdentifier(call.expression)) return;
+    const d=declaration(call.expression);
+    if (!d || !ts.isImportSpecifier(d) || (d.propertyName??d.name).text!=="readdirSync" ||
+        !["fs","node:fs"].includes(ts.findAncestor(d,ts.isImportDeclaration)?.moduleSpecifier.text)) return;
+    const options=call.arguments[1];
+    if (!options || !ts.isObjectLiteralExpression(options) ||
+        !options.properties.every(p=>ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name)) ||
+        options.properties.filter(p=>p.name.text==="withFileTypes").at(-1)?.initializer.kind!==ts.SyntaxKind.TrueKeyword) return;
+    return path(call.arguments[0]);
+  }
+  return {unwrap,path,guardedRead,declaration,templatePrefix,directoryRead};
 }

@@ -7,7 +7,7 @@ import postcss from "postcss";
 import valueParser from "postcss-value-parser";
 import { parse as yaml } from "yaml";
 import picomatch from "picomatch";
-import {viteConfig,aliasTarget} from "./vite.mjs";
+import {viteConfig,aliasTarget,viteBuild,browserFallbacks} from "./vite.mjs";
 import {workerBindings} from "./miniflare.mjs";
 import {shellCommands} from "./shell.mjs";
 import {finiteReads} from "./finite-reads.mjs";
@@ -46,6 +46,10 @@ export function analyze(root, {
   const model=createProjectModel(files,text);
   const vite=viteConfig(files,text,unknown);
   publicDir ??= vite.publicDir ?? "public";
+  const pkgData=model.packages.get(".")?.data;
+  const build=viteBuild(pkgData,vite);
+  const hasVite=vite.file || build || pkgData?.devDependencies?.vite || pkgData?.dependencies?.vite;
+  const pages=new Map();
   const resolvedReads=[], optionalReads=[], runtimeBindings=[], runtimeUrls=[];
   const localModules=Object.create(null);
   function localImport(from,specifier,why) {
@@ -147,7 +151,12 @@ export function analyze(root, {
     tree.walkAtRules("import",a=>{const nodes=valueParser(a.params).nodes;const n=nodes[0];if(n?.type==="string")resolveRef(from,n.value,"CSS @import");else urls(a.params,"CSS @import");});
   }
   function html(from, source) {
-    function visit(n) {
+    const links=new Set();
+    function visit(n,inert=false) {
+      if(!inert && n.tagName==="link" && n.attrs.some(a=>a.name==="href" && a.value.trim())){
+        const rel=n.attrs.find(a=>a.name==="rel")?.value??"";
+        for(const token of rel.toLowerCase().split(/\s+/))links.add(token);
+      }
       for(const a of n.attrs??[]) {
         if(n.tagName==="link" && a.name==="href" && n.attrs.some(x=>x.name==="rel" && /(?:^|\s)manifest(?:\s|$)/i.test(x.value)))
           resolveRef(from,a.value,"HTML manifest");
@@ -156,8 +165,8 @@ export function analyze(root, {
         if(a.name==="style")css(from,"x{"+a.value+"}");
       }
       if(n.tagName==="style")css(from,n.childNodes?.map(x=>x.value??"").join("")??"");
-      for(const child of n.childNodes??[])visit(child);
-      if(n.content)visit(n.content);
+      for(const child of n.childNodes??[])visit(child,inert);
+      if(n.content)visit(n.content,true);
     }
     const doc=parse(source);
     for(const node of doc.childNodes){
@@ -166,12 +175,14 @@ export function analyze(root, {
       ignoreComment(from,node.data);
     }
     visit(doc);
+    if((model.containingPackage(from)?.dir??".")!==".")return;
+    pages.set(from,links);
   }
   function js(from, source) {
     const sf=ts.createSourceFile(from,source,ts.ScriptTarget.Latest,true);
     const paths=staticPaths(sf);
     const lineOf=node=>sf.getLineAndCharacterOfPosition(node.getStart(sf)).line+1;
-    const finite=new Set();
+    const finite=new Set(), outputs=new Map();
     for(const range of ts.getLeadingCommentRanges(source,0)??[]) {
       const raw=source.slice(range.pos,range.end);
       ignoreComment(from,raw.startsWith("//")?raw.slice(2):raw.slice(2,-2));
@@ -185,7 +196,13 @@ export function analyze(root, {
         const counts=new Map(), loop=ts.isForOfStatement(n);
         for(const {call,via,target,rowCount} of finiteReads(n,paths)){
           const path=posix.normalize(target);
-          if(!files.has(path))continue;
+          if(!files.has(path)){
+            if(build && !via && path.startsWith(build.outDir+"/")){
+              if(!outputs.has(call))outputs.set(call,new Set());
+              outputs.get(call).add(path);
+            }
+            continue;
+          }
           const line=lineOf(call), viaLine=via?lineOf(via):undefined;
           ref(from,path,(loop?"literal for-of at ":"literal map at ")+from+":"+lineOf(n)+(via?" via line "+viaLine:"")+" read at "+line);
           resolvedReads.push({file:from,line,viaLine,[loop?"loopLine":"mapLine"]:lineOf(n),target:path,expression:call.arguments[0].getText(sf).slice(0,120)});
@@ -258,6 +275,17 @@ export function analyze(root, {
             }
             const sourceNode=paths.unwrap(first);
             if(sourceNode && sourceNode!==first)detail.initializer=sourceNode.getText(sf).slice(0,120);
+            if(read && build && ts.isIdentifier(n.expression)){
+              const binding=paths.declaration(n.expression);
+              const source=binding && ts.findAncestor(binding,ts.isImportDeclaration);
+              if(source && !binding.propertyName && ["node:fs","fs","node:fs/promises","fs/promises"].includes(source.moduleSpecifier.text)){
+                const directory=paths.directoryRead(sourceNode);
+                const prefix=directory===build.outDir ? directory+"/" : paths.templatePrefix(sourceNode);
+                const targets=[...(outputs.get(n)??[])];
+                if(targets.length || (prefix && posix.normalize(prefix).startsWith(build.outDir+"/")))
+                  detail.possibleBuild={...build,prefix,targets,...(directory?{via:"readdirSync"}:{})};
+              }
+            }
             if(ts.isTemplateExpression(first)){
               const head=first.head.text,tail=first.templateSpans.at(-1)?.literal.text??"";
               if(head&& !/^(?:[\w+.-]+:|\/\/|#)/.test(head)){
@@ -449,7 +477,10 @@ export function analyze(root, {
   for(let i=0;i<queue.length;i++){const from=queue[i];for(const [to,why] of edges.get(from)??[]){if(!used.has(to)){used.set(to,[...used.get(from),{file:to,why}]);queue.push(to);}}}
   const suppressedUnknown=unknown.filter(u=>ignored.has(u.file));
   const reachableUnknown=unknown.filter(u=>!ignored.has(u.file)&&(used.has(u.file)||!files.has(u.file)));
-  const candidates=[...files].filter(f=>!used.has(f)).sort();
+  for(const file of ignored.keys())pages.delete(file);
+  const viteRoot=vite.publicDir??"public";
+  const possibleBrowserFallbacks=browserFallbacks(pages,used,files,hasVite && publicDir===viteRoot && viteRoot);
+  const candidates=[...files].filter(f=>!used.has(f) && !possibleBrowserFallbacks.some(x=>x.file===f)).sort();
   // Unknown dynamic references affect confidence, but do not suppress unused reports.
   // Never remove files; both arrays are candidates for manual review.
   const possibleDynamicReferences=Object.fromEntries(candidates.map(file=>[file,reachableUnknown.filter(u=>u.possibleFiles?.includes(file)).map(({file,reason,expression})=>({file,reason,expression}))]).filter(([,matches])=>matches.length));
@@ -465,7 +496,7 @@ export function analyze(root, {
     runtimeBindings:runtimeBindings.filter(r=>used.has(r.file)),
     optionalReads:optionalReads.filter(r=>used.has(r.file)),
     resolvedReads:resolvedReads.filter(r=>used.has(r.file)),
-    used:Object.fromEntries(used), localModules, possibleDynamicReferences,
+    possibleBrowserFallbacks, used:Object.fromEntries(used), localModules, possibleDynamicReferences,
     candidates:reachableUnknown.length?[]:candidates, uncertain:reachableUnknown.length?candidates:[],
     unusedSuspects:candidates, unresolved:reachableUnknown, suppressedUnknown, diagnostics,
     manual:Object.fromEntries(manual), ignored:Object.fromEntries(ignored)
