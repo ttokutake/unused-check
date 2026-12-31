@@ -45,6 +45,14 @@ jobs:
         run: cargo clippy --locked --manifest-path prototype/Cargo.toml -- -D warnings
       - name: Compare native probe, local launcher and TypeScript control
         run: node --test prototype/test.mjs
+      - name: Test offline npm packages on native Alpine Linux
+        if: runner.os == 'Linux'
+        run: |
+          target="$(uname -m)-unknown-linux-musl"
+          rustup target add "$target"
+          export PATH="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin:$PATH"
+          RUSTFLAGS="-C linker=rust-lld" cargo build --locked --manifest-path prototype/Cargo.toml --target "$target"
+          bash prototype/test-musl.sh "prototype/target/$target/debug/unused-check-probe"
   verify:
     if: always()
     needs: [test]

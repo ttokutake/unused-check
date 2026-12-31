@@ -405,8 +405,7 @@ pub(super) fn report(
                 }
             }
         } else {
-            let local = matches!(kind.as_str(), "exports" | "types")
-                && g.local_use.contains(&(file.clone(), detail.clone()));
+            let local = g.local_use.get(&(file.clone(), detail.clone()));
             findings.push(json!({"severity":"error","confidence":confidence,"category":kind,"file":file,"line":if line==0{None}else{Some(line)},"detail":detail}));
             if !hints.is_empty() {
                 findings.last_mut().unwrap()["possibleReferences"] = json!(
@@ -416,7 +415,10 @@ pub(super) fn report(
                         .collect::<Vec<_>>()
                 );
             }
-            if local {
+            if let Some(lines) = local
+                && matches!(kind.as_str(), "exports" | "types")
+            {
+                findings.last_mut().unwrap()["localUseLines"] = json!(lines);
                 findings.last_mut().unwrap()["usedLocally"] = json!(true);
             }
         }
