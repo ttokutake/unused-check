@@ -211,9 +211,10 @@ impl Graph {
             .flatten()
             .filter_map(|(key, v)| Some((key, v.as_str()?)))
         {
+            let mut line = 1;
             if cmd.contains('$') {
                 let literal = serde_json::to_string(cmd)?;
-                let line = read(manifest)?
+                line = read(manifest)?
                     .lines()
                     .position(|line| line.contains(&literal))
                     .unwrap_or(0)
@@ -221,25 +222,7 @@ impl Graph {
                 self.shell_paths(manifest, manifest, cmd, line, &format!("scripts.{name}"));
             }
             for args in script_commands(cmd) {
-                let mut argv = args.as_slice();
-                while argv.first().is_some_and(|s| {
-                    s.split_once('=').is_some_and(|(name, _)| {
-                        !name.is_empty()
-                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    })
-                }) {
-                    argv = &argv[1..];
-                }
-                if let [runner, exec, rest @ ..] = argv
-                    && matches!(runner.as_str(), "pnpm" | "npm")
-                    && exec == "exec"
-                {
-                    argv = if rest.first().is_some_and(|s| s == "--") {
-                        &rest[1..]
-                    } else {
-                        rest
-                    };
-                }
+                let argv = command_args(&args);
                 self.command_tools(manifest, &argv.join(" "));
                 let mut words = argv.iter().map(String::as_str);
                 match words.next() {
@@ -262,19 +245,13 @@ impl Graph {
                             self.connect(manifest, manifest, model, "Quint model");
                         }
                     }
-                    Some("node" | "tsx") => {
-                        if let Some(path) = words
-                            .take_while(|w| !matches!(*w, "-e" | "--eval" | "-p" | "--print"))
-                            .find(|w| !w.starts_with('-'))
-                            && !path.contains('$')
-                            && script(path)
-                        {
-                            self.root(
-                                &format!("{dir}{}", path.trim_start_matches("./")),
-                                "package.json script",
-                            )
-                        }
-                    }
+                    Some("node" | "tsx") => self.node_command(
+                        manifest,
+                        manifest,
+                        &argv[1..],
+                        line,
+                        &format!("scripts.{name}"),
+                    ),
                     Some("vitest") => {
                         let paths: Vec<_> = words
                             .take_while(|s| !s.starts_with('-'))
@@ -303,6 +280,88 @@ impl Graph {
         }
         Ok(())
     }
+    pub(super) fn node_command(
+        &mut self,
+        source: &str,
+        base: &str,
+        args: &[String],
+        line: usize,
+        label: &str,
+    ) {
+        let mut words = args.iter().map(String::as_str);
+        while let Some(arg) = words.next() {
+            let (flag, inline) = arg
+                .split_once('=')
+                .map_or((arg, None), |(k, v)| (k, Some(v)));
+            match flag {
+                "-e" | "--eval" | "-p" | "--print" => return,
+                "-r"
+                | "--require"
+                | "--import"
+                | "--loader"
+                | "--experimental-loader"
+                | "--env-file"
+                | "--env-file-if-exists"
+                | "--conditions"
+                | "-C"
+                | "--input-type" => {
+                    let Some(value) = inline.or_else(|| words.next()) else {
+                        return;
+                    };
+                    if matches!(flag, "--conditions" | "-C" | "--input-type") {
+                        continue;
+                    }
+                    if value.contains('$') {
+                        self.warnings.push((
+                            source.into(),
+                            line,
+                            format!("dynamic {flag} in {label}"),
+                        ));
+                    } else if flag.starts_with("--env-file")
+                        || value.starts_with("./")
+                        || value.starts_with("../")
+                    {
+                        self.connect(source, base, value, &format!("{label} {flag}"));
+                    } else if !value.contains(':') && !value.starts_with('/') {
+                        self.request(
+                            source,
+                            value,
+                            if matches!(flag, "-r" | "--require") {
+                                "require"
+                            } else {
+                                "import"
+                            },
+                            label,
+                        );
+                    }
+                }
+                _ if arg.starts_with('-') => continue,
+                _ => {
+                    if arg.contains('$') {
+                        if args.first().is_some_and(|s| s.starts_with('-')) {
+                            self.warnings.push((
+                                source.into(),
+                                line,
+                                format!("dynamic script target in {label}"),
+                            ));
+                        }
+                    } else if script(arg) && !arg.starts_with('/') {
+                        if source == base {
+                            let dir = base.trim_end_matches("package.json");
+                            self.root(
+                                &format!("{dir}{}", arg.trim_start_matches("./")),
+                                "package.json script",
+                            );
+                        } else {
+                            self.connect(source, base, arg, label);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     pub(super) fn command_tools(&mut self, file: &str, command: &str) {
         let command = command
             .trim()
@@ -669,9 +728,32 @@ impl Graph {
     }
 }
 
+pub(super) fn command_args(args: &[String]) -> &[String] {
+    let mut argv = args;
+    while argv.first().is_some_and(|s| {
+        s.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    }) {
+        argv = &argv[1..];
+    }
+    if let [runner, exec, rest @ ..] = argv
+        && matches!(runner.as_str(), "pnpm" | "npm")
+        && exec == "exec"
+    {
+        argv = if rest.first().is_some_and(|s| s == "--") {
+            &rest[1..]
+        } else {
+            rest
+        };
+    }
+
+    argv
+}
+
 // Literal package script commands only. Never scan through a substitution
 // or interpret a quoted separator as the start of another command.
-fn script_commands(text: &str) -> Vec<Vec<String>> {
+pub(super) fn script_commands(text: &str) -> Vec<Vec<String>> {
     let mut commands = vec![];
     let mut args = Vec::new();
     let mut word = String::new();
@@ -685,7 +767,23 @@ fn script_commands(text: &str) -> Vec<Vec<String>> {
                 };
                 word.push(next);
             }
-            '$' if quote != Some('\'') && chars.peek() == Some(&'(') => return commands,
+            '$' if quote != Some('\'') && chars.peek() == Some(&'(') => {
+                // A simple command substitution runs even in double quotes. Do not
+                // infer its result, recurse into nesting or parse the remaining tail.
+                chars.next();
+                let mut inner = String::new();
+                for next in chars.by_ref() {
+                    if next == ')' {
+                        commands.extend(script_commands(&inner));
+                        break;
+                    }
+                    if matches!(next, '(' | '$' | '\u{60}' | '\\') {
+                        break;
+                    }
+                    inner.push(next);
+                }
+                return commands;
+            }
             '`' if quote != Some('\'') => return commands,
             _ if quote == Some(ch) => quote = None,
             _ if quote.is_some() => word.push(ch),

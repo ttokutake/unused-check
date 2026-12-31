@@ -17,6 +17,12 @@ export function createProjectModel(files,read){
   if(files.has("pnpm-workspace.yaml")){
     try{const p=yaml(read("pnpm-workspace.yaml"));rules=Array.isArray(p?.packages)?p.packages.filter(x=>typeof x==="string"):[];}catch{}
   }
+  if(files.has("package.json")){
+    try{
+      const {workspaces}=JSON.parse(read("package.json"));
+      if(Array.isArray(workspaces))rules.push(...workspaces.filter(x=>typeof x==="string"));
+    }catch{}
+  }
   const member=dir=>dir==="."||(rules.some(p=>!p.startsWith("!")&&picomatch.isMatch(dir,p))&&!rules.some(p=>p.startsWith("!")&&picomatch.isMatch(dir,p.slice(1))));
   for(const file of files){
     if(file==="package.json"||file.endsWith("/package.json")){
