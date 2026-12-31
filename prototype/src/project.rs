@@ -573,21 +573,12 @@ impl Graph {
                     if let Some(def) = anchor {
                         why.push_str(&format!(" from anchor at line {def}"));
                     }
-                    let Some(dir) = relative_output("", &directory).filter(|_| {
+                    let directory = relative_output("", &directory).filter(|_| {
                         !directory.is_empty() && !directory.contains(['$', '*', '&', '~'])
-                    }) else {
-                        if run.split_whitespace().any(|w| {
-                            matches!(w, "node" | "tsx" | "bash" | "sh" | "python" | "python3")
-                        }) {
-                            self.warnings.push((
-                                f.clone(),
-                                line_no,
-                                "unknown workflow working-directory".into(),
-                            ));
-                        }
-                        continue;
-                    };
-                    let (dir, tail) = shell_prefix(&dir, &run);
+                    });
+                    let (dir, tail) = directory
+                        .as_deref()
+                        .map_or((None, run.as_str()), |d| shell_prefix(d, &run));
                     let changed = tail != run.trim_start();
                     let mut known = dir.is_some();
                     let dir = dir.unwrap_or_default();
@@ -603,7 +594,9 @@ impl Graph {
                     for line in tail.lines().map(str::trim).filter(|s| !s.starts_with('#')) {
                         for args in workspace::script_commands(line) {
                             let argv = workspace::command_args(&args);
-                            self.command_tools(&f, &argv.join(" "));
+                            if directory.is_some() {
+                                self.command_tools(&f, &argv.join(" "));
+                            }
                             if let Some((tool, rest)) = argv.split_first() {
                                 if matches!(tool.as_str(), "cd" | "pushd" | "popd") {
                                     known = false;
@@ -618,11 +611,18 @@ impl Graph {
                                 }
                                 if !known {
                                     if script {
-                                        self.warnings.push((
-                                            f.clone(),
-                                            line_no,
-                                            "unknown shell directory".into(),
-                                        ));
+                                        let reason = if directory.is_none() {
+                                            "unknown workflow working-directory"
+                                        } else {
+                                            "unknown shell directory"
+                                        };
+                                        self.warnings.push((f.clone(), line_no, reason.into()));
+                                        if let Some(hint) = rest
+                                            .first()
+                                            .and_then(|arg| proof::Hint::script(&f, line_no, arg))
+                                        {
+                                            self.hints.insert(hint);
+                                        }
                                     }
                                     continue;
                                 }
@@ -838,16 +838,28 @@ impl Graph {
             }
         }
     }
-    fn ignores(&mut self) -> Result<()> {
+    fn ignores(&mut self) -> Result<Vec<Regex>> {
+        let mut filters = Vec::new();
         let name = ".unused-check-ignore";
         if self.files.contains(name) {
             let mut seen = HashSet::new();
             let rules = read(name)?;
-            for p in rules
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.starts_with('#'))
-            {
+            for (index, raw) in rules.lines().enumerate() {
+                let p = raw.trim();
+                if p.is_empty() || p.starts_with('#') {
+                    continue;
+                }
+                if let Some((spec, reason)) = p.split_once(" #") {
+                    if let Some(rule) = ci::ignores::parse(spec, reason, index + 1)? {
+                        if rule.category == "files" {
+                            filters.push(rule.matcher);
+                        }
+                    } else {
+                        self.diagnostics
+                            .push(format!("invalid ignore at line {}", index + 1));
+                    }
+                    continue;
+                }
                 if p.starts_with(['!', '/'])
                     || p.contains("..")
                     || p.contains(['[', ']', '{', '}', '\\'])
@@ -870,7 +882,7 @@ impl Graph {
                 }
             }
         }
-        Ok(())
+        Ok(filters)
     }
     fn directive(&mut self, f: &str, text: &str, source: &str, start: usize) {
         if text.split_whitespace().next() == Some("unused-check:ignore-file") {
@@ -1792,9 +1804,7 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
             g.root(&format!("{dir}/{file}"), "Cloudflare static asset metadata");
         }
     }
-    if !ci_mode {
-        g.ignores()?;
-    }
+    let filters = if ci_mode { Vec::new() } else { g.ignores()? };
     let mut candidates = BTreeSet::new();
     let mut paths: Vec<_> = g.files.iter().cloned().collect();
     paths.sort_by(|a, b| is_vite(b).cmp(&is_vite(a)).then_with(|| a.cmp(b)));
@@ -1852,7 +1862,8 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
             todo.extend(next)
         }
     }
-    candidates.retain(|f| !used.contains(f));
+    // 理由付き除外は対象の診断だけを消す。依存先を新たに到達可能にしない。
+    candidates.retain(|f| !used.contains(f) && !filters.iter().any(|r| r.is_match(f)));
     let edges: Vec<_> = g
         .edges
         .iter()
@@ -1927,6 +1938,24 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
     g.git_ignored = workspace::ignored_imports(&g, &used);
     let (root_imports, workspaces) = g.import_reports(&used);
     let mut report = json!({"untrackedReads":reads,"possibleOutputs":possible_outputs,"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics});
+    if !ci_mode && !g.hints.is_empty() {
+        let mut evidence = BTreeMap::<_, Vec<_>>::new();
+        for h in g
+            .hints
+            .iter()
+            .filter(|h| used.contains(&h.file) && h.kind == "script")
+        {
+            for path in candidates.iter().filter(|p| h.matches(p)) {
+                evidence
+                    .entry(path)
+                    .or_default()
+                    .push(json!({"file":h.file,"line":h.line,"kind":h.kind}));
+            }
+        }
+        if !evidence.is_empty() {
+            report["possibleReferences"] = json!(evidence);
+        }
+    }
     if !g.git_ignored.is_empty() {
         report["gitIgnoredImports"] = json!(
             g.git_ignored

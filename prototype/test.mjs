@@ -2107,3 +2107,91 @@ test("動的な cd 単独は失敗にせず修正の根拠にも使わない",t=
     }
   }
 });
+
+test("動的な作業場所と未解決の別名は単独で失敗せず、候補にだけ参照元を示す",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const workflow=".github/workflows/check.yml",target="tools/check.mjs";
+  for(const [step,line,reason] of [
+    ['run: cd "$TARGET_DIR" && node ./check.mjs',6,"unknown shell directory"],
+    ['working-directory: ${{ env.TARGET_DIR }}\n        run: node check.mjs',7,"unknown workflow working-directory"],
+    ['run: *missing',6,"unresolved workflow run alias"]
+  ]){
+    const {cwd,put,check}=project(t);
+    put("package.json",'{"private":true,"type":"module"}');
+    put(workflow,"on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - "+step);
+    assert.deepEqual(check(0).unresolved,[[workflow,line,reason]]);
+    assert.deepEqual(check(0,"--ci").findings,[]);
+    assert.deepEqual(check(0,"--files").findings,[]);
+    assert.deepEqual(analyze(cwd).unusedSuspects,[]);
+    put(target,'throw Error("実行禁止");');
+    const refs=step==="run: *missing"?undefined:[{file:workflow,line,kind:"script"}];
+    const graph=check(1);
+    assert.deepEqual(graph.unused,[target]);
+    assert.deepEqual(graph.possibleReferences?.[target],refs);
+    for(const flag of ["--ci","--files"]){
+      const {findings}=check(1,flag);
+      assert.equal(findings.length,1);
+      assert.equal(findings[0].file,target);
+      assert.equal(findings[0].confidence,"review");
+      assert.deepEqual(findings[0].possibleReferences,refs);
+    }
+    const js=analyze(cwd);
+    assert.deepEqual(js.unusedSuspects,[target]);
+    assert.equal(js.possibleDynamicReferences[target]?.[0].line,refs?.[0].line);
+    assert.equal(js.possibleDynamicReferences[target]?.[0].file,refs?.[0].file);
+    put(".unused-check-ignore",target+" # 動的な起動を確認済み");
+    assert.deepEqual(check(0).diagnostics,[]);
+    assert.deepEqual(analyze(cwd).unusedSuspects,[]);
+    for(const flag of ["--ci","--files"])assert.equal(check(0,flag).ignores[0].matches,1);
+    put("tools/uncheck.mjs","");
+    put(target,'import "./uncheck.mjs";');
+    put(".unused-check-ignore","files "+target+" # 動的な起動を確認済み");
+    assert.deepEqual(check(1).unused,["tools/uncheck.mjs"]);
+    assert.deepEqual(analyze(cwd).unusedSuspects,["tools/uncheck.mjs"]);
+    for(const flag of ["--ci","--files"]){
+      const {findings}=check(1,flag);
+      assert.deepEqual(findings.map(x=>x.file),["tools/uncheck.mjs"]);
+      assert.equal(findings[0].possibleReferences,undefined);
+    }
+  }
+});
+
+test("静的な作業場所は入口となり、動的な場合は除外後も変更しない",t=>{
+  const target="tools/check.mjs",workflow=".github/workflows/check.yml";
+  for(const dir of ["./tools","${{ env.TARGET_DIR }}"]){
+    const dynamic=dir!=="./tools";
+    const {inspect,unchanged,run}=committed(t,{
+      "package.json":'{"private":true,"type":"module"}',
+      [workflow]:"on: push\njobs:\n  test:\n    steps:\n      - working-directory: "+dir+"\n        run: node check.mjs\n      - run: node tools/entry.test.mjs",
+      "tools/entry.test.mjs":'import test from "node:test";test("fixture",()=>{});',
+      [target]:'throw Error("実行禁止");',
+      ...(dynamic?{".unused-check-ignore":target+" # 外部からも起動"}:{})
+    },false);
+    assert.deepEqual(inspect(0).unused,[]);
+    assert.deepEqual(inspect(0,"--ci").findings,[]);
+    for(const flag of ["--preview","--autofix"]){
+      const result=run(flag);
+      assert.equal(result.status,dynamic?2:0,result.stderr);
+      if(dynamic)assert.match(result.stderr,/unsupported shell directory/);
+      unchanged();
+    }
+  }
+});
+
+test("理由付きのパターンは対象候補だけに効き、無効な全件除外は拒否する",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const {put,check,cwd}=project(t);
+  put("package.json","{}");
+  put("tools/task.mjs","");
+  put("spare.png","");
+  put(".unused-check-ignore","** # すべて");
+  assert.equal(check(1).diagnostics.length,1);
+  assert.equal(check(1,"--ci").findings.length,3);
+  assert.deepEqual(analyze(cwd).unusedSuspects,["spare.png","tools/task.mjs"]);
+  put(".unused-check-ignore","files tools/*.mjs # 外部処理\nuncertain:6 .github/workflows/ci.yml # 旧設定");
+  assert.deepEqual(check(1).unused,["spare.png"]);
+  const ci=check(1,"--ci");
+  assert.deepEqual(ci.findings.map(x=>x.file),["spare.png"]);
+  assert.deepEqual(ci.ignores.map(r=>r.review),[false,true]);
+  assert.deepEqual(analyze(cwd).unusedSuspects,["spare.png"]);
+});
