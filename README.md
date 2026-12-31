@@ -1,6 +1,6 @@
 # unused-check（試作）
 
-Rust 試作の [CI 判定と理由付き除外](prototype/README.md#confidence-based-ci-preview)では、未除外の未使用候補や判定不能な参照があれば失敗します。製品版の JS コマンドは従来どおりです。
+Rust 試作の [CI 判定と理由付き除外](prototype/README.md#confidence-based-ci-preview)では、未除外の未使用候補や静的な未解決 import があれば失敗します。動的参照だけでは失敗しません。製品版の JS コマンドは従来どおりです。
 
 pnpm と Vite を使うリポジトリを読み取り専用で静的解析し、未使用候補と判定の根拠を示します。Knip を独立した実装で置き換えるのが目標です。Knip は開発時の比較だけに使い、解析器からは呼び出しません。
 
