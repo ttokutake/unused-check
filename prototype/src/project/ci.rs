@@ -378,7 +378,12 @@ pub(super) fn report(
                 );
             }
         } else {
+            let local = matches!(kind.as_str(), "exports" | "types")
+                && g.local_use.contains(&(file.clone(), detail.clone()));
             findings.push(json!({"severity":"error","confidence":confidence,"category":kind,"file":file,"line":if line==0{None}else{Some(line)},"detail":detail}));
+            if local {
+                findings.last_mut().unwrap()["usedLocally"] = json!(true);
+            }
         }
     }
     if markdown {
@@ -405,10 +410,13 @@ pub(super) fn report(
             println!("See JSON for the complete list.");
         }
     } else {
-        println!(
-            "{}",
-            json!({"schemaVersion":2,"errors":errors,"findings":findings,"ignores":ignores,"possibleOutputs":data["possibleOutputs"]})
-        );
+        let mut report = json!({"schemaVersion":2,"errors":errors,"findings":findings,"ignores":ignores,"possibleOutputs":data["possibleOutputs"]});
+        let evidence:Vec<_>=g.references.iter().filter(|(file,..)|used.contains(file))
+          .map(|(file,line,kind,detail)|json!({"file":file,"line":line,"kind":kind,"detail":detail})).collect();
+        if !evidence.is_empty() {
+            report["referenceEvidence"] = json!(evidence);
+        }
+        println!("{report}");
     }
     Ok(errors > 0)
 }

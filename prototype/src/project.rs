@@ -1,4 +1,5 @@
 mod ci;
+mod proof;
 mod workspace;
 use super::{EXT, tracked::Resolver};
 use oxc_allocator::Allocator;
@@ -268,6 +269,10 @@ fn workflow_runs(text: &str) -> Vec<Run> {
 }
 
 struct Graph {
+    references: BTreeSet<(String, usize, &'static str, String)>,
+    web_exports: BTreeSet<(String, String)>,
+    pending_web: Vec<(String, usize, String, (String, String))>,
+    local_use: BTreeSet<(String, String)>,
     ci_lines: BTreeMap<String, Vec<usize>>,
     missing_lines: BTreeMap<(String, String), usize>,
     directives: Vec<(String, usize, String)>,
@@ -811,6 +816,19 @@ impl Graph {
                     .insert((f.into(), "react".into(), "Vite React JSX runtime"));
             }
         }
+        for e in &record.local_export_entries {
+            if let Some(local) = e.local_name.name()
+                && let Some(sym) = semantic.scoping().get_root_binding(local.as_str().into())
+                && semantic.symbol_references(sym).any(|r| {
+                    !matches!(
+                        semantic.nodes().parent_kind(r.node_id()),
+                        AstKind::ExportSpecifier(_)
+                    )
+                })
+            {
+                self.local_use.insert((f.into(), local.to_string()));
+            }
+        }
         let mut facts = super::modules::Facts::collect(f, &record, &semantic, &targets);
         let constant = |id: &oxc_ast::ast::IdentifierReference| {
             let scope = semantic.scoping();
@@ -896,6 +914,18 @@ impl Graph {
                             self.link(f, f, l.value.as_str().unwrap_or_default(), "URL")
                         }
                     } else {
+                        if let Some(Argument::Identifier(id)) = n.arguments.first()
+                            && n.arguments
+                                .get(1)
+                                .is_some_and(|v| v.span().source_text(s) == "import.meta.url")
+                            && let Some(path) = constant(id)
+                            && local_path(path)
+                            && self.connect(f, f, path, "URL const")
+                        {
+                            self.references
+                                .insert((f.into(), line(), "module-url", path.into()));
+                            continue;
+                        }
                         warn(self, "URL")
                     }
                 }
@@ -1005,7 +1035,13 @@ impl Graph {
                     }
                     let op = binding.imported.span().source_text(s);
                     if matches!(op, "readFileSync" | "readFile" | "copyFileSync") {
-                        if let Some(Argument::StringLiteral(l)) = arg {
+                        if arg
+                            .and_then(Argument::as_expression)
+                            .is_some_and(|e| proof::temporary(&semantic, e, 12))
+                        {
+                            self.references
+                                .insert((f.into(), line(), "mkdtemp", op.into()));
+                        } else if let Some(Argument::StringLiteral(l)) = arg {
                             self.link(f, "package.json", l.value.as_str().unwrap_or_default(), op)
                         } else if let Some(Argument::Identifier(id)) = arg
                             && let Some(path) = constant(id)
@@ -1088,6 +1124,20 @@ impl Graph {
                         );
                     }
                 }
+                AstKind::ExportDeclaration(e) => {
+                    if let oxc_ast::ast::Declaration::VariableDeclaration(d) = &e.declaration
+                        && d.kind.is_const()
+                    {
+                        for v in &d.declarations {
+                            if let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &v.id
+                                && let Some(Expression::StringLiteral(l)) = &v.init
+                                && l.value.as_str().is_some_and(proof::web)
+                            {
+                                self.web_exports.insert((f.into(), id.name.to_string()));
+                            }
+                        }
+                    }
+                }
                 AstKind::AssignmentExpression(a) => {
                     if let Some((_, attr @ ("src" | "href"))) =
                         a.left.span().source_text(s).rsplit_once('.')
@@ -1095,6 +1145,15 @@ impl Graph {
                         if let Expression::StringLiteral(l) = &a.right {
                             self.link(f, "index.html", l.value.as_str().unwrap_or_default(), "DOM")
                         } else {
+                            if proof::object_url(&semantic, &a.right) {
+                                self.references.insert((
+                                    f.into(),
+                                    line(),
+                                    "object-url",
+                                    attr.into(),
+                                ));
+                                continue;
+                            }
                             warn(self, &format!("DOM {attr}"))
                         }
                     }
@@ -1106,6 +1165,26 @@ impl Graph {
                     {
                         let text = v.span().source_text(s);
                         if text.starts_with('{') {
+                            if let JSXAttributeValue::ExpressionContainer(c) = v {
+                                if let JSXExpression::TemplateLiteral(t) = &c.expression
+                                    && let Some(kind) = proof::template(t)
+                                {
+                                    self.references
+                                        .insert((f.into(), line(), kind, attr.into()));
+                                    continue;
+                                }
+                                if let JSXExpression::Identifier(id) = &c.expression
+                                    && let Some(request) = proof::imported(&semantic, id, &targets)
+                                {
+                                    self.pending_web.push((
+                                        f.into(),
+                                        line(),
+                                        format!("dynamic JSX {attr}"),
+                                        request,
+                                    ));
+                                    continue;
+                                }
+                            }
                             // 同名の引数と混同しないよう、画像の既定インポートに束縛された識別子だけを認める。
                             let scope = semantic.scoping();
                             if let JSXAttributeValue::ExpressionContainer(c) = v
@@ -1123,10 +1202,23 @@ impl Graph {
                                     semantic.nodes().parent_kind(decl)
                                 && !import.import_kind.is_type()
                                 && let Some(spec) = import.source.value.as_str()
-                                && !spec.contains(['?', '#'])
                                 && let Some(path) = targets.get(spec)
-                                && ci::vite::image(path)
+                                && (ci::vite::image(path) && !spec.contains(['?', '#'])
+                                    || (spec.starts_with('.')
+                                        && path.ends_with(".svg")
+                                        && matches!(
+                                            spec.split_once('?').map(|(_, q)| q),
+                                            None | Some("inline" | "url")
+                                        )
+                                        && !spec.contains('#')
+                                        && self.files.iter().any(|p| is_vite(p))))
                             {
+                                self.references.insert((
+                                    f.into(),
+                                    line(),
+                                    "asset-import",
+                                    path.clone(),
+                                ));
                                 continue;
                             }
                             warn(self, &format!("JSX {attr}"))
@@ -1181,6 +1273,10 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         return Err("unknown project option".into());
     }
     let mut g = Graph {
+        references: BTreeSet::new(),
+        web_exports: BTreeSet::new(),
+        pending_web: vec![],
+        local_use: BTreeSet::new(),
         ci_lines: BTreeMap::new(),
         missing_lines: BTreeMap::new(),
         directives: Vec::new(),
@@ -1237,6 +1333,18 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         }
         candidates.insert(f);
     }
+    for (file, line, reason, request) in g.pending_web.drain(..) {
+        if g.web_exports.contains(&request) {
+            g.references.insert((
+                file,
+                line,
+                "imported-http",
+                format!("{}#{}", request.0, request.1),
+            ));
+        } else {
+            g.warnings.push((file, line, reason));
+        }
+    }
     if ci_mode {
         g.ignored.clear();
     }
@@ -1290,6 +1398,16 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
                         .is_some_and(|suffix| EXT.contains(&suffix)))
             {
                 let mut item = json!({"file":from,"specifier":spec,"output":output,"writer":writer,"line":line});
+                if ci_mode {
+                    item["writerEntry"] = json!(g.roots.get(writer));
+                    // ルートの単純な直列コマンドだけ。呼び出し予定と実行済みを区別する。
+                    if let Some(build) = g.manifests["package.json"]["scripts"]["build"].as_str()
+                        && let Some(step) = proof::build_step(build, writer)
+                    {
+                        item["buildStep"] = json!(step);
+                    }
+                    item["importLine"] = json!(g.missing_lines.get(&(from.clone(), spec.clone())));
+                }
                 if verify {
                     match regular_file(output) {
                         Err(status) => item["status"] = json!(status),

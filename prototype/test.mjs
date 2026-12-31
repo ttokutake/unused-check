@@ -933,3 +933,71 @@ test("CI follows the JSX binding and keeps a shadowing parameter uncertain",t=>{
   put("src/App.tsx",'import "./absent";');
   assert.ok(check(1,"--ci").findings.some(x=>x.category==="unresolved"&&x.line===1));
 });
+
+test("CI records static JSX imports, fixed hosts and fragments without accepting unknown bindings",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"main":"src/view.tsx"}');
+  put("vite.config.ts","export default {}");
+  put("src/web.ts",'export const page="https://example.invalid/path"; export const local="/logo.svg";');
+  put("src/a.svg");put("src/b.svg");put("src/old.svg");
+  const code=[
+    'import {page as target,local} from "./web";',
+    'import a from "./a.svg?inline"; import b from "./b.svg";',
+    'const view=<><img src={a}/><img src={b}/><a href={target}/></>;',
+    'const jump=<a href={`#day/${id}`}/>;',
+    'const ref=<a href={`https://example.invalid/items/${id}`}/>;'
+  ];
+  put("src/view.tsx",code.join("\n"));
+  const r=check(1,"--ci");
+  assert.deepEqual(r.findings.map(x=>x.file),["src/old.svg"]);
+  assert.deepEqual(r.referenceEvidence.map(x=>x.kind),["asset-import","asset-import","imported-http","fragment","absolute-http"]);
+  put("src/view.tsx",[...code,'const dyn=<a href={`https://${host}/`}/>;',
+    'const site=<a href={local}/>;','function shadow(a){return <img src={a}/>}',
+    'import raw from "./b.svg?raw";const el=<img src={raw}/>;',
+    'const path=<a href={`/${id}`}/>;'].join("\n"));
+  assert.deepEqual(check(1,"--ci").findings.filter(x=>x.category==="uncertain").map(x=>x.line),[10,9,8,7,6]);
+});
+
+test("CI traces module-relative const URL and distinguishes object URLs from overridden names",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"main":"src/main.js"}');
+  put("src/live.png");
+  put("src/main.js",[
+    'const path="./live.png";new URL(path,import.meta.url);',
+    'const url=URL.createObjectURL(file);media.src=url;',
+    'function shadow(URL){media.src=URL.createObjectURL(file)}',
+    'new URL(path,base);','new URL(unknown,import.meta.url);',
+    'const gone="./gone.png";new URL(gone,import.meta.url);'
+  ].join("\n"));
+  const r=check(1,"--ci");
+  assert.deepEqual(r.referenceEvidence.map(x=>x.kind),["module-url","object-url"]);
+  assert.deepEqual(r.findings.map(x=>x.line),[6,5,4,3]);
+});
+
+test("CI recognizes newly allocated temp paths only through bound Node functions and safe segments",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"main":"main.js"}');
+  const code=['import {mkdtempSync,readFileSync as read} from "node:fs";',
+    'import {tmpdir} from "node:os";import {join as j} from "node:path";',
+    'const dir=mkdtempSync(j(tmpdir(),"trace-"));const file=j(dir,"out.json");read(file);'];
+  put("main.js",code.join("\n"));
+  assert.equal(check(0,"--ci").referenceEvidence[0].kind,"mkdtemp");
+  put("main.js",[...code,'read(j(dir,"..","input.json"));','read(j(dir,name));',
+    'function local(j){read(j(dir,"test"))}','function f(dir){read(j(dir,"x"))}'].join("\n"));
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.line),[7,6,5,4]);
+});
+
+test("CI reports local use separately and never equates writer commands with a resolved import",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({main:"index.ts",scripts:{build:"vite build && node scripts/write.mjs"}}));
+  put("scripts/write.mjs",'import {writeFileSync} from "node:fs";writeFileSync("out.js","");');
+  put("index.ts",'import "./lib";import "./out";');
+  put("lib.ts","export type Inner=string;export const outside=1; const local:Inner='x';");
+  const r=check(1,"--ci","--verify-outputs");
+  assert.ok(r.findings.some(x=>x.detail==="Inner"&&x.usedLocally));
+  assert.ok(r.findings.some(x=>x.detail==="outside"&&!x.usedLocally));
+  assert.ok(r.findings.some(x=>x.category==="unresolved"));
+  assert.deepEqual(r.possibleOutputs.map(x=>[x.importLine,x.buildStep,x.status]),[[1,2,"missing"]]);
+  put("package.json",JSON.stringify({main:"index.ts",scripts:{build:"node scripts/write.mjs || echo failed"}}));
+  assert.equal(check(1,"--ci").possibleOutputs[0]?.buildStep,undefined);
+});

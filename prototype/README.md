@@ -154,6 +154,10 @@ On Linux x64 the first sequential pass took 4168.3 ms for the TypeScript control
 - [Vite の判定](src/project/ci/vite.rs)は単一の HTML 入口、標準のビルド、限定した React 設定、単純な JSX と静的 import などが対象。`src/assets` の一部の画像や、ファイル内からも参照されない単純な定数・型も判定する。独自プラグイン、複雑な設定、公開 API、暗黙のアイコン、動的参照や依存候補などは要確認とする。
 - 生成元の候補は JSON の `possibleOutputs` に記録する。書き込み処理があっても、実行済みか、正しい生成物かは断定できない。対応する未解決 import は検出として残し、生成元の情報を重複計上しない。
 
+[参照の根拠](src/project/proof.rs)を確認できた場合は、CI の JSON に `referenceEvidence` を追加する。例として、追跡済みの Vite の SVG、補間の前にホストとパスの開始位置が確定する HTTP(S) リンク、ページ内リンク、ブラウザの一時 URL、Node の `mkdtempSync` で新規作成したディレクトリ内の読み込みがある。URL の到達性や配信内容は検査しない。相対 URL の基準が動的な場合などは検出に残す。
+
+`usedLocally: true` は同じモジュール内での参照があることを示す。見直すのは外部に公開する必要性で、定義を削除できるという意味ではない。`possibleOutputs` には取得できた範囲で import の行、書き込み元の入口、ルートの build スクリプトを `&&` で分けた実行順（`buildStep`、1 始まり）を含める。実行順は単純なコマンド列での記載位置で、実行や成功の確認には使えない。
+
 ### 理由を残して除外する
 
 [除外規則](src/project/ci/ignores.rs)は解析後の検出にだけ適用する。追跡対象の `.unused-check-ignore` に1行ずつ書き、空白と `#` に続けて理由を必ず記す。
