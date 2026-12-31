@@ -35,10 +35,12 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Analyzer tests
         run: pnpm test
-      - name: Compare reference fixture
-        run: pnpm test:parity
       - name: Build isolated Rust probe
         run: cargo build --locked --manifest-path prototype/Cargo.toml
+      - name: Compare reference fixtures with Knip and the native probe
+        env:
+          UNUSED_CHECK_NATIVE_PARITY: "1"
+        run: pnpm test:parity
       - name: Check Rust diagnostics
         run: cargo clippy --locked --manifest-path prototype/Cargo.toml -- -D warnings
       - name: Compare native probe, local launcher and TypeScript control

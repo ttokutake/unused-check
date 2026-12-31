@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync,mkdirSync,writeFileSync,rmSync } from "node:fs";
 import { dirname,join } from "node:path";
 import { tmpdir } from "node:os";
-import { execFileSync } from "node:child_process";
+import { execFileSync,spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 function compare(files,args=[]) {
   const root=mkdtempSync(join(tmpdir(),"unused-check-parity-"));
@@ -16,12 +16,20 @@ function compare(files,args=[]) {
     execFileSync("git",["init","-q",root]);
     execFileSync("git",["-C",root,"add","."]);
     const comparator=fileURLToPath(new URL("../scripts/compare-knip.mjs",import.meta.url));
-    return JSON.parse(execFileSync(process.execPath,[comparator,root,...args],{encoding:"utf8"}));
+    const result=JSON.parse(execFileSync(process.execPath,[comparator,root,...args],{encoding:"utf8"}));
+    if(process.env.UNUSED_CHECK_NATIVE_PARITY==="1"){
+      const target=process.env.CARGO_TARGET_DIR??fileURLToPath(new URL("../prototype/target",import.meta.url));
+      const binary=join(target,"debug","unused-check-probe"+(process.platform==="win32"?".exe":""));
+      const probe=spawnSync(binary,["--project"],{cwd:root,encoding:"utf8"});
+      assert.ok([0,1].includes(probe.status),probe.stderr||probe.error?.message);
+      result.native=JSON.parse(probe.stdout);
+    }
+    return result;
   } finally {rmSync(root,{recursive:true,force:true});}
 }
 
 test("independent checker agrees with Knip for core unused file/export/dependency fixture",()=>{
-  const {knip,ours}=compare({
+  const {knip,ours,native}=compare({
     "package.json":JSON.stringify({name:"parity-fixture",private:true,type:"module",dependencies:{"left-pad":"1.3.0","is-number":"7.0.0"},scripts:{start:"node src/main.js"}}),
     "knip.json":'{"entry":["src/main.js"],"project":["src/**/*.js"]}',
     "src/main.js":'import {live} from "./lib.js"; import "is-number"; console.log(live);',
@@ -32,6 +40,10 @@ test("independent checker agrees with Knip for core unused file/export/dependenc
   assert.deepEqual(ours.assets.unusedSuspects.map(x=>x+":"+x).sort(),flatten("files"));
   assert.deepEqual(ours.exports.unusedExports.map(x=>[x.file,x.name].join(":")).sort(),flatten("exports"));
   assert.deepEqual(ours.dependencies.unusedDependencyCandidates.filter(x=>x.group==="dependencies").map(x=>[x.file,x.name].join(":")).sort(),flatten("dependencies"));
+  if(native){
+    assert.deepEqual(native.unused,ours.assets.unusedSuspects);
+    assert.deepEqual(native.staticImports.withoutStaticImport.dependencies,["left-pad"]);
+  }
 });
 
 test("Vite alias and equivalent Knip paths agree on live and orphan modules",()=>{
@@ -52,7 +64,7 @@ test("Vite alias and equivalent Knip paths agree on live and orphan modules",()=
 });
 
 test("Knip Vite and Playwright plugins retain HTML and configured test entries",()=>{
-  const {knip,ours}=compare({
+  const {knip,ours,native}=compare({
     "package.json":JSON.stringify({private:true,type:"module",
       scripts:{build:"vite build",test:"playwright test"},
       devDependencies:{vite:"*", "@playwright/test":"*"}}),
@@ -69,10 +81,13 @@ test("Knip Vite and Playwright plugins retain HTML and configured test entries",
   const expected=["outside/orphan.spec.js","src/orphan.js"];
   assert.deepEqual(knip.issues.filter(i=>i.files.length).map(i=>i.file).sort(),expected);
   assert.deepEqual(ours.assets.unusedSuspects,expected);
+  if(native){
+    assert.deepEqual(native.unused,expected);
+  }
 });
 
 test("Knip comparison includes local-only exports, dev dependencies and child process binaries",()=>{
-  const {knip,ours}=compare({
+  const {knip,ours,native}=compare({
     "package.json":JSON.stringify({name:"tools-fixture",private:true,type:"module",
       scripts:{build:"node build.js"},devDependencies:{"unused-tool":"1.0.0","live-lib":"1.0.0"}}),
     "knip.json":JSON.stringify({entry:["build.js"],project:["**/*.js"]}),
@@ -87,6 +102,9 @@ test("Knip comparison includes local-only exports, dev dependencies and child pr
   assert.deepEqual(ours.dependencies.unusedDependencyCandidates.map(x=>x.name),names("devDependencies"));
   assert.deepEqual(names("binaries"),["missing-tool"]);
   assert.deepEqual(ours.dependencies.unlistedBinaryCandidates.map(x=>x.binary),names("binaries"));
+  if(native){
+    assert.deepEqual(native.staticImports.withoutStaticImport.devDependencies,names("devDependencies"));
+  }
 });
 
 test("Knip comparison covers enum members directly imported through a workspace",()=>{
@@ -108,7 +126,7 @@ test("Knip comparison covers enum members directly imported through a workspace"
 });
 
 test("SVG components distinguish unused exports from orphan files in both tools",()=>{
-  const {knip,ours}=compare({
+  const {knip,ours,native}=compare({
     "package.json":JSON.stringify({private:true,scripts:{start:"tsx src/main.tsx"}}),
     "knip.json":'{"entry":["src/main.tsx"],"project":["src/**/*.tsx"]}',
     "src/main.tsx":'import {Live} from "./icons"; console.log(<Live/>);',
@@ -119,10 +137,13 @@ test("SVG components distinguish unused exports from orphan files in both tools"
   assert.deepEqual(ours.assets.unusedSuspects,["src/Orphan.tsx"]);
   assert.deepEqual(knip.issues.flatMap(i=>i.exports.map(e=>e.name)),["Dead"]);
   assert.deepEqual(ours.exports.unusedExports.map(e=>e.name),["Dead"]);
+  if(native){
+    assert.deepEqual(native.unused,ours.assets.unusedSuspects);
+  }
 });
 
 test("pnpm catalogs, optional peer imports and missing references agree with Knip",()=>{
-  const {knip,ours}=compare({
+  const {knip,ours,native}=compare({
     "package.json":JSON.stringify({name:"probe",private:true,type:"module",scripts:{start:"node index.js"},
       dependencies:{alpha:"catalog:",beta:"catalog:next",missing:"catalog:next"},
       peerDependencies:{opt:"*",req:"*",spare:"*"},peerDependenciesMeta:{opt:{optional:true},spare:{optional:true}}}),
@@ -141,6 +162,11 @@ test("pnpm catalogs, optional peer imports and missing references agree with Kni
   check("unlisted",d.unlistedDependencies.map(x=>x.name),["not-declared"]);
   check("unresolved",ours.modules.unresolvedImportCandidates.map(x=>x.specifier),["./broken.js"]);
   assert.deepEqual(d.unusedDependencyCandidates,[]);
+  if(native){
+    check("optionalPeerDependencies",native.staticImports.optionalPeerDependencies,["opt"]);
+    check("unlisted",native.staticImports.unlisted,["not-declared"]);
+    check("unresolved",native.staticImports.unresolved.map(([,path])=>path),["./broken.js"]);
+  }
 });
 
 test("exact package imports distinguish an unused subpath from a used target",()=>{

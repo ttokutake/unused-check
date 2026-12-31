@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod finite;
 mod project;
 mod tracked;
 use oxc_allocator::Allocator;

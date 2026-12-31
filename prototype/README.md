@@ -56,23 +56,51 @@ Run the release binary from a trusted checkout root with `--project`. This separ
 * Oxc semantic bindings distinguish global require/URL and named Node fs imports from local functions. Follow simple const imports, CSS URLs and imports, quoted HTML links, manifest icons, service worker registration and a narrow Vite publicDir copy convention. A build reference does not prove a network request.
 * A positive path or simple *, ** or ? pattern in `.unused-check-ignore` or a leading `unused-check:ignore-file` directive in a parsed comment makes a manual root. Its dependencies stay reachable. Its warnings move to suppressed. Invalid, duplicate and unmatched patterns produce diagnostics.
 
-Candidates cover tracked scripts, HTML, CSS and webmanifest files plus common image and font extensions under src, public and the detected public directory. Other tracked data, metadata and documentation are outside this inventory. Configuration and asset patterns are partial. Complex shell/YAML, Vitest excludes, conditional builds, HTML/CSS escapes, browser fallback icons, nested workspace resolution, globs, runtime origins and generator provenance still need work. A matched pattern may overstate reachability. Unsupported references can leave live files in the candidate list. This probe does not implement all 18 issue categories.
+Every Git-tracked path now enters the candidate set. Root metadata follows explicit repository conventions. Nested documents, script commands and TypeScript declaration includes need a reachable parent. Asset contents such as images and binaries are never opened. Disabling integration discovery can also leave its configuration files in the candidate set.
+
+A single literal Vite glob supports relative or root paths and simple wildcards. Literal for-of tuples and object arrays passed to map are evaluated one row at a time. Conditions, concatenation and templates use Oxc symbol identities. The evaluator caps arrays at 128 rows, each expression at 64 steps and generated paths at 4096 bytes. A missing target or unknown row keeps the dynamic warning. A direct copy helper can provide edges while retaining a warning for other callers.
+
+Configuration and asset patterns are partial. Complex shell/YAML, Vitest excludes, conditional builds, HTML/CSS escapes, browser fallback icons, nested workspace resolution, globs, runtime origins and generator provenance still need work. A matched pattern may overstate reachability. Unsupported references can leave live files in the candidate list. This probe does not implement all 18 issue categories.
 
 ### Comparison with the full JS CLI
 
-The same seven snapshots were checked offline with `node src/cli.mjs --strict-assets` from the tool checkout (absolute CLI path, application working directory), native `--project` and the locally packed launcher. Each disposable checkout was checked unchanged, with a newly tracked isolated src/unused-check-probe.ts, and after importing that file from the real entry. Expected unused sets were empty, only the probe, then empty. Expected exits were 0, 1, 0. The comparison covers those outputs and warning locations, without claiming equality for the full file inventory or every edge.
+The same seven snapshots were checked offline with `node src/cli.mjs --strict-assets` from the tool checkout (absolute CLI path, application working directory), native `--project` and the locally packed launcher. Each disposable checkout was checked unchanged, with a newly tracked isolated src/unused-check-probe.ts, and after importing that file from the real entry. Expected unused sets were empty, only the probe, then empty. Expected exits were 0, 1, 0. Two additional controls track an isolated Markdown guide, icon, JSON and binary, then link the guide from the README and the other three files from the guide. The expected exits are 1 and 0. Compare reachable and unused sets and warning multisets. Individual edge descriptions may differ.
 
 | Input | Extra single-entry candidates | JS warnings | Project warnings |
 | --- | ---: | ---: | ---: |
 | App 1 | 0 | 5 | 5 |
-| App 2 | 0 | 24 | 25 |
+| App 2 | 0 | 24 | 24 |
 | App 3 | 8 | 9 | 9 |
 | App 4 | 4 | 4 | 4 |
 | App 5 | 0 | 7 | 7 |
-| App 6 | 9 | 21 | 22 |
+| App 6 | 9 | 21 | 21 |
 | App 7 | 4 | 0 | 0 |
 
-The 25 paths are 21 Vitest entries and four modules reached through tests, configuration or Worker imports. No application ignores were added. Comparing warning multisets by file, line and reason preserves all 70 JS occurrences. Two more reads involve template paths inside loops. The Rust probe leaves those unresolved pending proof of the iterator values. It emits less context than the JS trace. No end-to-end performance ratio is inferred from these different analysis scopes.
+The 25 paths are 21 Vitest entries and four modules reached through tests, configuration or Worker imports. No application ignores were added. Comparing warning multisets by file, line and reason preserves all 70 JS occurrences. The two additional warnings in the earlier probe now resolve from literal rows. Both implementations reach the same 397 paths across baseline inputs. The 128 paths previously missing break down as follows.
+
+| Reference source | Paths |
+| --- | ---: |
+| Conventional project entries, package manifests and repository metadata | 71 |
+| Actions workflows and command targets | 19 |
+| Markdown links | 19 |
+| Vite glob | 10 |
+| TypeScript project selections | 2 |
+| Cloudflare config and static metadata | 4 |
+| Literal rows and helper calls | 3 |
+
+These checks establish agreement on the sampled inputs. The native output still provides less context than the JS trace. No end-to-end performance ratio is inferred from these different analysis scopes.
+
+## Knip fixture scope
+
+CI sets `UNUSED_CHECK_NATIVE_PARITY=1` after building the debug binary. The existing JS comparison covers 18 issue categories. Native assertions cover six categories on selected fixtures.
+
+| Fixture | Native comparison |
+| --- | --- |
+| Core, Vite/Playwright and SVG components | files |
+| Core and local tooling | dependencies and devDependencies |
+| Catalog and peer imports | optionalPeerDependencies, unlisted and unresolved |
+
+The `staticImports` field summarizes reachable ESM requests against the root manifest. It is informational and does not affect exit codes. Bare built-ins, aliases, tool binaries, workspace packages, implicit plugins and dynamic imports can change dependency conclusions. Do not use this summary to remove packages. Export, type, member, catalog, subpath, binary, duplicate and cycle diagnostics still rely on the JS implementation.
 
 ## Security checks
 
@@ -82,7 +110,7 @@ The crate forbids unsafe code in its own sources. CI runs locked builds, Clippy 
 
 `stage.mjs` takes a native binary for the current host, an existing empty staging directory and a reviewed third-party notices file. It creates private CLI and platform package directories with exact matching optional dependency versions. Run `npm pack --ignore-scripts` in each directory, then `npm install --offline --ignore-scripts --no-audit --no-fund` with both local tarball paths in a clean consumer. The CLI resolves the platform package without a shell or install hook. Git and Node are required on the consumer host. Missing optional dependencies produce an error. There is no download or compile fallback.
 
-Linux x64 glibc was packed and installed locally. The manifest design also targets Linux musl, macOS and Windows, each on x64 and arm64. The Linux launcher assumes musl when glibc is absent. Verify actual binaries, supported libc baselines, executable permissions and package-manager platform selection on every target before distribution. No registry publication or cross-target release automation is included.
+CI packs both private packages and installs their local tarballs offline on Windows and Linux with scripts disabled. Linux x64 glibc was also packed and installed locally with reviewed notices. The manifest design also targets Linux musl, macOS and Windows, each on x64 and arm64. The Linux launcher assumes musl when glibc is absent. Verify actual binaries, supported libc baselines, executable permissions and package-manager platform selection on every target before distribution. No registry publication or cross-target release automation is included.
 
 The locked Cargo metadata for 136 third-party packages includes MIT, Apache-2.0, Unicode-3.0 and Zlib terms. One dual-licensed crate allows Apache-2.0 or GPL-2.0-only. Use the Apache option for redistribution. The local native tarball included upstream license texts and notices, using upstream MIT licenses at the corresponding Oxc, resolver and built-in modules revisions for crates missing a license file. Review target-specific notices, attribution and redistribution obligations before any release.
 

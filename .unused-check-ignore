@@ -5,3 +5,4 @@ prototype/src/main.rs
 prototype/README.md
 prototype/src/tracked.rs
 prototype/src/project.rs
+prototype/src/finite.rs

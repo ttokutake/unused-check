@@ -88,7 +88,7 @@ test("project roots require a command or config and trace generated Worker impor
   const report=check(1);
   assert.deepEqual(report.unused,["src/outside.test.ts"]);
   assert.ok(report.edges.some(([from,to,why])=>from==="scripts/build.mjs"&&to==="src/worker.ts"&&why.includes(".worker/index.mjs")));
-  assert.deepEqual(check(1,"--no-actions","--no-cloudflare").unused,["src/audit.ts","src/outside.test.ts","src/worker.ts"]);
+  assert.deepEqual(check(1,"--no-actions","--no-cloudflare").unused,[".github/workflows/test.yml","src/audit.ts","src/outside.test.ts","src/worker.ts","wrangler.jsonc"]);
   put("wrangler.jsonc",'{\n"main":"src/worker.ts"}');
   put("scripts/build.mjs","");
   assert.equal(check(1).roots["src/worker.ts"],"wrangler.jsonc");
@@ -163,4 +163,81 @@ test("public staging follows only linked files and resolves imports from the gen
   put("make.mjs",'import {writeFileSync} from "node:fs";writeFileSync("build/worker/index.js",`import {run} from "../../src/run";`);');
   put("src/run.ts","export const run=1");
   assert.deepEqual(check(1).unused,["src/pwa/old.png"]);
+});
+
+test("all tracked files participate, including indirect docs, models, config and data",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({scripts:{check:"tsc -p server && quint run tests/model.qnt",start:"node src/main.js"}}));
+  put("README.md","[guide](docs/guide.md#run)\n<!-- [old](old.md) -->");
+  put("docs/guide.md","![sample](../examples/live.png)\npython3 scripts/prepare.py");
+  put("old.md","[dead](examples/dead.png)");
+  put("scripts/prepare.py");
+  put("examples/live.png");
+  put("examples/dead.png");
+  put("tests/model.qnt");
+  put("server/tsconfig.json",'{"include":["*.ts"]}');
+  put("server/live.d.ts");
+  put("orphan/tsconfig.json",'{"include":["*.ts"]}');
+  put("orphan/dead.d.ts");
+  put("src/main.js",'import.meta.glob("../data/chunk-*.json");');
+  put("data/chunk-a.json","{}");
+  put("data/other.json","{}");
+  put("archive.bin");
+  const report=check(1);
+  assert.deepEqual(report.unused,["archive.bin","data/other.json","examples/dead.png","old.md","orphan/dead.d.ts","orphan/tsconfig.json"]);
+  assert.ok(report.edges.some(([from,to])=>from==="docs/guide.md"&&to==="examples/live.png"));
+  put("src/main.js","import.meta.glob(pattern);");
+  assert.ok(check(1).unused.includes("data/chunk-a.json"));
+  assert.deepEqual(check(1).unresolved,[["src/main.js",1,"dynamic Vite glob"]]);
+});
+
+test("literal rows keep correlated suffixes, helper calls and tuple evidence",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"main":"index.ts"}');
+  put("index.ts",[
+    'import {readFileSync,copyFileSync} from "node:fs";',
+    'function save(file){copyFileSync(`images/${file}`,file)}',
+    '[{id:"a"},{id:"b"}].map(item=>{',
+    ' const video=item.id==="b";const file=item.id+(video?".mp4":".jpg");',
+    ' readFileSync(`images/${file}`);save(`${item.id}-thumb.png`);',
+    '});',
+    'for(const [name,size] of [["icon",32],["touch",64]] as const){readFileSync(`images/${name}.png`)}'
+  ].join("\n"));
+  for(const file of ["a.jpg","a.mp4","b.mp4","b.jpg","a-thumb.png","b-thumb.png","icon.png","touch.png"])put("images/"+file);
+  const result=check(1);
+  assert.deepEqual(result.unused,["images/a.mp4","images/b.jpg"]);
+  assert.deepEqual(result.unresolved,[["index.ts",2,"dynamic copyFileSync"]]);
+  for(const source of ['["a",dynamic]','["a","absent"]','external']){
+    put("index.ts",'import {readFileSync} from "node:fs";for(const name of '+source+'){readFileSync(`images/${name}.jpg`)}');
+    const r=check(1);
+    assert.equal(r.unresolved.length,1);
+    assert.ok(r.unused.includes("images/b.jpg"));
+  }
+});
+
+test("packed private platform and launcher install offline without scripts",t=>{
+  const root=mkdtempSync(join(tmpdir(),"probe pack "));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const stage=join(root,"stage");
+  mkdirSync(stage);
+  // A disposable test artifact only. Distribution requires reviewed notices.
+  execFileSync(process.execPath,[join(here,"stage.mjs"),native,stage,join(here,"Cargo.toml")]);
+  function npm(cwd,...args){
+    return execFileSync("npm",args,{cwd,encoding:"utf8",shell:process.platform==="win32",
+      env:{...process.env,npm_config_cache:join(root,"cache"),npm_config_offline:"true",npm_config_ignore_scripts:"true",npm_config_audit:"false",npm_config_fund:"false"}});
+  }
+  for(const pkg of ["cli","native"]){
+    const dir=join(stage,pkg);
+    const [{filename}]=JSON.parse(npm(dir,"pack","--json"));
+    renameSync(join(dir,filename),join(root,pkg+".tgz"));
+  }
+  writeFileSync(join(root,"package.json"),'{"private":true}');
+  npm(root,"install","./cli.tgz","./native.tgz");
+  const installed=join(root,"node_modules","@unused-check-probe","cli","launcher.cjs");
+  const cwd=join(root,"app");
+  mkdirSync(cwd);
+  writeFileSync(join(cwd,"index.html"),"<p>entry</p>");
+  execFileSync("git",["init","-q"],{cwd});
+  execFileSync("git",["add","index.html"],{cwd});
+  assert.deepEqual(JSON.parse(execFileSync(process.execPath,[installed,"--project"],{cwd})).unused,[]);
 });
