@@ -267,6 +267,8 @@ test("packed private platform and launcher install offline without scripts "+pro
   assert.deepEqual(JSON.parse(stdout).unused,[]);
   const report=execFileSync("unused-check-probe",["--project","--ci"],{cwd,env,shell:process.platform==="win32"});
   assert.deepEqual(JSON.parse(report),{schemaVersion:2,errors:0,findings:[],ignores:[],possibleOutputs:[]});
+  const files=execFileSync("unused-check-probe",["--files"],{cwd,env,shell:process.platform==="win32"});
+  assert.deepEqual(JSON.parse(files),{...JSON.parse(report),scope:"files"});
 });
 
 test("native module evidence follows named re-exports and ignores shadowed member uses",t=>{
@@ -1951,4 +1953,40 @@ test("SVG の style からだけ参照される CSS は両方の @import 形式�
     assert.equal(run("--autofix").status,2);
     unchanged();
   }
+});
+
+test("--files はファイルと不正な除外だけで判定し、他分類の除外も照合する",t=>{
+  const {cwd,put,check}=project(t);
+  put("package.json",'{"private":true,"main":"src/main.ts"}');
+  put("src/main.ts",'import "./lib"; import "./missing"; import(name);');
+  put("src/lib.ts","export const spare=1;");
+  const full=check(1,"--ci");
+  assert.deepEqual(full.findings.map(x=>x.category).sort(),["exports","unresolved"]);
+  function run(status,...args){
+    execFileSync("git",["add","."],{cwd});
+    const result=spawnSync(native,["--files",...args],{cwd,encoding:"utf8",env:localEnv});
+    assert.equal(result.status,status,result.stderr||result.stdout);
+    assert.equal(execFileSync("git",["diff","--name-only"],{cwd,encoding:"utf8"}),"");
+    return result.stdout;
+  }
+  assert.deepEqual(JSON.parse(run(0)).findings,[]);
+  put("src/orphan.ts","export const extra=1;");
+  put("src/spare.png","asset");
+  put(".unused-check-ignore","exports=spare src/lib.ts # 外部利用");
+  const files=JSON.parse(run(1));
+  assert.equal(files.scope,"files");
+  assert.equal(files.errors,2);
+  assert.equal(files.ignores[0].matches,1);
+  assert.deepEqual(files.findings.map(x=>x.file).sort(),["src/orphan.ts","src/spare.png"]);
+  assert.deepEqual(check(1,"--ci","--files"),files);
+  assert.match(run(1,"--format=markdown"),/unused-check --files[\s\S]*Errors 2/);
+  for(const flag of ["--autofix","--preview","--fix-exports=src/lib.ts","--strict-dynamic","--files"]) run(2,flag);
+  put("src/main.ts",'import "./lib"; import "./orphan"; import "./spare.png";');
+  assert.equal(JSON.parse(run(0)).errors,0);
+  put(".unused-check-ignore","src/lib.ts");
+  assert.deepEqual(JSON.parse(run(1)).findings.map(x=>x.category),["ignore"]);
+  put(".unused-check-ignore","src/lib.ts # 以前の入口");
+  assert.equal(JSON.parse(run(0)).ignores[0].review,true);
+  put("src/main.ts","const = ;");
+  run(2);
 });

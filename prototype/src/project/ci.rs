@@ -195,6 +195,7 @@ pub(super) fn report(
     used: &BTreeSet<&String>,
     data: &Value,
     markdown: bool,
+    files_only: bool,
     mode: Option<fix::Mode>,
 ) -> Result<bool> {
     let pkg = &g.manifests["package.json"];
@@ -357,11 +358,16 @@ pub(super) fn report(
             .collect();
     }
     let ignores = ignores::apply(g, &mut rows)?;
+    // 他分類の除外も実際の一致数で見直せるよう、全件の照合後に絞る。
+    if files_only {
+        rows.retain(|(_, kind, ..)| matches!(kind.as_str(), "files" | "ignore"));
+    }
     let errors = rows.len();
     let mut findings = Vec::new();
     if markdown {
         println!(
-            "## unused-check\n\nErrors {errors} · Ignores {}\n",
+            "## unused-check{}\n\nErrors {errors} · Ignores {}\n",
+            if files_only { " --files" } else { "" },
             ignores.len()
         );
     }
@@ -464,6 +470,9 @@ pub(super) fn report(
         }
         if let Some(ignored) = data.get("gitIgnoredImports") {
             report["gitIgnoredImports"] = ignored.clone();
+        }
+        if files_only {
+            report["scope"] = json!("files");
         }
         println!("{report}");
     }
