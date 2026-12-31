@@ -205,12 +205,21 @@ impl Graph {
                 )
             }
         }
-        for cmd in pkg["scripts"]
+        for (name, cmd) in pkg["scripts"]
             .as_object()
             .into_iter()
-            .flat_map(|s| s.values())
-            .filter_map(Value::as_str)
+            .flatten()
+            .filter_map(|(key, v)| Some((key, v.as_str()?)))
         {
+            if cmd.contains('$') {
+                let literal = serde_json::to_string(cmd)?;
+                let line = read(manifest)?
+                    .lines()
+                    .position(|line| line.contains(&literal))
+                    .unwrap_or(0)
+                    + 1;
+                self.shell_paths(manifest, manifest, cmd, line, &format!("scripts.{name}"));
+            }
             for args in script_commands(cmd) {
                 let mut argv = args.as_slice();
                 while argv.first().is_some_and(|s| {
@@ -257,6 +266,7 @@ impl Graph {
                         if let Some(path) = words
                             .take_while(|w| !matches!(*w, "-e" | "--eval" | "-p" | "--print"))
                             .find(|w| !w.starts_with('-'))
+                            && !path.contains('$')
                             && script(path)
                         {
                             self.root(

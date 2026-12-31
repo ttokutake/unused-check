@@ -73,6 +73,84 @@ fn relative_output(base: &str, path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+// Inspect metadata only, without following links or reading generated content.
+fn output_status(output: &str) -> &'static str {
+    let mut path = std::path::PathBuf::new();
+    let mut parts = Path::new(output).components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return "unknown";
+        };
+        path.push(name);
+        let info = match fs::symlink_metadata(&path) {
+            Ok(info) => info,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return "missing",
+            Err(_) => return "unknown",
+        };
+        if info.is_symlink() {
+            return "unknown";
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if info.file_attributes() & 0x400 != 0 {
+                return "unknown";
+            } // Reparse point
+        }
+        if parts.peek().is_none() {
+            return if info.is_file() { "present" } else { "unknown" };
+        }
+        if !info.is_dir() {
+            return "unknown";
+        }
+    }
+    "unknown"
+}
+
+// Extract simple run scalars only. Skip other block values as a unit so
+// command-looking examples in environment variables do not create edges.
+fn workflow_runs(text: &str) -> Vec<(usize, String)> {
+    let mut lines = text.lines().enumerate().peekable();
+    let mut runs = Vec::new();
+    while let Some((index, line)) = lines.next() {
+        let body = line.trim_start();
+        let mapping = body.strip_prefix("- ").unwrap_or(body).trim_start();
+        if mapping.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = mapping.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        let marker = value.split_whitespace().next().unwrap_or("");
+        let command = if matches!(marker, "|" | "|+" | "|-" | ">" | ">+" | ">-") {
+            let indent = line.len() - mapping.len();
+            let mut block = Vec::new();
+            while let Some(&(_, next)) = lines.peek() {
+                if !next.trim().is_empty() && next.len() - next.trim_start().len() <= indent {
+                    break;
+                }
+                lines.next();
+                block.push(next.trim());
+            }
+            block.join(if marker.starts_with('>') { " " } else { "\n" })
+        } else if value.starts_with('"') {
+            let Ok(decoded) = serde_json::from_str::<String>(value) else {
+                continue;
+            };
+            decoded
+        } else if let Some(quoted) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+            quoted.replace("''", "'")
+        } else {
+            value.to_string()
+        };
+        if key.trim() == "run" {
+            runs.push((index + 1, command));
+        }
+    }
+    runs
+}
+
 struct Graph {
     writes: BTreeSet<(String, String, usize)>,
     evidence: BTreeSet<(String, String, &'static str)>,
@@ -133,6 +211,53 @@ impl Graph {
             false
         }
     }
+    // Bound expansion to a literal assignment immediately before the command.
+    // Never consult the host environment or evaluate shell expressions.
+    fn shell_paths(&mut self, source: &str, base: &str, text: &str, line: usize, label: &str) {
+        if !text.contains('$') {
+            return;
+        }
+        static TARGET: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(
+            r#"(?m)(?:^|&&|;)[ \t]*(?:node|tsx)[ \t]+("[^"\n]*\$[^"\n]*"|[^'"\s;&|]*\$[^\s;&|]*)"#).unwrap()
+        });
+        static ASSIGN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r#"^(?:export[ \t]+)?([a-zA-Z_]\w*)=([\w./-]+)$"#).unwrap()
+        });
+        for cap in TARGET.captures_iter(text) {
+            let path = cap[1].trim_matches('"');
+            if path.starts_with('-') {
+                continue;
+            }
+            let before = text[..cap.get(0).unwrap().start()].trim_end();
+            if let Some(binding) = ASSIGN.captures(before) {
+                let name = &binding[1];
+                let tail = path.strip_prefix(&format!("${{{name}}}")).or_else(|| {
+                    path.strip_prefix(&format!("${name}"))
+                        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+                });
+                if let Some(rest) = tail
+                    && rest
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
+                    && !binding[2].starts_with('/')
+                    && self.connect(
+                        source,
+                        base,
+                        &format!("{}{rest}", &binding[2]),
+                        &format!("{label} via ${name}"),
+                    )
+                {
+                    continue;
+                }
+            }
+            self.warnings.push((
+                source.into(),
+                line,
+                format!("dynamic script target in {label}"),
+            ));
+        }
+    }
     fn commands(&mut self, actions: bool) -> Result<()> {
         for name in [
             "package.json",
@@ -165,43 +290,49 @@ impl Graph {
                 && f.starts_with(".github/workflows/")
                 && (f.ends_with(".yml") || f.ends_with(".yaml"));
             if workflow {
-                self.root(&f, "GitHub Actions workflow")
+                self.root(&f, "GitHub Actions workflow");
+                for (line_no, run) in workflow_runs(&read(&f)?) {
+                    self.shell_paths(&f, "package.json", &run, line_no, "workflow run");
+                    for line in run.lines().map(str::trim).filter(|s| !s.starts_with('#')) {
+                        self.command_tools(&f, line);
+                        for c in command.captures_iter(line) {
+                            self.connect(
+                                &f,
+                                "package.json",
+                                &c[1],
+                                &format!("workflow run at line {line_no}"),
+                            );
+                        }
+                    }
+                }
             }
-            if workflow || f.ends_with(".md") {
+            if f.ends_with(".md") {
                 let text = read(&f)?;
                 let mut fence = false;
                 for line in comments.replace_all(&text, "").lines().map(str::trim) {
-                    if !workflow {
-                        if line.starts_with("```") {
-                            fence = !fence;
-                            continue;
-                        }
-                        if !fence {
-                            for link in links.captures_iter(line) {
-                                let path = link[1].split(['?', '#']).next().unwrap();
-                                if !path.is_empty()
-                                    && !path.starts_with("//")
-                                    && !path.contains(':')
-                                {
-                                    let base = if path.starts_with('/') {
-                                        "README.md"
-                                    } else {
-                                        &f
-                                    };
-                                    self.connect(
-                                        &f,
-                                        base,
-                                        path.trim_start_matches('/'),
-                                        "Markdown link",
-                                    );
-                                }
+                    if line.starts_with("```") {
+                        fence = !fence;
+                        continue;
+                    }
+                    if !fence {
+                        for link in links.captures_iter(line) {
+                            let path = link[1].split(['?', '#']).next().unwrap();
+                            if !path.is_empty() && !path.starts_with("//") && !path.contains(':') {
+                                let base = if path.starts_with('/') {
+                                    "README.md"
+                                } else {
+                                    &f
+                                };
+                                self.connect(
+                                    &f,
+                                    base,
+                                    path.trim_start_matches('/'),
+                                    "Markdown link",
+                                );
                             }
                         }
                     }
                     if !line.starts_with('#') {
-                        if workflow {
-                            self.command_tools(&f, line);
-                        }
                         for c in command.captures_iter(line) {
                             self.connect(&f, "package.json", &c[1], "script command");
                         }
@@ -759,7 +890,7 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         }
         !matches!(
             a.as_str(),
-            "--strict-dynamic" | "--no-cloudflare" | "--no-actions"
+            "--strict-dynamic" | "--verify-outputs" | "--no-cloudflare" | "--no-actions"
         )
     }) {
         return Err("unknown project option".into());
@@ -843,6 +974,7 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         .filter(|(f, _, _)| used.contains(f))
         .partition(|(f, _, _)| !g.ignored.contains(f));
     // Evidence only. A reachable writer does not prove execution or ordering.
+    let verify = args.iter().any(|arg| arg == "--verify-outputs");
     let mut possible_outputs = Vec::new();
     for (from, spec) in &g.missing {
         if !used.contains(from) || !spec.starts_with("./") && !spec.starts_with("../") {
@@ -859,7 +991,11 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
                         .strip_prefix(&path)
                         .is_some_and(|suffix| EXT.contains(&suffix)))
             {
-                possible_outputs.push(json!({"file":from,"specifier":spec,"output":output,"writer":writer,"line":line}));
+                let mut item = json!({"file":from,"specifier":spec,"output":output,"writer":writer,"line":line});
+                if verify {
+                    item["status"] = json!(output_status(output));
+                }
+                possible_outputs.push(item);
             }
         }
     }
