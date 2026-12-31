@@ -9,6 +9,11 @@ license = "MIT"
 oxc_allocator = "0.165.1"
 oxc_parser = "0.165.1"
 oxc_span = "0.165.1"
+oxc_semantic = "0.165.1"
+oxc_ast = "0.165.1"
+oxc_resolver = "11.25.1"
+regex = "1"
+json-strip-comments = "3"
 serde_json = "1"
 
 [profile.release]
