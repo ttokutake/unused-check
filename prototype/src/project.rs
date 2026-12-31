@@ -74,42 +74,53 @@ fn relative_output(base: &str, path: &str) -> Option<String> {
 }
 
 // Inspect metadata only, without following links or reading generated content.
-fn output_status(output: &str) -> &'static str {
+fn regular_file(output: &str) -> std::result::Result<fs::Metadata, &'static str> {
     let mut path = std::path::PathBuf::new();
     let mut parts = Path::new(output).components().peekable();
     while let Some(part) = parts.next() {
         let std::path::Component::Normal(name) = part else {
-            return "unknown";
+            return Err("unknown");
         };
         path.push(name);
         let info = match fs::symlink_metadata(&path) {
             Ok(info) => info,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return "missing",
-            Err(_) => return "unknown",
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err("missing"),
+            Err(_) => return Err("unknown"),
         };
         if info.is_symlink() {
-            return "unknown";
+            return Err("unknown");
         }
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
             if info.file_attributes() & 0x400 != 0 {
-                return "unknown";
+                return Err("unknown");
             } // Reparse point
         }
         if parts.peek().is_none() {
-            return if info.is_file() { "present" } else { "unknown" };
+            return info.is_file().then_some(info).ok_or("unknown");
         }
         if !info.is_dir() {
-            return "unknown";
+            return Err("unknown");
         }
     }
-    "unknown"
+    Err("unknown")
 }
 
 // Extract simple run scalars only. Skip other block values as a unit so
 // command-looking examples in environment variables do not create edges.
-fn workflow_runs(text: &str) -> Vec<(usize, String)> {
+struct Run {
+    line: usize,
+    anchor: Option<usize>,
+    command: Option<String>,
+}
+fn workflow_runs(text: &str) -> Vec<Run> {
+    let mut anchors = BTreeMap::<&str, (usize, String)>::new();
+    // Limit total copied alias text. Only earlier scalar definitions are eligible.
+    let mut remaining = 4 * 1024 * 1024usize;
+    let mut steps = None;
+    let mut step_key = None;
+
     let mut lines = text.lines().enumerate().peekable();
     let mut runs = Vec::new();
     while let Some((index, line)) = lines.next() {
@@ -118,10 +129,51 @@ fn workflow_runs(text: &str) -> Vec<(usize, String)> {
         if mapping.starts_with('#') {
             continue;
         }
+        if mapping.is_empty() {
+            continue;
+        }
+        let indent = line.len() - mapping.len();
+        let list_item = body.starts_with("- ");
+        let leading = line.len() - body.len();
+        if steps.is_some_and(|level| leading < level || (leading == level && !list_item)) {
+            steps = None;
+            step_key = None;
+        }
+        if list_item && steps.is_some() && step_key.is_none_or(|previous| indent <= previous) {
+            step_key = Some(indent);
+        }
         let Some((key, value)) = mapping.split_once(':') else {
             continue;
         };
-        let value = value.trim();
+        let key = key.trim();
+        if key == "steps" {
+            steps = Some(indent);
+        }
+        let is_run = key == "run" && step_key == Some(indent);
+        let mut value = value.trim();
+        if let Some(alias) = value.strip_prefix('*') {
+            if is_run {
+                let name = alias.split_whitespace().next().unwrap_or("");
+                let resolved = anchors.get(name).filter(|(_, s)| s.len() <= remaining);
+                let command = resolved.map(|(_, s)| {
+                    remaining -= s.len();
+                    s.clone()
+                });
+                runs.push(Run {
+                    line: index + 1,
+                    anchor: resolved.map(|(n, _)| *n),
+                    command,
+                });
+            }
+            continue;
+        }
+        let anchor = value
+            .strip_prefix('&')
+            .and_then(|v| v.split_whitespace().next());
+        if let Some(name) = anchor {
+            anchors.remove(name);
+            value = value[1 + name.len()..].trim_start();
+        }
         let marker = value.split_whitespace().next().unwrap_or("");
         let command = if matches!(marker, "|" | "|+" | "|-" | ">" | ">+" | ">-") {
             let indent = line.len() - mapping.len();
@@ -144,8 +196,18 @@ fn workflow_runs(text: &str) -> Vec<(usize, String)> {
         } else {
             value.to_string()
         };
-        if key.trim() == "run" {
-            runs.push((index + 1, command));
+        if let Some(name) = anchor
+            && !command.is_empty()
+            && !value.starts_with(['[', '{', '#'])
+        {
+            anchors.insert(name, (index + 1, command.clone()));
+        }
+        if is_run {
+            runs.push(Run {
+                line: index + 1,
+                anchor: None,
+                command: Some(command),
+            });
         }
     }
     runs
@@ -153,6 +215,7 @@ fn workflow_runs(text: &str) -> Vec<(usize, String)> {
 
 struct Graph {
     writes: BTreeSet<(String, String, usize)>,
+    untracked_reads: BTreeSet<(String, usize, String)>,
     evidence: BTreeSet<(String, String, &'static str)>,
     cloudflare: bool,
     modules: BTreeMap<String, super::modules::Facts>,
@@ -291,17 +354,45 @@ impl Graph {
                 && (f.ends_with(".yml") || f.ends_with(".yaml"));
             if workflow {
                 self.root(&f, "GitHub Actions workflow");
-                for (line_no, run) in workflow_runs(&read(&f)?) {
-                    self.shell_paths(&f, "package.json", &run, line_no, "workflow run");
+                for Run {
+                    line: line_no,
+                    anchor,
+                    command: run,
+                } in workflow_runs(&read(&f)?)
+                {
+                    let Some(run) = run else {
+                        self.warnings.push((
+                            f.clone(),
+                            line_no,
+                            "unresolved workflow run alias".into(),
+                        ));
+                        continue;
+                    };
+                    let mut why = format!("workflow run at line {line_no}");
+                    if let Some(def) = anchor {
+                        why.push_str(&format!(" from anchor at line {def}"));
+                    }
+                    self.shell_paths(&f, "package.json", &run, line_no, &why);
                     for line in run.lines().map(str::trim).filter(|s| !s.starts_with('#')) {
-                        self.command_tools(&f, line);
-                        for c in command.captures_iter(line) {
-                            self.connect(
-                                &f,
-                                "package.json",
-                                &c[1],
-                                &format!("workflow run at line {line_no}"),
-                            );
+                        for args in workspace::script_commands(line) {
+                            let argv = workspace::command_args(&args);
+                            self.command_tools(&f, &argv.join(" "));
+                            if let Some((tool, rest)) = argv.split_first() {
+                                match tool.as_str() {
+                                    "node" | "tsx" => {
+                                        self.node_command(&f, "package.json", rest, line_no, &why)
+                                    }
+                                    "python" | "python3" | "bash" | "sh" => {
+                                        if let Some(path) = rest.first()
+                                            && !path.starts_with('-')
+                                            && !path.contains('$')
+                                        {
+                                            self.connect(&f, "package.json", path, &why);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                 }
@@ -774,9 +865,21 @@ impl Graph {
                             self.link(f, "package.json", l.value.as_str().unwrap_or_default(), op)
                         } else if let Some(Argument::Identifier(id)) = arg
                             && let Some(path) = constant(id)
-                            && self.connect(f, "package.json", path, op)
+                            && let Some(target) = relative_output(
+                                self.owner(f).trim_end_matches("package.json"),
+                                path,
+                            )
                         {
-                            // The binding points to a tracked file.
+                            if self.files.contains(&target) {
+                                self.edges.insert((f.into(), target, op.into()));
+                            } else {
+                                self.untracked_reads.insert((f.into(), line(), target));
+                                self.warnings.push((
+                                    f.into(),
+                                    line(),
+                                    "untracked read target".into(),
+                                ));
+                            }
                         } else if let Some(Argument::NewExpression(url)) = arg
                             && matches!(&url.callee,Expression::Identifier(id) if id.name=="URL" && semantic.is_reference_to_global_variable(id))
                             && let Some(Argument::StringLiteral(l)) = url.arguments.first()
@@ -897,6 +1000,7 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
     }
     let mut g = Graph {
         writes: BTreeSet::new(),
+        untracked_reads: BTreeSet::new(),
         evidence: BTreeSet::new(),
         cloudflare: !args.iter().any(|s| s == "--no-cloudflare"),
         modules: BTreeMap::new(),
@@ -993,16 +1097,33 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
             {
                 let mut item = json!({"file":from,"specifier":spec,"output":output,"writer":writer,"line":line});
                 if verify {
-                    item["status"] = json!(output_status(output));
+                    match regular_file(output) {
+                        Err(status) => item["status"] = json!(status),
+                        Ok(info) => {
+                            item["status"] = json!("present");
+                            if let Ok(out_time) = info.modified()
+                                && let Ok(src) = regular_file(writer)
+                                && let Ok(src_time) = src.modified()
+                            {
+                                item["writerModifiedAfterOutput"] = json!(src_time > out_time);
+                            }
+                        }
+                    }
                 }
                 possible_outputs.push(item);
             }
         }
     }
+    let reads: Vec<_> = g
+        .untracked_reads
+        .iter()
+        .filter(|(file, _, _)| used.contains(file))
+        .map(|(file, line, path)| json!({"file":file,"line":line,"target":path}))
+        .collect();
     let (root_imports, workspaces) = g.import_reports(&used);
     println!(
         "{}",
-        json!({"possibleOutputs":possible_outputs,"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics})
+        json!({"untrackedReads":reads,"possibleOutputs":possible_outputs,"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics})
     );
     Ok(!candidates.is_empty()
         || !g.diagnostics.is_empty()

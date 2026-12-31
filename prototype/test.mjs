@@ -1,7 +1,7 @@
 // unused-check:keep Native probe test entry in CI
 import assert from "node:assert/strict";
 import {execFileSync,spawnSync} from "node:child_process";
-import {mkdirSync,mkdtempSync,writeFileSync,renameSync,rmSync,symlinkSync,readFileSync} from "node:fs";
+import {mkdirSync,mkdtempSync,writeFileSync,renameSync,rmSync,symlinkSync,utimesSync,readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {delimiter,dirname,join,resolve} from "node:path";
 import {fileURLToPath} from "node:url";
@@ -240,6 +240,11 @@ test("packed private platform and launcher install offline without scripts "+pro
   const host=JSON.parse(readFileSync(join(root,"node_modules",pkg.name,"package.json"),"utf8"));
   assert.deepEqual(host.os,[process.platform]);
   assert.deepEqual(host.cpu,[process.arch]);
+  if(process.env.GITHUB_ACTIONS==="true"){
+    assert.equal(process.arch,process.env.RUNNER_ARCH.toLowerCase());
+    const rustHost=execFileSync("rustc",["-vV"],{encoding:"utf8"}).match(/^host: (\w+)-/m)[1];
+    assert.equal(rustHost,process.arch==="arm64"?"aarch64":"x86_64");
+  }
   if(process.platform==="linux"){
     process.report.excludeEnv=true;
     assert.deepEqual(host.libc,[process.report.getReport().header.glibcVersionRuntime?"glibc":"musl"]);
@@ -502,15 +507,20 @@ test("verify outputs inspects only metadata and never changes graph reachability
 
   put("build.mjs",'import {mkdirSync,writeFileSync} from "node:fs";mkdirSync("out");writeFileSync("out/data.js","export default 1");');
   const base=check(0);
-  const inspect=status=>{
+  const inspect=(status,extra={})=>{
     const report=readIndex(0,"--verify-outputs");
-    assert.deepEqual(report.possibleOutputs,[{...base.possibleOutputs[0],status}]);
+    assert.deepEqual(report.possibleOutputs,[{...base.possibleOutputs[0],status,...extra}]);
     assert.deepEqual({...report,possibleOutputs:base.possibleOutputs},base);
   };
   inspect("missing");
   // Execute only this synthetic fixture. The analyzer never starts the writer.
   execFileSync(process.execPath,["build.mjs"],{cwd});
-  inspect("present");
+  const writer=join(cwd,"build.mjs"), output=join(cwd,"out/data.js");
+  utimesSync(writer,1000000000,1000000000);
+  utimesSync(output,1000000100,1000000100);
+  inspect("present",{writerModifiedAfterOutput:false});
+  utimesSync(writer,1000000200,1000000200);
+  inspect("present",{writerModifiedAfterOutput:true});
   assert.deepEqual(readIndex(0),base);
   const out=join(cwd,"out");
   renameSync(out,join(cwd,"out-copy"));
@@ -554,4 +564,71 @@ test("only literal shell assignments resolve and other expansions remain warning
   const result=check(1);
   assert.deepEqual(result.unused,["src/decoy.js"]);
   assert.deepEqual(result.unresolved.map(x=>x[2]),["dynamic script target in scripts.changed","dynamic script target in scripts.external"]);
+});
+
+test("workflow scalar anchors retain both locations without executing env examples",t=>{
+  const {put,check}=project(t);
+  const f=".github/workflows/ci.yml";
+  put("package.json","{}");
+  put(f,[
+    "env:","  BUILD: &build |-","    node --import ./pre.mjs 'src/app file.js'",
+    "  UNUSED: &unused node decoy.js","jobs:","  ci:","    steps:",
+    "        - run: *build # earlier scalar",
+    "        - run: &test 'node test.js'","        - run: *test",
+    "        - name: Examples","          env:","            run: node decoy.js",
+    '          run: echo "ok && node decoy.js"'
+  ].join("\n"));
+  for(const path of ["pre.mjs","src/app file.js","test.js","decoy.js"])put(path);
+  const r=check(1);
+  assert.deepEqual(r.unused,["decoy.js"]);
+  assert.ok(r.edges.some(([from,to,why])=>from===f&&to==="pre.mjs"&&why.includes("line 8 from anchor at line 2")));
+  assert.ok(r.edges.some(([,to,why])=>to==="test.js"&&why.includes("line 10 from anchor at line 9")));
+  assert.deepEqual(r.unresolved,[]);
+});
+
+test("unbound workflow aliases warn and never cross files or look ahead",t=>{
+  const {put,check}=project(t);
+  put("package.json","{}");
+  put(".github/workflows/a.yml","env:\n  SETUP: &setup node absent.js");
+  const file=".github/workflows/b.yml";
+  put(file,"steps:\n  - run: *setup\n  - run: &setup echo ok");
+  assert.deepEqual(check(0).unresolved,[[file,2,"unresolved workflow run alias"]]);
+  check(1,"--strict-dynamic");
+  assert.deepEqual(check(1,"--no-actions").unresolved,[]);
+});
+
+test("node preloads and option values stay separate from script entry and arguments",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({scripts:{
+    run:'pnpm exec node -r ./setup.cjs --import=./hooks.mjs --conditions unused.js "entry file.js" unused.js',
+    eval:'node --import loader/pkg --eval "unused.js"',
+    dynamic:'node --import="$LOADER" ./second.js'
+  },devDependencies:{loader:"*",spare:"*"}}));
+  for(const f of ["setup.cjs","hooks.mjs","entry file.js","second.js","unused.js"])put(f);
+  const r=check(1);
+  assert.deepEqual(r.unused,["unused.js"]);
+  assert.deepEqual(r.staticImports.unusedDependencyCandidates.devDependencies,["spare"]);
+  assert.deepEqual(r.unresolved,[["package.json",1,"dynamic --import in scripts.dynamic"]]);
+});
+
+test("constant generated read paths stay visible without probing runtime data",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"main":"build.mjs"}');
+  put("build.mjs",'import {readFileSync as load} from "node:fs";\nconst p="dist/.vite/manifest.json";load(p);\nfunction shadow(p){load(p)}');
+  const r=check(1,"--strict-dynamic");
+  assert.deepEqual(r.untrackedReads,[{file:"build.mjs",line:2,target:"dist/.vite/manifest.json"}]);
+  assert.deepEqual(r.unresolved,[["build.mjs",2,"untracked read target"],["build.mjs",3,"dynamic readFileSync"]]);
+  put("dist/.vite/manifest.json","{}");
+  assert.deepEqual(check(0).untrackedReads,[]);
+});
+
+test("simple shell substitutions respect literal quotes and comments",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({scripts:{build:'result=$(node compute.js)'}}));
+  put(".github/workflows/test.yml",[
+    "steps:","  - run: |",'      echo "$(node version.js)"',
+    "      echo '$(node trap.js)'","      echo ok # $(node trap.js)"
+  ].join("\n"));
+  for(const path of ["compute.js","version.js","trap.js"])put(path);
+  assert.deepEqual(check(1).unused,["trap.js"]);
 });
