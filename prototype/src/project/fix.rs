@@ -5,7 +5,10 @@ use oxc_ast::ast::Statement;
 use std::{io::Write, process::Command};
 
 fn source(path: &str) -> bool {
-    let Some((name, ext)) = path.strip_prefix("src/").and_then(|s| s.rsplit_once('.')) else {
+    flat_source(path, "src/")
+}
+fn flat_source(path: &str, dir: &str) -> bool {
+    let Some((name, ext)) = path.strip_prefix(dir).and_then(|s| s.rsplit_once('.')) else {
         return false;
     };
     matches!(ext, "js" | "ts")
@@ -506,8 +509,8 @@ pub(super) fn automatic(
     ignores: &[Value],
     mode: Mode,
 ) -> Result<bool> {
-    if matches!(mode, Mode::Trial(..)) {
-        return typed::verify(g, used, findings);
+    if let Mode::Trial(file, _) = mode {
+        return typed::verify(g, used, findings, &file);
     }
     if let Mode::Verify(expected) = mode {
         if expected != findings {
