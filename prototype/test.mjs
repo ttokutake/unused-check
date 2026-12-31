@@ -1496,3 +1496,69 @@ test("Vite の開発サーバー・出力フックと入力変換を区別する
     unchanged();
   }
 });
+
+const helperPath="server/check.ts";
+const helperApp={
+  ...reactApp,
+  "package.json":JSON.stringify({...reactManifest,
+    scripts:{...reactManifest.scripts,test:"vitest run server"},
+    devDependencies:{...reactManifest.devDependencies,vitest:"1.0.0"}}),
+  "tsconfig.json":JSON.stringify({...JSON.parse(reactApp["tsconfig.json"]),include:["src","server","*.config.ts"]}),
+  "vite.config.ts":[
+    'import { defineConfig } from "vite";',
+    'import react from "@vitejs/plugin-react";',
+    'import { serve } from "./server/check.ts";',
+    'const handle = () => serve("fixture");',
+    'const api = {name:"api",configureServer(server){server.middlewares.use(handle);},configurePreviewServer(server){server.middlewares.use(handle);}};',
+    'export default defineConfig({plugins:[react(),api]});'
+  ].join("\n"),
+  "src/state.ts":reactApp["src/state.ts"].slice(7),
+  [helperPath]:[
+    '// 合成入力だけを扱う',
+    'export function valid(value: string) { return value.length > 0; }',
+    'export async function serve(value: string) { return valid(value); }'
+  ].join("\r\n"),
+  "server/check.test.ts":'import { test } from "vitest"; import { serve } from "./check"; test("example",()=>serve("ok"));'
+};
+
+test("設定とテストが使う関数を残し、内部で直接呼ぶ補助関数だけ非公開にする",t=>{
+  const {inspect,unchanged,cwd,git}=committed(t,helperApp,false);
+  const original=helperApp[helperPath];
+  assert.equal(inspect(1,"--ci").findings[0].detail,"valid");
+  const plan=inspect(0,"--preview");
+  unchanged();
+  assert.equal(plan.changes.length,1);
+  assert.deepEqual(plan.changes[0].edits,[{name:"valid",line:2,byte:Buffer.byteLength(original.split("export")[0]),remove:"export "}]);
+  assert.deepEqual(plan.changes[0].localUseLines,[3]);
+  assert.deepEqual(inspect(0,"--autofix"),{...plan,applied:true});
+  assert.equal(readFileSync(join(cwd,helperPath),"utf8"),original.replace("export function","function"));
+  assert.equal(git("diff","--name-only").trim(),helperPath);
+  assert.deepEqual(inspect(0,"--ci").findings,[]);
+  assert.deepEqual(inspect(0,"--autofix").changes,[]);
+});
+
+test("同名の束縛・間接利用・外部公開・不明な入口を持つサーバー関数は変更しない",t=>{
+  const file=helperApp[helperPath],config=helperApp["vite.config.ts"],unit=helperApp["server/check.test.ts"];
+  for(const change of [
+    {[helperPath]:file.replace("return valid","{ const valid = () => false; valid(); } return valid")},
+    {[helperPath]:file.replace("return valid","const callback=valid; return callback")},
+    {[helperPath]:file.replace("export async","async")},
+    {[helperPath]:file+"\nexport default serve;"},
+    {"src/start.tsx":reactApp["src/start.tsx"]+"import(name);"},
+    {"src/start.tsx":reactApp["src/start.tsx"]+'export * from "../server/check";'},
+    {"server/check.test.ts":unit+'import * as api from "./check"; console.log(api);'},
+    {"server/check.test.ts":unit.replace("serve(\"ok\")","true")},
+    {"vite.config.ts":config.replace("configureServer","transform")},
+    {"vite.config.ts":config.replace("react(),api","react()")},
+    {"tsconfig.json":reactApp["tsconfig.json"]},
+    {"package.json":JSON.stringify({...JSON.parse(helperApp["package.json"]),exports:"./server/check.ts"})},
+    {".unused-check-ignore":helperPath+" # 外部ツールが参照"},
+    {[helperPath]:"// unused-check:ignore-file 外部利用\n"+file}
+  ]){
+    const {run,unchanged}=committed(t,{...helperApp,...change},false);
+    const result=run("--autofix");
+    if(result.status===0)assert.deepEqual(JSON.parse(result.stdout).changes,[]);
+    else assert.equal(result.status,2,result.stderr);
+    unchanged();
+  }
+});

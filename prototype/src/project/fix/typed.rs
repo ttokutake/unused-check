@@ -1,4 +1,5 @@
-// 非公開 React アプリ専用。実行時の値、ファイル削除、従来の修正経路には適用しない。
+// 非公開 React アプリ専用。型別名と開発サーバーの補助関数以外には適用しない。
+mod server;
 use super::*;
 
 pub(super) fn profile(files: &HashSet<String>) -> bool {
@@ -45,7 +46,7 @@ pub(super) fn inputs(files: &HashSet<String>) -> Result<()> {
     Ok(())
 }
 
-fn settings(g: &Graph) -> Result<()> {
+fn settings(g: &Graph, helper: bool) -> Result<()> {
     let pkg = g.manifests.get("package.json").ok_or("missing package")?;
     let scripts = &pkg["scripts"];
     // 認識できるコマンドと、定義済みスクリプトの連結だけを許可する。
@@ -132,6 +133,15 @@ fn settings(g: &Graph) -> Result<()> {
     }
     let ts: Value = serde_json::from_str(&read("tsconfig.json")?)?;
     let o = &ts["compilerOptions"];
+    if helper
+        && !ts["include"].as_array().is_some_and(|a| {
+            ["server", "*.config.ts"]
+                .iter()
+                .all(|s| a.contains(&json!(s)))
+        })
+    {
+        return Err("server outside typecheck".into());
+    }
     if !ts.as_object().is_some_and(|m| m.len() == 2)
         || !ts["include"].as_array().is_some_and(|a| {
             a.contains(&json!("src"))
@@ -275,7 +285,7 @@ fn output_only(
     emitted
 }
 
-fn config(g: &Graph) -> Result<()> {
+fn config(g: &Graph, helper: Option<(&str, &str)>) -> Result<()> {
     use oxc_ast::ast::{ArrayExpressionElement, ExportDefaultDeclarationKind};
     let text = read("vite.config.ts")?;
     let alloc = Allocator::default();
@@ -285,6 +295,15 @@ fn config(g: &Graph) -> Result<()> {
         .build(&parsed.program);
     let sem = &built.semantic;
     let mut servers = BTreeSet::new();
+    if let Some((target, entry)) = helper {
+        servers.insert(server::middleware(
+            &parsed.program,
+            sem,
+            &text,
+            target,
+            entry,
+        )?);
+    }
     let mut react = false;
     let mut define = false;
     for stmt in &parsed.program.body {
@@ -298,13 +317,18 @@ fn config(g: &Graph) -> Result<()> {
                     {
                         define = true
                     }
-                    "node:crypto" | "node:fs" => (),
+                    "node:crypto" | "node:fs" if helper.is_none() => (),
+                    "node:stream" if helper.is_some() => (),
+                    "vite" if helper.is_some() && d.import_kind.is_type() => (),
                     path if path.starts_with("./server/")
                         && path.ends_with(".ts")
                         && g.files.contains(&path[2..]) =>
                     {
                         let name = capture(raw, r"^import \{ (\w+) \} from ")
                             .ok_or("unknown plugin binding")?;
+                        if helper.is_some() {
+                            continue;
+                        }
                         if !server_plugin(&read(&path[2..])?, name) {
                             return Err("unknown server plugin".into());
                         }
@@ -313,6 +337,8 @@ fn config(g: &Graph) -> Result<()> {
                     _ => return Err("unknown config import".into()),
                 }
             }
+            Statement::FunctionDeclaration(_) | Statement::VariableDeclaration(_)
+                if helper.is_some() => {}
             Statement::ExportDefaultDeclaration(d) => {
                 let ExportDefaultDeclarationKind::CallExpression(c) = &d.declaration else {
                     return Err("unsupported Vite config".into());
@@ -326,11 +352,27 @@ fn config(g: &Graph) -> Result<()> {
                     || stmt.span().end as usize != text.trim_end().len()
                     || c.callee.span().source_text(&text) != "defineConfig"
                     || c.arguments.len() != 1
-                    || !keys(obj, &["plugins", "test"])
+                    || !keys(
+                        obj,
+                        if helper.is_some() {
+                            &["plugins", "test", "server", "preview"]
+                        } else {
+                            &["plugins", "test"]
+                        },
+                    )
                 {
                     return Err("unsupported Vite settings".into());
                 }
                 let value = c.arguments[0].as_expression().unwrap();
+                for key in ["server", "preview"] {
+                    if let Some(options) = crate::modules::field(value, key)
+                        && (!matches!(options,Expression::ObjectExpression(o) if keys(o,&["host","cors"]))
+                            || !matches!(crate::modules::field(options,"host"),Some(Expression::StringLiteral(s)) if s.value=="127.0.0.1")
+                            || !matches!(crate::modules::field(options,"cors"),Some(Expression::BooleanLiteral(b)) if !b.value))
+                    {
+                        return Err("unknown server settings".into());
+                    }
+                }
                 if let Some(test) = crate::modules::field(value, "test")
                     && (!matches!(test,Expression::ObjectExpression(t) if keys(t,&["coverage"]))
                         || !matches!(crate::modules::field(test,"coverage"),Some(Expression::ObjectExpression(cov)) if keys(cov,&["include","exclude","reporter","thresholds"])))
@@ -352,7 +394,8 @@ fn config(g: &Graph) -> Result<()> {
                         continue;
                     }
                     // 出力段階だけのフック。入力変換・解決・設定の差し替えは拒否する。
-                    if let ArrayExpressionElement::ObjectExpression(o) = item
+                    if helper.is_none()
+                        && let ArrayExpressionElement::ObjectExpression(o) = item
                         && keys(o, &["name", "apply", "enforce", "generateBundle"])
                         && o.properties.len() == 4
                         && output_only(o, sem, &text)
@@ -385,7 +428,7 @@ fn reachable(g: &Graph, target: &str) -> Result<()> {
         r#"<script type="module" src="/(src/[\w-]+\.tsx)"></script>"#,
     )
     .ok_or("missing TSX entry")?;
-    if !Regex::new(r#"(?ix)\A(?:\s|<!doctype\s+html>|<html(?:\s+lang="[a-z-]+")?>|</?(?:head|body)>|<meta\s+(?:charset="utf-8"|name="(?:viewport|theme-color)"\s+content="[^"<>]+")\s*/?>|<title>[^<]*</title>|<div\s+id="root"></div>)*<script\s+type="module"\s+src="/src/[a-z0-9_-]+\.tsx"></script>(?:\s|</(?:body|html)>)*\z"#)?.is_match(&html)
+    if !Regex::new(r#"(?ix)\A(?:\s|<!doctype\s+html>|<html(?:\s+lang="[a-z-]+")?>|</?(?:head|body)>|<meta\s+(?:charset="utf-8"|http-equiv="Content-Security-Policy"\s+content="img-src\s+'self'\s+https:"|name="(?:viewport|theme-color)"\s+content="[^"<>]+")\s*/?>|<title>[^<]*</title>|<div\s+id="root"></div>)*<script\s+type="module"\s+src="/src/[a-z0-9_-]+\.tsx"></script>(?:\s|</(?:body|html)>)*\z"#)?.is_match(&html)
         || !g
             .edges
             .contains(&("index.html".into(), entry.into(), "HTML".into()))
@@ -414,6 +457,10 @@ fn reachable(g: &Graph, target: &str) -> Result<()> {
             && crate::modules::imported(sem, &root.callee, "react-dom/client", "createRoot")
     }) {
         return Err("missing React mount".into());
+    }
+    // サーバー側の到達性は HTML の import とは別に、設定と単体テストから確認する。
+    if target.starts_with("server/") {
+        return Ok(());
     }
     let mut seen = BTreeSet::from([entry]);
     loop {
@@ -478,7 +525,7 @@ fn bindings(text: &str, name: &str) -> Result<usize> {
     Ok(refs)
 }
 
-fn complete(g: &Graph, used: &BTreeSet<&String>) -> Result<()> {
+fn complete(g: &Graph, used: &BTreeSet<&String>, server: bool) -> Result<()> {
     if used.len() != g.files.len()
         || !g.diagnostics.is_empty()
         || !g.ignored.is_empty()
@@ -489,11 +536,21 @@ fn complete(g: &Graph, used: &BTreeSet<&String>) -> Result<()> {
     {
         return Err("incomplete or excluded inputs".into());
     }
-    // URL と画像の実行時参照は型を消費しない。テストからの読み出しは dist のみ。
+    // URL・画像と通常の外部リンクはモジュールの import と分ける。テストの読み出しは dist のみ。
     let output_read = Regex::new(r"readFileSync\(`dist/\$\{[a-zA-Z_]\w*\}`\)")?;
     for (file, line, kind) in &g.warnings {
         match kind.as_str() {
             "dynamic URL" | "dynamic JSX src" => (),
+            "dynamic JSX href"
+                if server
+                    && file.starts_with("src/")
+                    && read(file)?
+                        .lines()
+                        .nth(line.saturating_sub(1))
+                        .is_some_and(|s| {
+                            s.trim_start().starts_with("<a href={")
+                                && s.contains("rel=\"noreferrer\"")
+                        }) => {}
             "dynamic readFileSync"
                 if file.starts_with("e2e/")
                     && read(file)?
@@ -508,10 +565,15 @@ fn complete(g: &Graph, used: &BTreeSet<&String>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn verify(g: &Graph, used: &BTreeSet<&String>, findings: &[Value]) -> Result<bool> {
-    complete(g, used)?;
+pub(super) fn verify(
+    g: &Graph,
+    used: &BTreeSet<&String>,
+    findings: &[Value],
+    file: &str,
+) -> Result<bool> {
+    complete(g, used, file.starts_with("server/"))?;
     if !findings.is_empty() {
-        return Err("unexpected findings after type edit".into());
+        return Err("unexpected findings after declaration edit".into());
     }
     Ok(false)
 }
@@ -529,29 +591,44 @@ pub(super) fn run(
         return Ok(false);
     }
     let [item] = findings else {
-        return Err("requires exactly one type candidate".into());
+        return Err("requires exactly one candidate".into());
     };
-    if item["category"] != "types" || item["usedLocally"] != true || !ignores.is_empty() {
-        return Err("requires a single unignored local type".into());
+    let helper = item["category"] == "exports";
+    if (!helper && item["category"] != "types")
+        || item["usedLocally"] != true
+        || !ignores.is_empty()
+    {
+        return Err("requires a single unignored local declaration".into());
     }
     let target = item["file"].as_str().ok_or("missing file")?;
-    let name = item["detail"].as_str().ok_or("missing type")?;
+    let name = item["detail"].as_str().ok_or("missing declaration")?;
     if g.hints.iter().any(|h| h.matches(target))
         || g.files.contains(&format!("{target}x"))
-        || !source(target)
+        || !flat_source(target, if helper { "server/" } else { "src/" })
         || !target.ends_with(".ts")
         || !g.files.contains(target)
     {
-        return Err("unsupported type location".into());
+        return Err("unsupported declaration location".into());
     }
-    complete(g, used)?;
-    settings(g)?;
-    config(g)?;
+    complete(g, used, helper)?;
+    settings(g, helper)?;
+    let entry = if helper {
+        Some(server::entry(g, target)?)
+    } else {
+        None
+    };
+    config(g, entry.as_deref().map(|id| (target, id)))?;
     reachable(g, target)?;
+    let unknown = Regex::new(
+        r"\b(?:eval|require|createRequire|Function)\b|\bmodule\s*\.\s*exports|import\s*\.\s*meta\s*(?:\[|\.\s*(?:glob|resolve))",
+    )?;
     let indirect = Regex::new(r"\bdeclare\s+module|import\.meta\.glob")?;
     for f in &g.files {
         let text = read(f)?;
         if script(f) {
+            if helper && unknown.is_match(&text) {
+                return Err("unknown server consumer".into());
+            }
             let alloc = Allocator::default();
             let parsed = Parser::new(&alloc, &text, SourceType::from_path(f)?).parse();
             for stmt in &parsed.program.body {
@@ -576,43 +653,59 @@ pub(super) fn run(
             }
         }
         if (f != target && text.contains(name)) || (script(f) && indirect.is_match(&text)) {
-            return Err("possible external type consumer".into());
+            return Err("possible external consumer".into());
         }
     }
     let before = read(target)?;
-    if capture(
-        &before,
-        r"^export type ([a-zA-Z_]\w*) = \{(?:\s*\w+: (?:number|boolean|string);?)+\s*\};",
-    ) != Some(name)
-        || [
-            "import",
-            "declare",
-            "export default",
-            "export {",
-            "generated",
-            "@",
-        ]
-        .iter()
-        .any(|s| before.contains(s))
-    {
-        return Err("unsupported type declaration".into());
-    }
-    let after = &before["export".len()..];
-    if bindings(&before, name)? != bindings(after, name)? {
-        return Err("type references changed".into());
-    }
+    let (after, byte, remove, reason) = if let Some(entry) = entry {
+        let (after, start) = server::edit(&before, name, &entry)?;
+        (
+            after,
+            start,
+            "export ",
+            "private Vite middleware and test import the retained function, helper only called locally",
+        )
+    } else {
+        if capture(
+            &before,
+            r"^export type ([a-zA-Z_]\w*) = \{(?:\s*\w+: (?:number|boolean|string);?)+\s*\};",
+        ) != Some(name)
+            || [
+                "import",
+                "declare",
+                "export default",
+                "export {",
+                "generated",
+                "@",
+            ]
+            .iter()
+            .any(|s| before.contains(s))
+        {
+            return Err("unsupported type declaration".into());
+        }
+        let after = &before["export".len()..];
+        if bindings(&before, name)? != bindings(after, name)? {
+            return Err("type references changed".into());
+        }
+        (
+            after.to_owned(),
+            0,
+            "export",
+            "private React entry, type-only local references, retained runtime export",
+        )
+    };
     super::super::analyze(
         g.files.clone(),
         &["--ci".into()],
-        Some(Mode::Trial(target.into(), after.into())),
+        Some(Mode::Trial(target.into(), after.clone())),
     )?;
     if apply {
         if !clean(&g.files)? || read(target)? != before {
             return Err("inputs changed".into());
         }
-        replace(target, &before, after)?;
+        replace(target, &before, &after)?;
         if read(target)? != after {
-            return Err("unexpected written type".into());
+            return Err("unexpected written declaration".into());
         }
         super::super::analyze(
             g.files.clone(),
@@ -622,7 +715,7 @@ pub(super) fn run(
     }
     println!(
         "{}",
-        json!({"applied":apply,"changes":[{"file":target,"action":"remove-export","reason":"private React entry, type-only local references, retained runtime export","edits":[{"name":name,"line":1,"byte":0,"remove":"export"}],"localUseLines":item["localUseLines"]}]})
+        json!({"applied":apply,"changes":[{"file":target,"action":"remove-export","reason":reason,"edits":[{"name":name,"line":item["line"],"byte":byte,"remove":remove}],"localUseLines":item["localUseLines"]}]})
     );
     Ok(false)
 }
