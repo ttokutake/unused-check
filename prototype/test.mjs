@@ -1345,3 +1345,76 @@ test("未生成の Git 除外パスへの import だけでは CI を止めない
   assert.equal(r.errors,0);
   assert.deepEqual(r.gitIgnoredImports,[{file:"server/worker.ts",specifier:"../.worker/assets"}]);
 });
+
+const vitePackage={private:true,type:"module",scripts:{build:"vite build"},devDependencies:{vite:"^8"}};
+const viteFiles={
+  "package.json":JSON.stringify(vitePackage),
+  "pnpm-lock.yaml":"lockfileVersion: '9.0'",
+  "index.html":'<script type="module" src="/src/main.ts"></script>',
+  "src/main.ts":'import {type Library, live} from "./lib.ts";type View=Library;const value=live;',
+  "src/lib.ts":[
+    "export type Progress = { offset: number; complete: boolean };",
+    "export type Library = { selected: string; items: Record<string, Progress>; };",
+    "export const live=1;"
+  ].join("\n"),
+  "src/old.ts":"export const old=1;"
+};
+
+test("非公開 Vite で内部の辞書に使う型だけを非公開にし、孤立ファイルは消さない",t=>{
+  const {cwd,inspect,unchanged,git}=committed(t,viteFiles);
+  const checkTypes=()=>execFileSync(process.execPath,[join(here,"../node_modules/typescript/bin/tsc"),
+    "--noEmit","--strict","--skipLibCheck","--module","esnext","--moduleResolution","bundler",
+    "--allowImportingTsExtensions","src/main.ts"],{cwd});
+  const before=inspect(1,"--ci");
+  assert.ok(before.findings.some(v=>v.detail==="Progress" && v.usedLocally));
+  checkTypes();
+  const preview=inspect(0,"--preview");
+  unchanged();
+  assert.deepEqual(preview.changes,[{file:"src/lib.ts",action:"remove-export",
+    edits:[{name:"Progress",line:1,byte:0,remove:"export"}]}]);
+  assert.deepEqual(inspect(0,"--autofix"),{...preview,applied:true});
+  assert.equal(readFileSync(join(cwd,"src/lib.ts"),"utf8"),viteFiles["src/lib.ts"].slice(6));
+  assert.equal(git("diff","--name-only").trim(),"src/lib.ts");
+  assert.deepEqual(inspect(1,"--ci").findings,before.findings.filter(v=>v.detail!=="Progress"));
+  checkTypes();
+  assert.deepEqual(inspect(0,"--autofix").changes,[]);
+});
+
+test("Vite の公開 API・最後のモジュール識別子・未確定の利用先・除外は変更しない",t=>{
+  for(const change of [
+    {"package.json":JSON.stringify({...vitePackage,private:false})},
+    {"package.json":JSON.stringify({...vitePackage,exports:"./src/lib.ts"})},
+    {"vite.config.ts":"export default {plugins:[custom()]};"},
+    {"src/main.ts":'import "./lib.ts";',"src/lib.ts":"export type Only=string;type Use=Only;"},
+    {"src/main.ts":viteFiles["src/main.ts"]+"import(path);"},
+    {"src/main.ts":viteFiles["src/main.ts"]+'export {type Progress} from "./lib.ts";'},
+    {"src/main.ts":viteFiles["src/main.ts"]+'import type {Progress} from "./lib.ts";type Use=Progress;'},
+    {"src/main.ts":viteFiles["src/main.ts"]+"export type Entry=number;type Use=Entry;",
+     "src/lib.ts":viteFiles["src/lib.ts"].slice(6)},
+    {".unused-check-ignore":"types=Progress src/lib.ts # shared contract"},
+    {"src/lib.ts":"// unused-check:ignore-file shared contract\n"+viteFiles["src/lib.ts"]}
+  ]){
+    const {run,unchanged}=committed(t,{...viteFiles,...change});
+    const r=run("--autofix");
+    assert.ok(r.status===2 || (r.status===0 && !JSON.parse(r.stdout).applied),r.stdout);
+    unchanged();
+  }
+});
+
+test("内部で使われる応答・判定・検証・実行環境の関数は Vite の型修正から除く",t=>{
+  for(const [name,code] of [
+    ["respond","export function respond(data: string){return new Response(data)} export function live(){return respond('ok')}"],
+    ["denied","export function denied(host:string){return host.endsWith('.invalid')} export function live(xs:string[]){return xs.some(x=>denied(x))}"],
+    ["validShape","export function validShape(obj,allowed){return Object.keys(obj).every(k=>allowed.has(k))} export function live(a,b){return validShape(a,b)&&a.ready}"],
+    ["settings","export function settings(env){return {active:env.MODE==='on'}} export function live(env){settings(env);return settings(env).active}"]
+  ]){
+    const js=name==="validShape" || name==="settings";
+    const file=js?"src/tool.mjs":"src/lib.ts";
+    const entry=js?'import {live} from "./tool.mjs";':'import {live} from "./lib.ts";';
+    const {inspect,run,unchanged}=committed(t,{...viteFiles,"src/main.ts":entry+"const call=live;",[file]:code});
+    assert.ok(inspect(1,"--ci").findings.some(v=>v.file===file && v.detail===name && v.usedLocally));
+    if(js)assert.equal(run("--autofix").status,2);
+    else assert.deepEqual(inspect(0,"--autofix").changes,[]);
+    unchanged();
+  }
+});

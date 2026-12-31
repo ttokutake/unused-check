@@ -50,7 +50,7 @@ pub(crate) fn simple(sem: &oxc_semantic::Semantic, text: &str) -> bool {
     })
 }
 
-fn manifest(pkg: &Value) -> bool {
+pub(in crate::project) fn manifest(pkg: &Value) -> bool {
     let Some(fields) = pkg.as_object() else {
         return false;
     };
@@ -98,7 +98,7 @@ fn manifest(pkg: &Value) -> bool {
         })
 }
 
-fn entry(g: &Graph) -> Option<String> {
+pub(in crate::project) fn entry(g: &Graph) -> Option<String> {
     static HTML: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?ix)\A(?:\s|<!doctype\s+html>|</?(?:html|head|body)>|<meta\s+charset="utf-8"\s*/?>|<title>[^<]*</title>|<div\s+id="root"></div>)*<script\s+type="module"\s+src="\.?/(src/[a-z0-9_/-]+\.[jt]sx?)">\s*</script>(?:\s|</(?:body|html)>)*\z"#).unwrap()
     });
