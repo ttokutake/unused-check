@@ -10,6 +10,7 @@ import picomatch from "picomatch";
 import {viteConfig,aliasTarget,viteBuild,browserFallbacks} from "./vite.mjs";
 import {workerBindings} from "./miniflare.mjs";
 import {shellCommands} from "./shell.mjs";
+import {runtimeReads} from "./runtime-reads.mjs";
 import {finiteReads} from "./finite-reads.mjs";
 import {staticPaths} from "./static-paths.mjs";
 import {createProjectModel} from "./project-model.mjs";
@@ -50,6 +51,7 @@ export function analyze(root, {
   const build=viteBuild(pkgData,vite);
   const hasVite=vite.file || build || pkgData?.devDependencies?.vite || pkgData?.dependencies?.vite;
   const pages=new Map();
+  const runtime=runtimeReads();
   const resolvedReads=[], optionalReads=[], runtimeBindings=[], runtimeUrls=[];
   const localModules=Object.create(null);
   function localImport(from,specifier,why) {
@@ -232,6 +234,8 @@ export function analyze(root, {
         const path=read && first ? paths.path(first) : undefined;
         const location=()=>({file:from,line:sf.getLineAndCharacterOfPosition(n.getStart(sf)).line+1,
           expression:first.getText(sf).slice(0,120)});
+        if(first && ["writeFileSync","appendFileSync","writeFile","appendFile"].includes(name))
+          runtime.record(n,paths,from,lineOf);
         if(name==="writeFileSync" && val && args.length>=2){
           const d=paths.declaration(n.expression);
           if(d && ts.isImportSpecifier(d) && !d.propertyName &&
@@ -275,6 +279,7 @@ export function analyze(root, {
             }
             const sourceNode=paths.unwrap(first);
             if(sourceNode && sourceNode!==first)detail.initializer=sourceNode.getText(sf).slice(0,120);
+            if(read)runtime.record(n,paths,from,lineOf,detail);
             if(read && build && ts.isIdentifier(n.expression)){
               const binding=paths.declaration(n.expression);
               const source=binding && ts.findAncestor(binding,ts.isImportDeclaration);
@@ -475,6 +480,7 @@ export function analyze(root, {
   const used=new Map([...roots].map(([f,why])=>[f,[{file:f,why}]]));
   const queue=[...roots.keys()];
   for(let i=0;i<queue.length;i++){const from=queue[i];for(const [to,why] of edges.get(from)??[]){if(!used.has(to)){used.set(to,[...used.get(from),{file:to,why}]);queue.push(to);}}}
+  runtime.connect(used);
   const suppressedUnknown=unknown.filter(u=>ignored.has(u.file));
   const reachableUnknown=unknown.filter(u=>!ignored.has(u.file)&&(used.has(u.file)||!files.has(u.file)));
   for(const file of ignored.keys())pages.delete(file);
