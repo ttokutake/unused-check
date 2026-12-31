@@ -1,3 +1,4 @@
+mod workspace;
 use super::{EXT, tracked::Resolver};
 use oxc_allocator::Allocator;
 use oxc_ast::{
@@ -17,6 +18,12 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+fn is_vite(f: &str) -> bool {
+    f.rsplit('/').next().is_some_and(|base| {
+        base.strip_prefix("vite.config")
+            .is_some_and(|ext| EXT.contains(&ext))
+    })
+}
 fn script(f: &str) -> bool {
     EXT.iter().any(|ext| f.ends_with(ext))
 }
@@ -53,6 +60,7 @@ struct Graph {
     cloudflare: bool,
     modules: BTreeMap<String, super::modules::Facts>,
     packages: BTreeMap<String, String>,
+    aliases: BTreeMap<String, Vec<(String, String)>>,
     subpaths: BTreeSet<(String, String)>,
     catalogs: Value,
     files: HashSet<String>,
@@ -63,7 +71,7 @@ struct Graph {
     edges: BTreeSet<(String, String, String)>,
     imports: BTreeSet<(String, String)>,
     missing: BTreeSet<(String, String)>,
-    manifest: Value,
+    manifests: BTreeMap<String, Value>,
     warnings: Vec<(String, usize, String)>,
     ignored: BTreeSet<String>,
     diagnostics: Vec<String>,
@@ -105,217 +113,6 @@ impl Graph {
         } else {
             false
         }
-    }
-    fn command_tools(&mut self, file: &str, command: &str) {
-        let command = command
-            .trim()
-            .trim_start_matches("run: ")
-            .trim_start_matches("pnpm exec ");
-        let Some(tool) = command.split_whitespace().next() else {
-            return;
-        };
-        let package = match tool {
-            "tsc" | "tsserver" => "typescript",
-            "quint" => "@informalsystems/quint",
-            "biome" => "@biomejs/biome",
-            "playwright" => "@playwright/test",
-            "knip" | "vite" | "vitest" | "tsx" | "wrangler" => tool,
-            _ => return,
-        };
-        self.evidence
-            .insert((file.into(), package.into(), "script command"));
-        if tool == "vitest"
-            && command
-                .split_whitespace()
-                .any(|w| w == "--coverage" || w == "--coverage.enabled=true")
-        {
-            self.evidence
-                .insert((file.into(), "@vitest/coverage-v8".into(), "Vitest coverage"));
-        }
-    }
-    fn static_imports(&self, used: &BTreeSet<&String>) -> Value {
-        let referenced: BTreeSet<_> = self
-            .imports
-            .iter()
-            .filter(|(file, _)| used.contains(file))
-            .map(|(_, name)| name)
-            .collect();
-        let mut declared = BTreeSet::new();
-        let mut groups = BTreeMap::new();
-        for group in [
-            "dependencies",
-            "devDependencies",
-            "optionalDependencies",
-            "peerDependencies",
-        ] {
-            let names: BTreeSet<_> = self.manifest[group]
-                .as_object()
-                .into_iter()
-                .flat_map(|o| o.keys())
-                .collect();
-            declared.extend(names.iter().copied());
-            groups.insert(
-                group,
-                names.difference(&referenced).copied().collect::<Vec<_>>(),
-            );
-        }
-        let optional: Vec<_> = referenced
-            .iter()
-            .filter(|name| {
-                self.manifest["peerDependencies"]
-                    .get(name.as_str())
-                    .is_some()
-                    && self.manifest["peerDependenciesMeta"][name.as_str()]["optional"] == true
-            })
-            .collect();
-        let missing: Vec<_> = self
-            .missing
-            .iter()
-            .filter(|(file, _)| used.contains(file))
-            .collect();
-        let subpaths: Vec<_> = self.manifest["imports"]
-            .as_object()
-            .into_iter()
-            .flat_map(|o| o.iter())
-            .filter(|(key, val)| {
-                key.starts_with('#')
-                    && !key.contains('*')
-                    && val.as_str().is_some_and(local_path)
-                    && !self
-                        .subpaths
-                        .iter()
-                        .any(|(file, spec)| used.contains(file) && spec == *key)
-            })
-            .map(|(key, _)| key)
-            .collect();
-        let unlisted: Vec<_> = referenced.difference(&declared).collect();
-        let evidence: Vec<_> = self
-            .evidence
-            .iter()
-            .filter(|(file, name, _)| used.contains(file) && declared.contains(name))
-            .collect();
-        let mut candidates = groups.clone();
-        candidates.retain(|group, _| matches!(*group, "dependencies" | "devDependencies"));
-        for names in candidates.values_mut() {
-            names.retain(|name| !evidence.iter().any(|(_, pkg, _)| pkg == *name));
-        }
-        json!({"evidence":evidence,"unusedDependencyCandidates":candidates,"subpaths":subpaths,"withoutStaticImport":groups,"unlisted":unlisted,"optionalPeerDependencies":optional,"unresolved":missing})
-    }
-    fn workspace(&mut self) -> Result<()> {
-        let config = "pnpm-workspace.yaml";
-        let yaml = if self.files.contains(config) {
-            read(config)?
-        } else {
-            String::new()
-        };
-        let mut patterns: Vec<_> = self.manifest["workspaces"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(String::from)
-            .collect();
-        let mut catalogs = BTreeSet::new();
-        let mut section = "";
-        let mut namespace = "";
-        // Only block sequences and scalar entries. Do not infer missing names from unsupported YAML.
-        let mut complete = true;
-        for line in yaml.lines() {
-            let text = line.trim();
-            if text.is_empty() || text.starts_with('#') {
-                continue;
-            }
-            let indent = line.len() - line.trim_start().len();
-            if indent == 0 {
-                section = text.trim_end_matches(':');
-                namespace = "default";
-                if text.starts_with("catalog") && !text.ends_with(':') {
-                    complete = false
-                }
-                continue;
-            }
-            let clean = |v: &str| v.trim_matches(['\'', '"']).to_owned();
-            match section {
-                "packages" => {
-                    if let Some(pattern) = text.strip_prefix("- ") {
-                        patterns.push(clean(pattern))
-                    }
-                }
-                "catalogs" if indent == 2 && text.ends_with(':') => {
-                    namespace = text.trim_end_matches(':')
-                }
-                "catalog" | "catalogs" => {
-                    if let Some((name, ver)) = text.split_once(':')
-                        && !ver.trim().is_empty()
-                        && indent == if section == "catalog" { 2 } else { 4 }
-                    {
-                        catalogs.insert(format!("{namespace}/{}", clean(name)));
-                    } else {
-                        complete = false
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut manifests = vec![self.manifest.clone()];
-        let rules: Vec<_> = patterns
-            .iter()
-            .map(|pattern| glob_pattern(pattern.trim_start_matches('!')))
-            .collect::<Result<_>>()?;
-        for file in self
-            .files
-            .iter()
-            .filter(|f| f.ends_with("/package.json"))
-            .collect::<BTreeSet<_>>()
-        {
-            let dir = file.strip_suffix("/package.json").unwrap();
-            let mut selected = false;
-            for (p, rule) in patterns.iter().zip(&rules) {
-                if rule.is_match(dir) {
-                    selected = !p.starts_with('!')
-                }
-            }
-            if !selected {
-                continue;
-            }
-            self.roots.insert(file.clone(), "workspace manifest".into());
-            let pkg: Value = serde_json::from_str(&read(file)?)?;
-            let target = pkg["exports"]
-                .as_str()
-                .or_else(|| pkg["exports"]["."].as_str())
-                .or_else(|| pkg["main"].as_str());
-            if let Some(name) = pkg["name"].as_str()
-                && let Some(path) = target.filter(|p| local_path(p))
-                && let Some(dest) = self.resolver.resolve(file, path)
-                && self.packages.insert(name.into(), dest).is_some()
-            {
-                return Err(format!("ambiguous workspace package {name}").into());
-            }
-            manifests.push(pkg);
-        }
-        let mut refs = BTreeSet::new();
-        for manifest in manifests {
-            for group in [
-                "dependencies",
-                "devDependencies",
-                "peerDependencies",
-                "optionalDependencies",
-            ] {
-                for (name, v) in manifest[group].as_object().into_iter().flatten() {
-                    if let Some(ns) = v.as_str().and_then(|s| s.strip_prefix("catalog:")) {
-                        refs.insert(format!(
-                            "{}/{}",
-                            if ns.is_empty() { "default" } else { ns },
-                            name
-                        ));
-                    }
-                }
-            }
-        }
-        if complete {
-            self.catalogs = json!({"catalog":catalogs.difference(&refs).collect::<Vec<_>>(),"catalogReferences":refs.difference(&catalogs).collect::<Vec<_>>()});
-        }
-        Ok(())
     }
     fn commands(&mut self, actions: bool) -> Result<()> {
         for name in [
@@ -399,6 +196,11 @@ impl Graph {
                 let Ok(ts) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
+                if self.owner(&f).trim_end_matches("package.json")
+                    == f.trim_end_matches("tsconfig.json")
+                {
+                    self.ts_paths(&f, &ts["compilerOptions"]);
+                }
                 for name in ts["compilerOptions"]["types"]
                     .as_array()
                     .into_iter()
@@ -434,83 +236,6 @@ impl Graph {
     }
     fn entries(&mut self, cloudflare: bool) -> Result<()> {
         self.root("index.html", "HTML entry");
-        if self.files.contains("package.json") {
-            let pkg: Value = serde_json::from_str(&read("package.json")?)?;
-            self.manifest = pkg.clone();
-            for v in [&pkg["main"], &pkg["bin"]]
-                .into_iter()
-                .chain(pkg["bin"].as_object().into_iter().flat_map(|o| o.values()))
-            {
-                if let Some(f) = v.as_str() {
-                    self.root(f, "package.json main/bin")
-                }
-            }
-            for cmd in pkg["scripts"]
-                .as_object()
-                .into_iter()
-                .flat_map(|s| s.values())
-                .filter_map(Value::as_str)
-            {
-                for part in cmd.split("&&") {
-                    self.command_tools("package.json", part);
-                    let mut words = part.split_whitespace();
-                    match words.next() {
-                        Some("tsc") => {
-                            while let Some(flag) = words.next() {
-                                if matches!(flag, "-p" | "--project")
-                                    && let Some(dir) = words.next()
-                                {
-                                    let config = if dir.ends_with(".json") {
-                                        dir.to_string()
-                                    } else {
-                                        format!("{dir}/tsconfig.json")
-                                    };
-                                    self.connect(
-                                        "package.json",
-                                        "package.json",
-                                        &config,
-                                        "TypeScript project",
-                                    );
-                                }
-                            }
-                        }
-                        Some("quint") if words.next() == Some("run") => {
-                            if let Some(model) = words.next() {
-                                self.connect("package.json", "package.json", model, "Quint model");
-                            }
-                        }
-                        Some("node" | "tsx") => {
-                            if let Some(path) = words.find(|w| !w.starts_with('-'))
-                                && script(path)
-                            {
-                                self.root(path, "package.json script")
-                            }
-                        }
-                        Some("vitest") => {
-                            let paths: Vec<_> = words
-                                .take_while(|s| !s.starts_with('-'))
-                                .filter(|w| *w != "run")
-                                .collect();
-                            self.tests(&paths, "package.json vitest");
-                        }
-                        Some("playwright") if words.next() == Some("test") => {
-                            for f in ["playwright.config.ts", "playwright.config.js"] {
-                                if self.files.contains(f) {
-                                    self.root(f, "package.json playwright");
-                                    let config = read(f)?;
-                                    if let Some(dir) =
-                                        capture(&config, r#"\btestDir\s*:\s*["']([^"']+)["']"#)
-                                    {
-                                        self.tests(&[dir], "Playwright testDir")
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
         if cloudflare {
             for f in ["wrangler.jsonc", "wrangler.json"] {
                 if self.files.contains(f) {
@@ -577,18 +302,22 @@ impl Graph {
         }
         Ok(true)
     }
-    fn tests(&mut self, paths: &[&str], why: &str) {
+    fn tests(&mut self, manifest: &str, paths: &[&str], why: &str) {
         for f in &self.files {
             let stem = Path::new(f)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
-            if script(f)
+            if self.owner(f) == manifest
+                && script(f)
                 && (stem.ends_with(".test") || stem.ends_with(".spec"))
                 && (paths.is_empty()
                     || paths.iter().any(|d| {
                         let dir = d.trim_start_matches("./").trim_end_matches('/');
-                        f == dir || f.starts_with(&format!("{dir}/"))
+                        let relative = f
+                            .strip_prefix(manifest.trim_end_matches("package.json"))
+                            .unwrap_or(f);
+                        relative == dir || relative.starts_with(&format!("{dir}/"))
                     }))
             {
                 self.roots.insert(f.clone(), why.into());
@@ -680,56 +409,23 @@ impl Graph {
         }
         let record = parsed.module_record.ok_or("missing module record")?;
         let mut targets = BTreeMap::new();
-        for spec in record.requested_modules.keys().map(|s| s.as_str()) {
-            let target = if spec.starts_with('#') {
-                self.subpaths.insert((f.into(), spec.to_owned()));
-                self.manifest["imports"]
-                    .get(spec)
-                    .and_then(Value::as_str)
-                    .filter(|p| local_path(p))
-                    .and_then(|p| self.resolver.resolve("package.json", p))
-            } else if spec.starts_with(['.', '/']) {
-                let path = spec.split(['?', '#']).next().unwrap();
-                if let Some(relative) = path.strip_prefix('/') {
-                    self.public
-                        .as_ref()
-                        .map(|dir| format!("{dir}/{relative}"))
-                        .filter(|p| self.files.contains(p))
-                        .or_else(|| self.files.contains(relative).then(|| relative.to_owned()))
-                } else {
-                    self.resolver.resolve(f, path)
-                }
+        for (spec, requests) in &record.requested_modules {
+            let mode = if requests.iter().all(|r| r.is_type) {
+                "types"
             } else {
-                if !spec.contains(':') && !nodejs_built_in_modules::is_nodejs_builtin_module(spec) {
-                    let name = spec
-                        .split('/')
-                        .take(if spec.starts_with('@') { 2 } else { 1 })
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    self.evidence.insert((
-                        f.into(),
-                        format!("@types/{}", name.trim_start_matches('@').replace('/', "__")),
-                        "imported package",
-                    ));
-                    self.imports.insert((f.into(), name));
-                }
-                let Some(dest) = self.packages.get(spec) else {
-                    continue;
-                };
-                Some(dest.clone())
+                "import"
             };
-            if let Some(target) = target {
-                self.edges
-                    .insert((f.into(), target.clone(), format!("module {spec}")));
-                targets.insert(spec.to_string(), target);
-            } else {
-                self.missing.insert((f.into(), spec.to_string()));
+            if let Some(dest) = self.request(f, spec.as_str(), mode, "module") {
+                targets.insert(spec.to_string(), dest);
             }
         }
         let semantic = SemanticBuilder::new()
             .with_build_nodes(true)
             .build(&parsed.program)
             .semantic;
+        if is_vite(f) {
+            self.vite_aliases(f, &semantic);
+        }
         let mut facts = super::modules::Facts::collect(f, &record, &semantic, &targets);
         let constant = |id: &oxc_ast::ast::IdentifierReference| {
             let scope = semantic.scoping();
@@ -780,8 +476,8 @@ impl Graph {
                 }
                 AstKind::ImportExpression(i) => {
                     if let Expression::StringLiteral(l) = &i.source {
-                        if l.value.as_str().unwrap_or_default().starts_with(['.', '/']) {
-                            self.link(f, f, l.value.as_str().unwrap_or_default(), "import()")
+                        if let Some(spec) = l.value.as_str() {
+                            self.request(f, spec, "import", "import()");
                         }
                     } else {
                         if let Expression::Identifier(id) = &i.source
@@ -873,8 +569,8 @@ impl Graph {
                     };
                     if id.name == "require" && semantic.is_reference_to_global_variable(id) {
                         if let Some(Argument::StringLiteral(l)) = arg {
-                            if l.value.starts_with('.') {
-                                self.link(f, f, l.value.as_str().unwrap_or_default(), "require")
+                            if let Some(spec) = l.value.as_str() {
+                                self.request(f, spec, "require", "require");
                             }
                         } else {
                             warn(self, "require")
@@ -912,7 +608,7 @@ impl Graph {
                         )
                         && !["dependencies", "devDependencies", "optionalDependencies"]
                             .iter()
-                            .any(|group| self.manifest[group].get(name).is_some())
+                            .any(|group| self.manifests[self.owner(f)][group].get(name).is_some())
                     {
                         facts.binaries.insert(name.to_string());
                     }
@@ -1032,9 +728,10 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         cloudflare: !args.iter().any(|s| s == "--no-cloudflare"),
         modules: BTreeMap::new(),
         packages: BTreeMap::new(),
+        aliases: BTreeMap::new(),
         subpaths: BTreeSet::new(),
         catalogs: Value::Null,
-        resolver: Resolver::new(&files),
+        resolver: Resolver::new(&Default::default()),
         files,
         public: Some("public".into()),
         worker: None,
@@ -1042,13 +739,13 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         edges: BTreeSet::new(),
         imports: BTreeSet::new(),
         missing: BTreeSet::new(),
-        manifest: Value::Null,
+        manifests: BTreeMap::new(),
         warnings: Vec::new(),
         ignored: BTreeSet::new(),
         diagnostics: vec![],
     };
-    g.entries(!args.iter().any(|s| s == "--no-cloudflare"))?;
     g.workspace()?;
+    g.entries(g.cloudflare)?;
     g.commands(!args.iter().any(|s| s == "--no-actions"))?;
     if !args.iter().any(|s| s == "--no-cloudflare")
         && g.worker.is_some()
@@ -1060,7 +757,9 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
     }
     g.ignores()?;
     let mut candidates = BTreeSet::new();
-    for f in g.files.iter().cloned().collect::<BTreeSet<_>>() {
+    let mut paths: Vec<_> = g.files.iter().cloned().collect();
+    paths.sort_by(|a, b| is_vite(b).cmp(&is_vite(a)).then_with(|| a.cmp(b)));
+    for f in paths {
         let asset = f.ends_with(".css") || f.ends_with(".html") || f.ends_with(".webmanifest");
         if script(&f) {
             g.module(&f, &read(&f)?)?
@@ -1101,9 +800,10 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         .iter()
         .filter(|(f, _, _)| used.contains(f))
         .partition(|(f, _, _)| !g.ignored.contains(f));
+    let (root_imports, workspaces) = g.import_reports(&used);
     println!(
         "{}",
-        json!({"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":g.static_imports(&used),"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics})
+        json!({"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics})
     );
     Ok(!candidates.is_empty()
         || !g.diagnostics.is_empty()

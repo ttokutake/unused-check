@@ -7,3 +7,4 @@ prototype/src/tracked.rs
 prototype/src/project.rs
 prototype/src/finite.rs
 prototype/src/modules.rs
+prototype/src/project/workspace.rs

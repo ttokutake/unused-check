@@ -24,7 +24,7 @@ The test compares both implementations and a staged launcher on a cycle, a type 
 
 A temporary instrumented copy of the full JS CLI measured seven isolated checkouts on Linux x64. Median time through JSON formatting was 2,110 ms. Node startup and module loading accounted for 448 ms. Median phase times were 514 ms for the asset graph, 130 ms for imports, 231 ms for exports, 15 ms for dependency checks and 746 ms for semantic member checks. Medians are independent. Timers around explicit TypeScript calls measured 429 ms for source creation (125 calls, 62 distinct filename strings), 178 ms for program creation and 45 ms for resolution. Timed synchronous file reads and metadata calls totaled 40 ms. These nested timings overlap the phases and omit internal compiler calls. Absolute and relative spellings can identify the same file.
 
-The next JS control should reuse immutable parsed sources where safe and cache resolution by importer and compiler settings. Avoid sharing mutable bound nodes between incompatible programs. Extend the native resolver with pnpm workspace, Vite alias and TypeScript paths fixtures. TypeScript type-level behavior still needs an independent parity check.
+The next JS control should reuse immutable parsed sources where safe and cache resolution by importer and compiler settings. Avoid sharing mutable bound nodes between incompatible programs. TypeScript type-level behavior still needs an independent parity check.
 
 ## Measurement
 
@@ -60,7 +60,7 @@ Every Git-tracked path now enters the candidate set. Root metadata follows expli
 
 A single literal Vite glob supports relative or root paths and simple wildcards. Literal for-of tuples and object arrays passed to map are evaluated one row at a time. Conditions, concatenation and templates use Oxc symbol identities. The evaluator caps arrays at 128 rows, each expression at 64 steps and generated paths at 4096 bytes. A missing target or unknown row keeps the dynamic warning. A direct copy helper can provide edges while retaining a warning for other callers.
 
-Configuration and asset patterns are partial. Complex shell/YAML, Vitest excludes, conditional builds, HTML/CSS escapes, browser fallback icons, nested workspace resolution, globs, runtime origins and generator provenance still need work. A matched pattern may overstate reachability. Unsupported references can leave live files in the candidate list. The diagnostic comparisons below cover selected cases in each category.
+Configuration and asset patterns are partial. Complex shell/YAML, Vitest excludes, conditional builds, HTML/CSS escapes, browser fallback icons, nested build configurations, globs, runtime origins and generator provenance still need work. A matched pattern may overstate reachability. Unsupported references can leave live files in the candidate list. The diagnostic comparisons below cover selected cases in each category.
 
 ### Comparison with the full JS CLI
 
@@ -97,8 +97,8 @@ CI sets `UNUSED_CHECK_NATIVE_PARITY=1` after building the debug binary. Run `pnp
 | Fixture | Categories | Native evidence and limits |
 | --- | --- | --- |
 | Core, Vite/Playwright, SVG | files, exports | Reachability and named/default ESM exports. Complex aliases and implicit plugin consumers remain incomplete. |
-| Core and tooling | dependencies, devDependencies, binaries | Root manifest, imported packages, selected tool providers, TypeScript types and literal child process calls. Platform binaries vary. |
-| Catalog and peers | catalog, catalogReferences, optionalPeerDependencies, unlisted, unresolved | Simple block catalogs, imported optional peers and missing local requests. Complex YAML and per-workspace ownership remain incomplete. |
+| Core and tooling | dependencies, devDependencies, binaries | Root and selected workspace manifests, imported packages, selected tool providers, TypeScript types and literal child process calls. Platform binaries vary. |
+| Catalog and peers | catalog, catalogReferences, optionalPeerDependencies, unlisted, unresolved | Simple block catalogs, imported optional peers and missing local requests. Complex YAML remains incomplete. |
 | Package imports | subpaths | Exact relative package import targets. Wildcards and conditional maps need more work. |
 | Direct types and workspace imports | types, namespaceMembers, enumMembers | Oxc bindings, direct members and basic workspace entry resolution. Dynamic keys conservatively keep members. |
 | Whole namespace call arguments | nsExports, nsTypes | Separates opaque namespace consumers from ordinary export findings. Escapes through other data structures remain conservative. |
@@ -110,6 +110,14 @@ On the seven fixed baseline inputs, name and path sets agreed with the JS refere
 
 A focused Linux release check used 1,000 tracked TypeScript files. A package main reaches a chain of 999 files through side-effect imports. Each file exports one constant and the last file is isolated. After one warm-up per binary, seven alternating fresh-process runs measured median elapsed time and maximum RSS with the same parent as above. Project mode went from 27.26 ms and 6.27 MiB to 34.49 ms and 9.11 MiB including 998 new export findings. These timings characterize additional work on this input only.
 
+## Workspace controls in project mode
+
+The nearest selected manifest owns import, tool and type evidence. Read the root report in `staticImports` and member reports in `workspaceImports` keyed by manifest path. Selection accepts a workspaces array and simple pnpm block or inline package lists. Exclusions win. The script reader follows literal commands, quoted paths and exec wrappers. It stops at command substitution. It does not model shell expansion or changes of working directory.
+
+Oxc reads selected tracked manifests in their original key order. The conditional fixture checks import and require against Node self-resolution, with separate controls for a type import, wildcard, first matching default and explicit null block. This models import, require and types conditions. It does not infer custom or platform conditions, installed dependency trees or external redirects. Unused private subpath reporting covers exact local string targets only. The alias fixtures cover literal TypeScript paths with fallbacks and Vite object aliases using an imported path resolver. They do not cover inherited configs or arbitrary config functions.
+
+A Linux release control used 40 members and a root, each declaring the same dependency and a main file. Only the odd-numbered members import it. The previous probe at 59d9ed4 reported the root dependency only and left 40 entry files unused. The new probe found all 21 unused declarations with no false positives and reached every entry. After one warm-up per binary, seven alternating fresh processes per build measured median elapsed time of 7.65 and 8.29 ms respectively, with maximum RSS of 5.83 and 6.07 MiB. The builds perform different amounts of work.
+
 ## Security checks
 
 The crate forbids unsafe code in its own sources. CI runs locked builds, Clippy with warnings denied and integration tests. These do not audit dependencies. GitHub [supports Rust with CodeQL build mode none](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/manage-your-configuration/codeql-for-compiled-languages). Check for an actual Rust analysis job before counting that coverage. Preserve the Actions and JavaScript/TypeScript analyses.
@@ -118,8 +126,8 @@ The crate forbids unsafe code in its own sources. CI runs locked builds, Clippy 
 
 `stage.mjs` takes a native binary for the current host, an existing empty staging directory and a reviewed third-party notices file. It creates private CLI and platform package directories with exact matching optional dependency versions. Run `npm pack --ignore-scripts` in each directory, then `npm install --offline --ignore-scripts --no-audit --no-fund` with both local tarball paths in a clean consumer. The CLI resolves the platform package without a shell or install hook. Git and Node are required on the consumer host. Missing optional dependencies produce an error. There is no download or compile fallback.
 
-CI packs both private packages and installs their local tarballs offline on Windows and Linux with scripts disabled. Linux x64 glibc was also packed and installed locally with reviewed notices. The manifest design also targets Linux musl, macOS and Windows, each on x64 and arm64. The Linux launcher assumes musl when glibc is absent. Verify actual binaries, supported libc baselines, executable permissions and package-manager platform selection on every target before distribution. No registry publication or cross-target release automation is included.
+CI packs both private packages and installs their local tarballs offline with scripts disabled on Windows x64, Linux x64 and arm64, and macOS arm64. Linux x64 glibc was also packed and installed locally with reviewed notices. The manifest design also targets Linux musl, macOS and Windows, each on x64 and arm64. The Linux launcher assumes musl when glibc is absent. Verify actual binaries, supported libc baselines, executable permissions and package-manager platform selection on every target before distribution. No registry publication or cross-target release automation is included.
 
 The locked Cargo metadata for 136 third-party packages includes MIT, Apache-2.0, Unicode-3.0 and Zlib terms. One dual-licensed crate allows Apache-2.0 or GPL-2.0-only. Use the Apache option for redistribution. The local native tarball included upstream license texts and notices, using upstream MIT licenses at the corresponding Oxc, resolver and built-in modules revisions for crates missing a license file. Review target-specific notices, attribution and redistribution obligations before any release.
 
-Keep the full JS CLI and its 18-category comparison fixtures during migration. Next extend per-workspace dependency ownership, conditional exports and indirect member evidence. Keep GitHub Actions and Cloudflare independently switchable. Recheck multi-entry app parity, dynamic warnings, memory and end-to-end time before deciding on a production implementation.
+Keep the full JS CLI and its 18-category comparison fixtures during migration. Next extend indirect member evidence and custom package conditions. Keep GitHub Actions and Cloudflare independently switchable. Recheck multi-entry app parity, dynamic warnings, memory and end-to-end time before deciding on a production implementation.
