@@ -885,6 +885,7 @@ test("CI、動的参照、外部公開、生成物、ブラウザ資材、入力
     {"src/dead.ts":'import(name);'},
     {"src/old.ts":"// unused-check:ignore-file external tool\nexport const old=1;"},
     {"src/old.ts":"// generated\nexport const old=1;"},
+    {".unused-check-ignore":"exports=old src/old.ts # external tool"},
     {".unused-check-ignore":"src/old.ts"}, {"src/old.ts":"export const old=run();"}
   ]){
     const {run,unchanged}=committed(t,{...base,...change});

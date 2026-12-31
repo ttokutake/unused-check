@@ -453,6 +453,7 @@ pub(super) fn automatic(
     used: &BTreeSet<&String>,
     data: &Value,
     findings: &[Value],
+    ignores: &[Value],
     mode: Mode,
 ) -> Result<bool> {
     if let Mode::Verify(expected) = mode {
@@ -470,6 +471,11 @@ pub(super) fn automatic(
         return Err("incomplete autofix evidence".into());
     }
     let mut changes = vec![];
+    // ある診断を除外したファイルを別の診断経由で書き換えない。
+    let protected = ignores
+        .iter()
+        .map(|rule| glob_pattern(rule["target"].as_str().unwrap()))
+        .collect::<Result<Vec<_>>>()?;
     let mut updates = BTreeMap::new();
     let mut expected = findings.to_vec();
     let mut remaining = g.files.clone();
@@ -480,7 +486,7 @@ pub(super) fn automatic(
         .collect::<BTreeSet<_>>()
     {
         let text = read(file)?;
-        if g.roots.contains_key(file) {
+        if g.roots.contains_key(file) || protected.iter().any(|rule| rule.is_match(file)) {
             continue;
         }
         if let Some(row) = findings

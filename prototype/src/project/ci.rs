@@ -447,7 +447,7 @@ pub(super) fn report(
         }
     } else {
         if let Some(mode) = mode {
-            return fix::automatic(g, used, data, &findings, mode);
+            return fix::automatic(g, used, data, &findings, &ignores, mode);
         }
         let mut report = json!({"schemaVersion":2,"errors":errors,"findings":findings,"ignores":ignores,"possibleOutputs":data["possibleOutputs"]});
         let evidence:Vec<_>=g.references.iter().filter(|(file,..)|used.contains(file))
