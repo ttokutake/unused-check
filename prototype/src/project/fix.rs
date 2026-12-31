@@ -14,28 +14,51 @@ fn source(path: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
-fn scope(g: &Graph, target: Option<&str>) -> Result<()> {
+// Vite の入口は単一 HTML から確認する。ライブラリ設定・追加のツールは許可しない。
+fn vite_entry(g: &Graph) -> Result<String> {
     let pkg = &g.manifests["package.json"];
+    if !ci::vite::manifest(pkg)
+        || pkg.get("dependencies").is_some()
+        || !pkg["devDependencies"]
+            .as_object()
+            .is_some_and(|d| d.len() == 1 && d.contains_key("vite"))
+        || pkg["scripts"] != json!({"build":"vite build"})
+    {
+        return Err("unsupported Vite package".into());
+    }
+    ci::vite::entry(g)
+        .filter(|path| source(path) && path.ends_with(".ts"))
+        .ok_or_else(|| "unsupported Vite entry".into())
+}
+
+fn scope(g: &Graph, target: Option<&str>) -> Result<Option<String>> {
+    let pkg = &g.manifests["package.json"];
+    let vite = if target.is_none() && g.files.contains("index.html") {
+        Some(vite_entry(g)?)
+    } else {
+        None
+    };
+    let main = pkg["main"].as_str().is_some_and(|s| {
+        source(s.trim_start_matches("./")) && g.roots.contains_key(s.trim_start_matches("./"))
+    }) && pkg.as_object().is_some_and(|p| {
+        p.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "name" | "private" | "type" | "main" | "version" | "license" | "description"
+            )
+        })
+    });
     if target.is_some_and(|t| !source(t) || !g.files.contains(t) || g.roots.contains_key(t))
         || pkg["private"] != true
         || pkg["type"] != "module"
-        || !pkg["main"].as_str().is_some_and(|s| {
-            source(s.trim_start_matches("./")) && g.roots.contains_key(s.trim_start_matches("./"))
-        })
-        || !pkg.as_object().is_some_and(|p| {
-            p.keys().all(|k| {
-                matches!(
-                    k.as_str(),
-                    "name" | "private" | "type" | "main" | "version" | "license" | "description"
-                )
-            })
-        })
+        || (vite.is_none() && !main)
         || !g.warnings.is_empty()
         || !g.missing.is_empty()
         || !g.ignored.is_empty()
         || !g.imports.is_empty()
         || g.files.iter().any(|p| {
             !source(p)
+                && !(vite.is_some() && p == "index.html")
                 && !(target.is_none() && p == ".unused-check-ignore")
                 && !matches!(
                     p.as_str(),
@@ -69,7 +92,7 @@ fn scope(g: &Graph, target: Option<&str>) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(vite)
 }
 
 #[derive(Default)]
@@ -131,6 +154,15 @@ fn scan(
         | function[\x20\t]+([A-Za-z_]\w*)\s*\(\s*\)\s*\{\s*return[\x20\t]+(?:[A-Za-z_]\w*|[0-9]+);?\s*\}
         );?$").unwrap()
     });
+    // 辞書の値にローカル型を使う形だけ追加する。従来の main モードには広げない。
+    static DICTIONARY: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?x)^(?:export[\x20\t]+)?type[\x20\t]+([A-Za-z_]\w*)\s*=\s*
+              \{(?:\s*[A-Za-z_]\w*\s*:\s*
+               (?:[A-Za-z_]\w*|Record\s*<\s*string\s*,\s*[A-Za-z_]\w*\s*>)\s*;)+\s*\};?$",
+        )
+        .unwrap()
+    });
     for stmt in &parsed.program.body {
         if let Statement::ImportDeclaration(d) = stmt {
             if d.specifiers.iter().flatten().any(|x| {
@@ -147,7 +179,16 @@ fn scan(
         }
         let span = stmt.span();
         let raw = span.source_text(text);
-        let cap = SIMPLE.captures(raw).ok_or("unsupported declaration")?;
+        let cap = SIMPLE
+            .captures(raw)
+            .or_else(|| {
+                if g.files.contains("index.html") && file.ends_with(".ts") {
+                    DICTIONARY.captures(raw)
+                } else {
+                    None
+                }
+            })
+            .ok_or("unsupported declaration")?;
         let name = cap.iter().skip(1).flatten().next().unwrap().as_str();
         let sym = sem
             .scoping()
@@ -320,9 +361,11 @@ pub(super) fn clean(files: &HashSet<String>) -> Result<bool> {
             .all(u8::is_ascii_whitespace)
         || files.iter().any(|p| {
             !source(p)
+                && !(p == "pnpm-lock.yaml" && files.contains("index.html"))
                 && !matches!(
                     p.as_str(),
                     "package.json"
+                        | "index.html"
                         | ".unused-check-ignore"
                         | ".gitignore"
                         | "LICENSE"
@@ -462,7 +505,7 @@ pub(super) fn automatic(
         }
         return Ok(false);
     }
-    scope(g, None)?;
+    let vite = scope(g, None)?;
     if findings.iter().any(|v| v["category"] == "ignore") || !g.diagnostics.is_empty() {
         return Err("invalid ignore or incomplete analysis".into());
     }
@@ -486,12 +529,16 @@ pub(super) fn automatic(
         .collect::<BTreeSet<_>>()
     {
         let text = read(file)?;
-        if g.roots.contains_key(file) || protected.iter().any(|rule| rule.is_match(file)) {
+        if g.roots.contains_key(file)
+            || vite.as_ref() == Some(file)
+            || protected.iter().any(|rule| rule.is_match(file))
+        {
             continue;
         }
         if let Some(row) = findings
             .iter()
             .find(|v| v["file"] == *file && v["category"] == "files" && v["confidence"] == "high")
+            && vite.is_none()
             && cfg!(unix)
             && g.opaque.is_empty()
             && removable(file, &text)
@@ -517,7 +564,13 @@ pub(super) fn automatic(
                 !findings.iter().any(|v| {
                     v["file"] == *file
                         && v["detail"] == *name
-                        && matches!(v["category"].as_str(), Some("exports" | "types"))
+                        && if vite.is_some() {
+                            file.ends_with(".ts")
+                                && v["category"] == "types"
+                                && v["usedLocally"] == true
+                        } else {
+                            matches!(v["category"].as_str(), Some("exports" | "types"))
+                        }
                 })
             })
         {
