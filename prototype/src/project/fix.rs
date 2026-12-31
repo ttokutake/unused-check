@@ -1,5 +1,6 @@
 // 修正対象は入口と利用先を確認できる非公開 ESM アプリに限定する。引数のパスからファイルを探索しない。
 mod typed;
+pub(super) use typed::type_leaf;
 mod worker;
 mod workflow;
 use super::*;
@@ -459,8 +460,7 @@ fn clean_after(files: &HashSet<String>, written: &BTreeMap<String, String>) -> R
     Ok(true)
 }
 
-fn removable(file: &str, text: &str) -> bool {
-    // 最初は数値定数を一つだけ公開する単純なモジュールに限定する。
+fn ordinary_name(file: &str) -> bool {
     let stem = file[4..file.len() - 3].to_ascii_lowercase();
     ![
         "config",
@@ -496,29 +496,88 @@ fn removable(file: &str, text: &str) -> bool {
     ]
     .iter()
     .any(|word| stem.contains(word))
-        && Regex::new(r"^\s*export\s+const\s+[a-zA-Z_]\w*\s*=\s*[0-9]+;?\s*$")
-            .unwrap()
-            .is_match(text)
 }
 
-// 退避した実体を再確認してから削除する。競合時には別のファイルを上書きしない。
+fn removable(file: &str, text: &str) -> bool {
+    ordinary_name(file) && Regex::new(r#"^\s*export\s+const\s+[a-zA-Z_]\w*\s*=\s*(?:[0-9]+|true|false|"[a-zA-Z0-9 _-]+"|'[a-zA-Z0-9 _-]+');?\s*$"#).unwrap().is_match(text)
+}
+
+// 計画時に開いた実体を保持し、パスの差し替えやハードリンクを検出する。
+fn pin(path: &str) -> Result<fs::File> {
+    if source(path)
+        && Command::new("git")
+            .args(["check-ignore", "--quiet", "--no-index", "--", path])
+            .status()?
+            .code()
+            != Some(1)
+    {
+        return Err("ignored or unverifiable deletion path".into());
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file()
+        || meta.permissions().readonly()
+        || fs::canonicalize(path)? != fs::canonicalize(".")?.join(path)
+    {
+        return Err("unsafe deletion path".into());
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // 読み取りと移動のみ共有し、再解析ポイントをたどらない。
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_DELETE: u32 = 4;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    identity(&file)?;
+    Ok(file)
+}
+
 #[cfg(unix)]
-fn remove_checked(path: &str, text: &str, original: &fs::Metadata) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+fn identity(file: &fs::File) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata()?;
+    if !m.is_file() || m.nlink() != 1 || m.mode() & 0o111 != 0 {
+        return Err("linked or executable file".into());
+    }
+    Ok((m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn identity(file: &fs::File) -> Result<(u64, u64)> {
+    let info = winapi_util::file::information(file)?;
+    // ディレクトリ、再解析ポイント、隠し・システムファイルは扱わない。
+    if info.number_of_links() != 1
+        || info.file_attributes() & (0x10 | 0x400 | 0x02 | 0x04) != 0
+        || info.file_index() == 0
+    {
+        return Err("unsafe Windows file".into());
+    }
+    Ok((info.volume_serial_number(), info.file_index()))
+}
+
+fn remove_checked(path: &str, text: &str, original: fs::File) -> Result<()> {
+    let id = identity(&original)?;
+    if identity(&pin(path)?)? != id || read(path)? != text {
+        return Err("input changed before deletion".into());
+    }
     let dir = format!(".unused-check-{}", std::process::id());
-    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&dir)?;
+    #[cfg(windows)]
+    fs::create_dir(&dir)?;
     let tmp = format!("{dir}/source");
     fs::rename(path, &tmp)?;
-    let moved = fs::symlink_metadata(&tmp)?;
-    if !moved.is_file()
-        || moved.dev() != original.dev()
-        || moved.ino() != original.ino()
-        || moved.nlink() != 1
-        || read(&tmp)? != text
-    {
+    // 不一致なら退避先を残す。元のパスに別のファイルを上書きしない。
+    if pin(&tmp).and_then(|m| identity(&m)).ok() != Some(id) || read(&tmp)? != text {
         return Err(format!("input changed; inspect {tmp}").into());
     }
     fs::remove_file(tmp)?;
+    drop(original);
     fs::remove_dir(dir)?;
     Ok(())
 }
@@ -588,8 +647,6 @@ pub(super) fn automatic(
         if let Some(row) = findings
             .iter()
             .find(|v| v["file"] == *file && v["category"] == "files" && v["confidence"] == "high")
-            && vite.is_none()
-            && cfg!(unix)
             && g.opaque.is_empty()
             && removable(file, &text)
             && !g
@@ -601,7 +658,7 @@ pub(super) fn automatic(
         {
             changes.push(json!({"file":file,"action":"delete","reason":row["detail"]}));
             remaining.remove(file);
-            updates.insert(file, (text, None, fs::symlink_metadata(file)?));
+            updates.insert(file, (text, None, Some(pin(file)?)));
             expected.retain(|v| v["file"] != *file);
             continue;
         }
@@ -630,26 +687,32 @@ pub(super) fn automatic(
             continue;
         };
         changes.push(json!({"file":file,"action":"remove-export","edits":edits}));
-        updates.insert(file, (before, Some(after), fs::symlink_metadata(file)?));
+        updates.insert(file, (before, Some(after), None));
         expected.retain(|v| {
             !(v["file"] == *file && matches!(v["category"].as_str(), Some("exports" | "types")))
         });
     }
     let apply = matches!(mode, Mode::Apply) && !changes.is_empty();
+    if remaining.len() != g.files.len() && updates.values().all(|(_, after, _)| after.is_none()) {
+        super::analyze(
+            remaining.clone(),
+            &["--ci".into()],
+            Some(Mode::Verify(expected.clone())),
+        )?;
+    }
     if apply {
         if !clean(&g.files)? {
             return Err("working tree changed".into());
         }
         scope(g, None)?;
-        for (file, (before, after, _meta)) in updates {
+        for (file, (before, after, pinned)) in updates {
             if read(file)? != before {
                 return Err("input changed".into());
             }
             if let Some(after) = after {
                 replace(file, &before, &after)?
             } else {
-                #[cfg(unix)]
-                remove_checked(file, &before, &_meta)?;
+                remove_checked(file, &before, pinned.ok_or("missing pinned file")?)?;
             }
         }
         super::analyze(remaining, &["--ci".into()], Some(Mode::Verify(expected)))?;

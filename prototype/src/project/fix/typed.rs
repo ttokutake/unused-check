@@ -1,4 +1,4 @@
-// 非公開 React アプリ専用。型別名と開発サーバーの補助関数以外には適用しない。
+// 非公開 React アプリ専用。型と開発サーバーの補助関数を検証する。
 mod server;
 use super::*;
 
@@ -9,6 +9,13 @@ pub(super) fn profile(files: &HashSet<String>) -> bool {
 }
 
 pub(super) fn inputs(files: &HashSet<String>) -> Result<()> {
+    if !git(&["ls-files", "--others", "-z"])?.is_empty() {
+        return Err("untracked React project input".into());
+    }
+    layout(files)
+}
+
+fn layout(files: &HashSet<String>) -> Result<()> {
     let allowed = Regex::new(
         r"^(?:(?:src|server|e2e)/[\w.-]+\.tsx?|src/[\w-]+\.css|(?:docs/)?[\w-]+\.md|\.github/workflows/[\w.-]+\.ya?ml|[\w-]+\.js)$",
     )?;
@@ -39,9 +46,6 @@ pub(super) fn inputs(files: &HashSet<String>) -> Result<()> {
     }
     if files.contains(".gitattributes") && read(".gitattributes")?.trim() != "* text=auto eol=lf" {
         return Err("unsupported Git attributes".into());
-    }
-    if !git(&["ls-files", "--others", "-z"])?.is_empty() {
-        return Err("untracked React project input".into());
     }
     Ok(())
 }
@@ -428,7 +432,7 @@ fn config(g: &Graph, helper: Option<(&str, &str)>) -> Result<()> {
     Err("missing React config".into())
 }
 
-fn reachable(g: &Graph, target: &str) -> Result<()> {
+fn mount(g: &Graph, target: &str) -> Result<String> {
     let html = read("index.html")?;
     let entry = capture(
         &html,
@@ -465,6 +469,12 @@ fn reachable(g: &Graph, target: &str) -> Result<()> {
     }) {
         return Err("missing React mount".into());
     }
+    Ok(entry.to_owned())
+}
+
+fn reachable(g: &Graph, target: &str) -> Result<()> {
+    let path = mount(g, target)?;
+    let entry = path.as_str();
     // サーバー側の到達性は HTML の import とは別に、設定と単体テストから確認する。
     if target.starts_with("server/") {
         return Ok(());
@@ -532,8 +542,8 @@ fn bindings(text: &str, name: &str) -> Result<usize> {
     Ok(refs)
 }
 
-fn complete(g: &Graph, used: &BTreeSet<&String>, server: bool) -> Result<()> {
-    if used.len() != g.files.len()
+fn complete(g: &Graph, used: &BTreeSet<&String>, server: bool, isolated: usize) -> Result<()> {
+    if used.len() + isolated != g.files.len()
         || !g.diagnostics.is_empty()
         || !g.ignored.is_empty()
         || !g.missing.is_empty()
@@ -578,10 +588,115 @@ pub(super) fn verify(
     findings: &[Value],
     file: &str,
 ) -> Result<bool> {
-    complete(g, used, file.starts_with("server/"))?;
+    complete(g, used, file.starts_with("server/"), 0)?;
     if !findings.is_empty() {
         return Err("unexpected findings after declaration edit".into());
     }
+    Ok(false)
+}
+
+// 単独の型モジュールに限る。ファイル名だけでなく型名の別ファイルでの言及も保護する。
+pub(in crate::project) fn type_leaf(
+    g: &Graph,
+    used: &BTreeSet<&String>,
+    target: &str,
+) -> Result<()> {
+    if g.files.len() != used.len() + 1
+        || !profile(&g.files)
+        || super::worker::profile(&g.files)
+        || super::workflow::profile(&g.files)
+        || !source(target)
+        || !target.ends_with(".ts")
+        || !ordinary_name(target)
+        || used.iter().any(|f| f.as_str() == target)
+        || g.edges.iter().any(|(a, b, _)| a == target || b == target)
+        || g.hints
+            .iter()
+            .any(|h| h.kind == "module" || h.matches(target))
+    {
+        return Err("not an isolated type".into());
+    }
+    layout(&g.files)?;
+    complete(g, used, false, 1)?;
+    settings(g, false)?;
+    config(g, None)?;
+    mount(g, target)?;
+    let text = read(target)?;
+    let format = r"^export type ([A-Za-z_][A-Za-z0-9_]*) = \{(?:\s*[A-Za-z_]\w*:\s*(?:number|boolean|string);?)+\s*\};\s*$";
+    let name = capture(&text, format).ok_or("not a standalone type")?;
+    let stem = target[4..target.len() - 3].to_ascii_lowercase();
+    let indirect = Regex::new(
+        r"\b(?:eval|require|createRequire|Function|glob|globSync)\b|import\s*\.\s*meta\s*(?:\[|\.\s*resolve)|\bdeclare\s+module",
+    )?;
+    for f in &g.files {
+        if f == target {
+            continue;
+        }
+        let other = read(f)?;
+        if other.to_ascii_lowercase().contains(&stem)
+            || other.contains(name)
+            || (f.starts_with(".github/") && (other.contains("src/") || other.contains(".ts")))
+        {
+            return Err("possible path or type consumer".into());
+        }
+        if !script(f) {
+            continue;
+        }
+        if indirect.is_match(&other) {
+            return Err("indirect loader".into());
+        }
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, &other, SourceType::from_path(f)?).parse();
+        let built = SemanticBuilder::new()
+            .with_build_nodes(true)
+            .build(&parsed.program);
+        if !parsed.diagnostics.is_empty()
+            || !built.diagnostics.is_empty()
+            || built.semantic.nodes().iter().any(|n| match n.kind() {
+                AstKind::ImportExpression(i) => !matches!(i.source, Expression::StringLiteral(_)),
+                AstKind::ExportAllDeclaration(_) | AstKind::ExportFromDeclaration(_) => true,
+                _ => false,
+            })
+        {
+            return Err("unknown type consumer".into());
+        }
+    }
+    Ok(())
+}
+
+fn delete_type(g: &Graph, findings: &[Value], item: &Value, apply: bool) -> Result<bool> {
+    let target = item["file"].as_str().ok_or("missing file")?;
+    if item["confidence"] != "high"
+        || !source(target)
+        || !target.ends_with(".ts")
+        || findings.iter().any(|f| {
+            f != item
+                && (f["category"] != "types" || f["usedLocally"] != true || f["file"] == target)
+        })
+    {
+        return Err("unverified isolated type".into());
+    }
+    let mut files = g.files.clone();
+    files.remove(target);
+    let expected: Vec<_> = findings.iter().filter(|f| *f != item).cloned().collect();
+    let before = read(target)?;
+    let original = pin(target)?;
+    super::super::analyze(
+        files.clone(),
+        &["--ci".into()],
+        Some(Mode::Verify(expected.clone())),
+    )?;
+    if apply {
+        if !clean(&g.files)? {
+            return Err("inputs changed".into());
+        }
+        remove_checked(target, &before, original)?;
+        super::super::analyze(files, &["--ci".into()], Some(Mode::Verify(expected)))?;
+    }
+    println!(
+        "{}",
+        json!({"applied":apply,"changes":[{"file":target,"action":"delete","reason":item["detail"]}]})
+    );
     Ok(false)
 }
 
@@ -596,6 +711,12 @@ pub(super) fn run(
     {
         println!("{}", json!({"applied":false,"changes":[]}));
         return Ok(false);
+    }
+    if ignores.is_empty()
+        && let Some(item) = findings.iter().find(|i| i["category"] == "files")
+    {
+        type_leaf(g, used, item["file"].as_str().ok_or("missing candidate")?)?;
+        return delete_type(g, findings, item, apply);
     }
     let [item] = findings else {
         return Err("requires exactly one candidate".into());
@@ -617,7 +738,7 @@ pub(super) fn run(
     {
         return Err("unsupported declaration location".into());
     }
-    complete(g, used, helper)?;
+    complete(g, used, helper, 0)?;
     settings(g, helper)?;
     let entry = if helper {
         Some(server::entry(g, target)?)
