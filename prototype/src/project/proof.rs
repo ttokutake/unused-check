@@ -4,6 +4,96 @@ use oxc_semantic::Semantic;
 use regex::Regex;
 use std::sync::LazyLock;
 
+// 単純なリテラル設定のみ採用する。計算された設定を既定の公開先と取り違えない。
+pub(super) fn vite_layout(text: &str) -> Option<(String, Option<String>)> {
+    let body = text
+        .trim()
+        .strip_prefix("export default")?
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    let body = body
+        .strip_prefix("defineConfig(")
+        .and_then(|v| v.strip_suffix(')'))
+        .unwrap_or(body);
+    let mut root = String::new();
+    let mut public = Some("public".to_owned());
+    let mut seen = std::collections::BTreeSet::new();
+    for prop in body
+        .trim()
+        .strip_prefix('{')?
+        .strip_suffix('}')?
+        .trim()
+        .trim_end_matches(',')
+        .split(',')
+    {
+        if prop.trim().is_empty() {
+            continue;
+        }
+        let (key, v) = prop.split_once(':')?;
+        let key = key.trim();
+        if !seen.insert(key) {
+            return None;
+        }
+        if key == "publicDir" && v.trim() == "false" {
+            public = None;
+            continue;
+        }
+        let v = v.trim();
+        let quote = v.chars().next()?;
+        if !matches!(quote, '\'' | '"') {
+            return None;
+        }
+        let path = v.strip_prefix(quote)?.strip_suffix(quote)?;
+        let path = path
+            .strip_prefix("./")
+            .unwrap_or(path)
+            .trim_end_matches('/');
+        if path.split('/').any(|s| {
+            s.is_empty()
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        }) {
+            return None;
+        }
+        match key {
+            "root" => root = format!("{path}/"),
+            "publicDir" => public = Some(path.into()),
+            _ => return None,
+        }
+    }
+    let dir = public.map(|dir| format!("{root}{dir}"));
+    Some((root, dir))
+}
+
+pub(super) fn implicit_icons(html: &str) -> super::Result<Vec<&'static str>> {
+    let inert = Regex::new(
+        r"(?is)<template\b[^>]*>.*?</template\s*>|<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>",
+    )?;
+    let clean = inert.replace_all(html, " ");
+    let href = Regex::new(r#"(?i)\shref\s*=\s*(?:"[^"]*\S[^"]*"|'[^']*\S[^']*'|[^\s"'>]+)"#)?;
+    let rel = Regex::new(r#"(?i)\srel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)?;
+    let mut icons = vec![
+        ("icon", "favicon.ico"),
+        ("apple-touch-icon", "apple-touch-icon.png"),
+    ];
+    for tag in Regex::new(r"(?i)<link\b[^>]*>")?.find_iter(&clean) {
+        if href.is_match(tag.as_str())
+            && let Some(c) = rel.captures(tag.as_str())
+            && let Some(value) = c.iter().skip(1).flatten().next()
+        {
+            icons.retain(|(key, _)| {
+                !value
+                    .as_str()
+                    .split_ascii_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case(key))
+            });
+        }
+    }
+    Ok(icons.into_iter().map(|(_, name)| name).collect())
+}
+
 fn binding<'a>(sem: &Semantic<'a>, id: &IdentifierReference) -> Option<AstKind<'a>> {
     let scope = sem.scoping();
     let sym = scope.get_reference(id.reference_id.get()?).symbol_id()?;

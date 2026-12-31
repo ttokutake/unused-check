@@ -294,6 +294,7 @@ struct Graph {
     files: HashSet<String>,
     resolver: Resolver,
     public: Option<String>,
+    browser: Option<String>,
     worker: Option<String>,
     roots: BTreeMap<String, String>,
     edges: BTreeSet<(String, String, String)>,
@@ -330,7 +331,10 @@ impl Graph {
         }
         let resolved = dest.or_else(|| {
             if let Some(relative) = path.strip_prefix('/') {
-                Some(relative.into())
+                Some(format!(
+                    "{}{relative}",
+                    self.browser.as_deref().unwrap_or("")
+                ))
             } else {
                 self.resolver.resolve(base, &format!("./{path}"))
             }
@@ -569,7 +573,27 @@ impl Graph {
         Ok(())
     }
     fn entries(&mut self, cloudflare: bool) -> Result<()> {
-        self.root("index.html", "HTML entry");
+        let pkg = &self.manifests["package.json"];
+        let build = pkg["scripts"]["build"]
+            .as_str()
+            .and_then(|s| s.split("&&").next())
+            .map(str::trim);
+        let configs: Vec<_> = self
+            .files
+            .iter()
+            .filter(|f| !f.contains('/') && is_vite(f))
+            .cloned()
+            .collect();
+        let layout = match configs.as_slice() {
+            [] if build == Some("vite build") => Some((String::new(), Some("public".into()))),
+            [f] if ci::vite::react_config(f) => Some((String::new(), Some("public".into()))),
+            [f] => proof::vite_layout(&read(f)?),
+            _ => None,
+        };
+        let entry = layout.as_ref().map_or("index.html".into(), |(prefix, _)| {
+            format!("{prefix}index.html")
+        });
+        self.root(&entry, "HTML entry");
         if cloudflare {
             for f in ["wrangler.jsonc", "wrangler.json"] {
                 if self.files.contains(f) {
@@ -600,6 +624,10 @@ impl Graph {
                     self.public=capture(&config,r#"\bcpSync\(\s*["']([^"']+)["']\s*,\s*publicDir\s*,\s*\{\s*recursive:\s*true"#).map(String::from);
                 }
             }
+        }
+        if let Some((prefix, dir)) = layout {
+            self.public = dir;
+            self.browser = Some(prefix);
         }
         Ok(())
     }
@@ -723,6 +751,24 @@ impl Graph {
                 self.directive(f, &c[1], s, c.get(0).unwrap().start())
             }
             let clean = comments.replace_all(s, " ");
+            if html
+                && let Some(dir) = &self.public
+                && self
+                    .browser
+                    .as_ref()
+                    .is_some_and(|prefix| f.starts_with(prefix))
+            {
+                for name in proof::implicit_icons(&clean)? {
+                    let path = format!("{dir}/{name}");
+                    if self.files.contains(&path) {
+                        self.edges.insert((
+                            f.into(),
+                            path,
+                            format!("browser fallback /{name} via {dir}"),
+                        ));
+                    }
+                }
+            }
             let pattern = if html {
                 r#"(?i)<(?:link|script|img|source)\b[^>]*?\s(?:href|src)\s*=\s*["']([^"']+)["']"#
             } else {
@@ -1282,6 +1328,34 @@ impl Graph {
 }
 
 pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
+    if args
+        .iter()
+        .any(|a| a == "--autofix" || a.starts_with("--fix-exports="))
+        && ["CI", "GITHUB_ACTIONS"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+    {
+        return Err("autofix disabled in CI".into());
+    }
+    let mode = match args {
+        [a] if a == "--preview" => Some(fix::Mode::Preview),
+        [a] if a == "--autofix" => Some(fix::Mode::Apply),
+        _ => None,
+    };
+    if mode.is_some() {
+        if !fix::clean(&files)? {
+            println!(
+                "{}",
+                json!({"applied":false,"changes":[],"skipped":"dirty working tree"})
+            );
+            return Ok(false);
+        }
+        return analyze(files, &["--ci".into()], mode);
+    }
+    analyze(files, args, None)
+}
+
+fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> Result<bool> {
     let fix = args.first().and_then(|a| {
         a.strip_prefix("--preview-exports=")
             .map(|p| (p, false))
@@ -1352,6 +1426,7 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         resolver: Resolver::new(&Default::default()),
         files,
         public: Some("public".into()),
+        browser: None,
         worker: None,
         roots: BTreeMap::new(),
         edges: BTreeSet::new(),
@@ -1494,7 +1569,7 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         return fix::run(&g, &used, &report, target, apply);
     }
     if ci_mode {
-        return ci::report(&g, &used, &report, markdown);
+        return ci::report(&g, &used, &report, markdown, mode);
     }
     println!("{report}");
     Ok(!candidates.is_empty()
