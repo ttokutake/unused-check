@@ -106,3 +106,17 @@ test("Knip comparison covers enum members directly imported through a workspace"
   assert.deepEqual(knip.issues.flatMap(i=>i.exports.map(x=>x.name)),["dead"]);
   assert.deepEqual(knip.issues.flatMap(i=>i.enumMembers.map(x=>x.name)),["Blue"]);
 });
+
+test("SVG components distinguish unused exports from orphan files in both tools",()=>{
+  const {knip,ours}=compare({
+    "package.json":JSON.stringify({private:true,scripts:{start:"tsx src/main.tsx"}}),
+    "knip.json":'{"entry":["src/main.tsx"],"project":["src/**/*.tsx"]}',
+    "src/main.tsx":'import {Live} from "./icons"; console.log(<Live/>);',
+    "src/icons.tsx":'export const Live=()=> <svg/>; export const Dead=()=> <svg/>;',
+    "src/Orphan.tsx":'export default function Orphan(){return <svg/>;}'
+  });
+  assert.deepEqual(knip.issues.filter(i=>i.files.length).map(i=>i.file),["src/Orphan.tsx"]);
+  assert.deepEqual(ours.assets.unusedSuspects,["src/Orphan.tsx"]);
+  assert.deepEqual(knip.issues.flatMap(i=>i.exports.map(e=>e.name)),["Dead"]);
+  assert.deepEqual(ours.exports.unusedExports.map(e=>e.name),["Dead"]);
+});
