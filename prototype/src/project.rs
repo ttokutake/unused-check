@@ -1495,7 +1495,11 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
     for f in paths {
         let asset = f.ends_with(".css") || f.ends_with(".html") || f.ends_with(".webmanifest");
         if script(&f) {
-            g.module(&f, &read(&f)?, ci_mode)?
+            // 書き込み前の再解析では、変更候補のモジュールだけをメモリ上で置換する。
+            match &mode {
+                Some(fix::Mode::Trial(file, text)) if file == &f => g.module(&f, text, ci_mode)?,
+                _ => g.module(&f, &read(&f)?, ci_mode)?,
+            }
         }
         if asset {
             g.asset(&f, &read(&f)?)?
