@@ -24,7 +24,7 @@ export function viteConfig(files,read,unknown) {
     const last=ts.isBlock(body)?body.statements.at(-1):undefined;
     config=unwrap(ts.isBlock(body)?(last && ts.isReturnStatement(last)?last.expression:undefined):body);
   }
-  if (!config || !ts.isObjectLiteralExpression(config) || field(config,"root")) {
+  if (!config || !ts.isObjectLiteralExpression(config)) {
     report("config or root");
     return {aliases,publicDir:false};
   }
@@ -35,6 +35,9 @@ export function viteConfig(files,read,unknown) {
     const p=posix.normalize(value).replace(/\/$/,"");
     if (p!==".." && !p.startsWith("../")) return p;
   }
+  const rootField=field(config,"root");
+  const root=rootField?local(rootField):".";
+  if(!root){report("config or root");return {aliases,publicDir:false};}
   const publicField=field(config,"publicDir");
   const pub=unwrap(publicField);
   const publicDir=pub?.kind===ts.SyntaxKind.FalseKeyword?false:local(pub);
@@ -74,7 +77,7 @@ export function viteConfig(files,read,unknown) {
     ts.forEachChild(node,visit);
   }
   if (publicDir) visit(sf);
-  return {file,aliases,declarations,copies,outDir,publicDir:publicField?publicDir??false:undefined};
+  return {file,root,aliases,declarations,copies,outDir,publicDir:publicField?(publicDir?posix.join(root,publicDir):false):posix.join(root,"public")};
 }
 
 export function aliasTarget(aliases,spec) {

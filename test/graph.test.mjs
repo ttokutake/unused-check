@@ -727,7 +727,7 @@ test("browser fallback requires reachable HTML and a Vite public root",()=>{
   assert.deepEqual(g.possibleBrowserFallbacks.map(x=>[x.file,x.url,x.trace.at(-1).file]),[
     ["public/favicon.ico","/favicon.ico","index.html"],
     ["public/apple-touch-icon.png","/apple-touch-icon.png","index.html"]]);
-  assert.equal(g.used["public/favicon.ico"],undefined);
+  assert.match(g.used["public/favicon.ico"].at(-1).why,/browser fallback/);
   assert.deepEqual(g.unusedSuspects,["private/favicon.ico","public/archive/apple-touch-icon.png","public/old.png"]);
   for(const files of [{"index.html":""},{...vite,"orphan.html":""},{...vite,"index.html":"","vite.config.js":"export default {publicDir:false}"},
     {...vite,"index.html":"","vite.config.js":"export default {publicDir:runtime}"},
@@ -925,4 +925,13 @@ test("dynamic reads report literal build arms and helper arguments without consu
   assert.deepEqual(g.unresolved[0].possibleArguments,[{line:2,argument:"worker.js"}]);
   assert.deepEqual(g.unresolved[1].possibleBuild.targets,["dist/index.html"]);
   assert.equal(g.unresolved[2].possibleBuild,undefined);
+});
+
+test("Vite の独自ルート以外の暗黙アイコンは使用済みにしない",()=>{
+  const f=fixture({"vite.config.ts":'export default {root:"web",publicDir:"static"}',
+    "web/index.html":'<link rel="icon" href="/brand.png">',"web/static/brand.png":"",
+    "web/static/apple-touch-icon.png":"","web/static/favicon.ico":"","public/favicon.ico":"","web/static/spare.png":""});
+  const r=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(r.unusedSuspects,["public/favicon.ico","web/static/favicon.ico","web/static/spare.png"]);
+  assert.match(r.used["web/static/apple-touch-icon.png"].at(-1).why,/browser fallback/);
 });

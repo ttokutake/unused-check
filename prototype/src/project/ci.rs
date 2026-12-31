@@ -195,6 +195,7 @@ pub(super) fn report(
     used: &BTreeSet<&String>,
     data: &Value,
     markdown: bool,
+    mode: Option<fix::Mode>,
 ) -> Result<bool> {
     let pkg = &g.manifests["package.json"];
     let vite = pkg["private"] == true
@@ -447,6 +448,9 @@ pub(super) fn report(
             println!("See JSON for the complete list.");
         }
     } else {
+        if let Some(mode) = mode {
+            return fix::automatic(g, used, data, &findings, &ignores, mode);
+        }
         let mut report = json!({"schemaVersion":2,"errors":errors,"findings":findings,"ignores":ignores,"possibleOutputs":data["possibleOutputs"]});
         let evidence:Vec<_>=g.references.iter().filter(|(file,..)|used.contains(file))
           .map(|(file,line,kind,detail)|json!({"file":file,"line":line,"kind":kind,"detail":detail})).collect();

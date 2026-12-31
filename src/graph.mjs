@@ -49,7 +49,7 @@ export function analyze(root, {
   publicDir ??= vite.publicDir ?? "public";
   const pkgData=model.packages.get(".")?.data;
   const build=viteBuild(pkgData,vite);
-  const hasVite=vite.file || build || pkgData?.devDependencies?.vite || pkgData?.dependencies?.vite;
+  const hasVite=vite.file || build;
   const pages=new Map();
   const runtime=runtimeReads(githubActions!==false);
   const resolvedReads=[], optionalReads=[], runtimeBindings=[], runtimeUrls=[];
@@ -110,7 +110,7 @@ export function analyze(root, {
     }
     const normalized=raw.startsWith("/")?posix.normalize(raw.slice(1)):posix.normalize(posix.join(based||posix.dirname(from),raw));
     if(normalized.startsWith("../")||normalized==="..") return;
-    const variants=new Set([normalized]);
+    const variants=new Set([raw.startsWith("/") && vite.root ? posix.join(vite.root,normalized) : normalized]);
     if(raw.startsWith("/") && publicDir && publicDir===vite.publicDir) {
       for(const {source,line} of vite.copies??[]){
         const target=posix.join(source,normalized);
@@ -405,7 +405,8 @@ export function analyze(root, {
     for(const entry of model.packageTarget({file,dir,data},"."))ref(file,entry,"package entry");
     for(const entry of Object.values(typeof data.bin==="string"?{bin:data.bin}:data.bin??{}))if(typeof entry==="string")resolveRef(file,entry,"package binary",{based:dir});
   }
-  for(const f of files)if(/^(?:index\.html|vite\.config\.[cm]?[jt]s|README\.md|\.gitignore|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig(?:\.[\w-]+)?\.json|knip\.[\w]+|renovate\.jsonc?|biome\.jsonc?)$/.test(f))rootFile(f,"standard project entry");
+  rootFile(posix.join(vite.root??".","index.html"),"standard project entry");
+  for(const f of files)if(/^(?:vite\.config\.[cm]?[jt]s|README\.md|\.gitignore|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig(?:\.[\w-]+)?\.json|knip\.[\w]+|renovate\.jsonc?|biome\.jsonc?)$/.test(f))rootFile(f,"standard project entry");
   for(const f of files){
     if(/(?:^|\/)(?:\.gitattributes|\.gitignore|\.node-version|\.npmrc|LICENSE(?:\.[^/]+)?|NOTICE(?:\.[^/]+)?)$/.test(f))rootFile(f,"standard project metadata");
     if(cloudflare!==false&&publicDir&&[posix.join(publicDir,"_headers"),posix.join(publicDir,"_redirects")].includes(f))rootFile(f,"Cloudflare static asset metadata");
@@ -511,8 +512,11 @@ export function analyze(root, {
   const reachableUnknown=unknown.filter(u=>!ignored.has(u.file)&&(used.has(u.file)||!files.has(u.file)));
   for(const file of ignored.keys())pages.delete(file);
   const viteRoot=vite.publicDir??"public";
+  if(vite.root && vite.root!==".")for(const file of pages.keys())if(!file.startsWith(vite.root+"/"))pages.delete(file);
   const possibleBrowserFallbacks=browserFallbacks(pages,used,files,hasVite && publicDir===viteRoot && viteRoot);
-  const candidates=[...files].filter(f=>!used.has(f) && !possibleBrowserFallbacks.some(x=>x.file===f)).sort();
+  for(const {file,url,trace} of possibleBrowserFallbacks)
+    used.set(file,[...trace,{file,why:"browser fallback "+url+" via "+publicDir}]);
+  const candidates=[...files].filter(f=>!used.has(f)).sort();
   // Unknown dynamic references affect confidence, but do not suppress unused reports.
   // Never remove files; both arrays are candidates for manual review.
   const possibleDynamicReferences=Object.fromEntries(candidates.map(file=>[file,reachableUnknown.filter(u=>u.possibleFiles?.includes(file)).map(({file,reason,expression})=>({file,reason,expression}))]).filter(([,matches])=>matches.length));

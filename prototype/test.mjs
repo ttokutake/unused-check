@@ -8,6 +8,7 @@ import {fileURLToPath} from "node:url";
 import test from "node:test";
 
 const here=dirname(fileURLToPath(import.meta.url));
+const localEnv={...process.env,CI:undefined,GITHUB_ACTIONS:undefined};
 const native=resolve(process.env.CARGO_TARGET_DIR??join(here,"target"),"debug",
   "unused-check-probe"+(process.platform==="win32"?".exe":""));
 
@@ -63,7 +64,7 @@ function project(t){
     return inspect(expected,...args);
   }
   function inspect(expected,...args){
-    const result=spawnSync(native,["--project",...args],{cwd,encoding:"utf8"});
+    const result=spawnSync(native,["--project",...args],{cwd,encoding:"utf8",env:localEnv});
     assert.equal(result.status,expected,result.stderr||result.stdout);
     return JSON.parse(result.stdout);
   }
@@ -836,6 +837,108 @@ test("CI admits a checker-only workflow and direct Node entries but rejects wide
   assert.ok(check(1,"--ci").findings.every(x=>x.confidence==="review"));
 });
 
+function committed(t,changes={}){
+  const p=project(t),{cwd,put}=p;
+  const git=(...args)=>execFileSync("git",args,{cwd,encoding:"utf8"});
+  git("config","core.autocrlf","false");
+  const files={
+    "package.json":JSON.stringify({private:true,type:"module",main:"src/main.ts"}),
+    "src/main.ts":'import {live} from "./lib.ts";',
+    "src/lib.ts":"export const spare=1;export const live=2;",
+    "src/old.ts":"export const old=1;",
+    ...changes
+  };
+  for(const [f,v] of Object.entries(files))put(f,v);
+  git("add",".");
+  git("-c","user.name=Fixture","-c","user.email=test@example.invalid","commit","-qm","fixture");
+  const run=(...args)=>spawnSync(native,["--project",...args],{cwd,env:localEnv,encoding:"utf8"});
+  const unchanged=()=>{for(const [f,v] of Object.entries(files))assert.equal(readFileSync(join(cwd,f),"utf8"),v)};
+  return {...p,run,git,unchanged};
+}
+
+test("プレビューと明示した修正は一致し、宣言・使用中のファイル・理由付き除外を維持する",t=>{
+  const {inspect,unchanged,cwd,git}=committed(t,{"src/keep.ts":"export const keep=1;",".unused-check-ignore":"src/keep.ts # external tool"});
+  const preview=inspect(0,"--preview");
+  unchanged();
+  assert.equal(preview.applied,false);
+  assert.equal(preview.changes[0].action,"remove-export");
+  if(process.platform!=="win32"){
+    assert.deepEqual(preview.changes[1],{action:"delete",file:"src/old.ts",reason:"private package main src/main.ts, no incoming edge or reachable path"});
+  }
+  assert.deepEqual(inspect(0,"--autofix"),{...preview,applied:true});
+  assert.equal(readFileSync(join(cwd,"src/lib.ts"),"utf8")," const spare=1;export const live=2;");
+  assert.equal(readFileSync(join(cwd,"src/keep.ts"),"utf8"),"export const keep=1;");
+  assert.equal(git("diff","--cached","--name-only"),"");
+  assert.equal(git("diff","--name-only").trim().split("\n").includes("src/old.ts"),process.platform!=="win32");
+  assert.deepEqual(inspect(0,"--autofix").changes,[]);
+});
+
+test("CI、動的参照、外部公開、生成物、ブラウザ資材、入力の変更がある場合は削除しない",t=>{
+  const base={"src/lib.ts":"export const live=1;"};
+  for(const change of [
+    {"src/main.ts":'import(name);'},{"src/main.ts":'import "./missing.ts";'},
+    {"package.json":'{"type":"module","main":"src/main.ts","private":false}'},
+    {"public/favicon.ico":""},{"vite.config.ts":"export default {}"},
+    {"src/main.ts":'import {old} from "./old.ts";import {live} from "./lib.ts";'},
+    {"src/dead.ts":'import "./old.ts";'},
+    {"src/dead.ts":'/// <reference path="./old.ts" />'},
+    {"src/dead.ts":'import(name);'},
+    {"src/old.ts":"// unused-check:ignore-file external tool\nexport const old=1;"},
+    {"src/old.ts":"// generated\nexport const old=1;"},
+    {".unused-check-ignore":"exports=old src/old.ts # external tool"},
+    {".unused-check-ignore":"src/old.ts"}, {"src/old.ts":"export const old=run();"}
+  ]){
+    const {run,unchanged}=committed(t,{...base,...change});
+    const result=run("--autofix");
+    assert.ok([0,2].includes(result.status));
+    unchanged();
+  }
+  const {run,unchanged,put,git,cwd}=committed(t,base);
+  for(const args of [["--ci","--autofix"],["--autofix","--ci"],["--autofix=../old.ts"],["--preview","--autofix"]]){
+    assert.equal(run(...args).status,2);unchanged();
+  }
+  assert.equal(spawnSync(native,["--project","--autofix"],{cwd,env:{...localEnv,CI:"true"}}).status,2);
+  unchanged();
+  put("src/old.ts","export const edited=5;");
+  assert.equal(JSON.parse(run("--autofix").stdout).applied,false);
+  git("add",".");
+  assert.equal(JSON.parse(run("--autofix").stdout).applied,false);
+  assert.equal(readFileSync(join(cwd,"src/old.ts"),"utf8"),"export const edited=5;");
+  const protectedFiles=committed(t,{...base,"src/old.ts":"// unused-check:ignore-file external tool\nexport const old=1;",
+    "src/generated.ts":"export const generated=1;","src/config.ts":"export const config=1;"});
+  assert.equal(protectedFiles.inspect(0,"--autofix").applied,false);
+  protectedFiles.unchanged();
+  const other=committed(t,base);
+  other.put("src/new.ts",'import "./old.ts";');
+  assert.equal(other.run("--autofix").status,2);other.unchanged();
+  if(process.platform!=="win32"){
+    const path=join(other.cwd,"src/old.ts");
+    renameSync(path,path+".saved");
+    symlinkSync(path+".saved",path);
+    assert.equal(other.run("--autofix").status,2);other.unchanged();
+  }
+});
+
+test("Vite の HTML と公開先を照合し、対応する明示リンクがないアイコンだけを保護する",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"scripts":{"build":"vite build"}}');
+  for(const dir of ["public","web/static","src"])for(const file of ["favicon.ico","apple-touch-icon.png","old.png"])put(dir+"/"+file);
+  put("index.html","<!-- <link rel='icon' href='/old.png'> -->");
+  const icons=()=>check(1).edges.filter(e=>e[2].startsWith("browser fallback")).map(e=>e[1]).sort();
+  assert.deepEqual(icons(),["public/apple-touch-icon.png","public/favicon.ico"]);
+  put("vite.config.ts",'export default {root:"web",publicDir:"static"}');
+  assert.deepEqual(icons(),[]);
+  put("web/index.html",'<link rel="shortcut ICON" href="/old.png">');
+  assert.deepEqual(icons(),["web/static/apple-touch-icon.png"]);
+  assert.ok(check(1).unused.includes("web/static/favicon.ico"));
+  put("web/index.html",'<link href="/old.png" rel="apple-touch-icon">');
+  assert.deepEqual(icons(),["web/static/favicon.ico"]);
+  for(const v of ["false","runtime"]){
+    put("vite.config.ts","export default {publicDir:"+v+"}");
+    assert.deepEqual(icons(),[]);
+  }
+});
+
 function viteClient(t){
   const p=project(t);
   const pkg={private:true,type:"module",scripts:{dev:"vite",build:"vite build"},
@@ -865,7 +968,7 @@ test("CI uses the Vite HTML entry and static JSX imports for private source and 
   assert.deepEqual(report.findings.filter(x=>x.confidence==="high").map(x=>x.file).sort(),
     ["src/Old.tsx","src/assets/spare.png"]);
   assert.ok(report.findings.some(x=>x.category==="dependencies"&&x.detail==="extra"&&x.confidence==="review"));
-  assert.ok(report.findings.some(x=>x.file==="public/favicon.ico"&&x.confidence==="review"));
+  assert.ok(!report.findings.some(x=>x.file==="public/favicon.ico"));
   put("src/main.tsx",main+'\nimport "./Old"; import "./assets/spare.png";');
   assert.equal(check(1,"--ci").findings.some(x=>x.category==="files"&&x.file.startsWith("src/")),false);
   put("src/main.tsx",main);
@@ -1062,7 +1165,7 @@ test("export fix refuses last TS marker, public APIs, re-exports, dynamic consum
   const safe='export const x=1;export const live=x;';
   const reject=(...args)=>{
     const before=readFileSync(join(cwd,src));
-    const r=spawnSync(native,["--project",...args],{cwd,encoding:"utf8"});
+    const r=spawnSync(native,["--project",...args],{cwd,encoding:"utf8",env:localEnv});
     assert.equal(r.status,2,r.stdout);
     assert.deepEqual(readFileSync(join(cwd,src)),before);
     return r.stderr;

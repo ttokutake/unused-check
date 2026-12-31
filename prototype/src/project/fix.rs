@@ -14,11 +14,9 @@ fn source(path: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
-fn scope(g: &Graph, target: &str) -> Result<()> {
+fn scope(g: &Graph, target: Option<&str>) -> Result<()> {
     let pkg = &g.manifests["package.json"];
-    if !source(target)
-        || !g.files.contains(target)
-        || g.roots.contains_key(target)
+    if target.is_some_and(|t| !source(t) || !g.files.contains(t) || g.roots.contains_key(t))
         || pkg["private"] != true
         || pkg["type"] != "module"
         || !pkg["main"].as_str().is_some_and(|s| {
@@ -38,6 +36,7 @@ fn scope(g: &Graph, target: &str) -> Result<()> {
         || !g.imports.is_empty()
         || g.files.iter().any(|p| {
             !source(p)
+                && !(target.is_none() && p == ".unused-check-ignore")
                 && !matches!(
                     p.as_str(),
                     "package.json" | "LICENSE" | ".gitignore" | "pnpm-lock.yaml" | ".node-version"
@@ -237,17 +236,36 @@ pub(super) fn run(
     target: &str,
     apply: bool,
 ) -> Result<bool> {
-    scope(g, target)?;
+    scope(g, Some(target))?;
     if used.len() != g.files.len() {
         return Err("unreachable inputs".into());
     }
     let unused = candidates(&data["modules"], target);
+    let (changes, update) = plan(g, used, target, &unused)?;
+    if apply && let Some((before, after)) = update {
+        replace(target, &before, &after)?
+    }
+
+    println!(
+        "{}",
+        json!({"file":target,"applied":apply&&!changes.is_empty(),"edits":changes})
+    );
+    Ok(false)
+}
+
+type Edits = (Vec<Value>, Option<(String, String)>);
+fn plan(
+    g: &Graph,
+    used: &BTreeSet<&String>,
+    target: &str,
+    unused: &BTreeSet<String>,
+) -> Result<Edits> {
     let mut modules = BTreeMap::new();
     let mut changes = vec![];
     let mut update = None;
     for file in g.files.iter().filter(|p| source(p)) {
         let text = read(file)?;
-        let (before, facts) = scan(file, &text, g, &unused)?;
+        let (before, facts) = scan(file, &text, g, unused)?;
         if file != target || unused.is_empty() {
             modules.insert(file.clone(), facts);
             continue;
@@ -264,7 +282,7 @@ pub(super) fn run(
                 .difference(&check.exports)
                 .cloned()
                 .collect::<BTreeSet<_>>()
-                != unused
+                != *unused
             || !check.exports.is_subset(&before.exports)
         {
             return Err("binding verification failed".into());
@@ -276,13 +294,263 @@ pub(super) fn run(
     if !candidates(&verified, target).is_empty() || changes.len() != unused.len() {
         return Err("export verification failed".into());
     }
-    if apply && let Some((before, after)) = update {
-        replace(target, &before, &after)?
-    }
     changes.reverse();
-    println!(
-        "{}",
-        json!({"file":target,"applied":apply&&!changes.is_empty(),"edits":changes})
-    );
+    Ok((changes, update))
+}
+
+pub(super) enum Mode {
+    Preview,
+    Apply,
+    Verify(Vec<Value>),
+}
+
+fn git(args: &[&str]) -> Result<Vec<u8>> {
+    let out = Command::new("git").args(args).output()?;
+    if !out.status.success() {
+        return Err("cannot verify Git state".into());
+    }
+    Ok(out.stdout)
+}
+
+// ルート直下の許可した入力だけを検証し、フィルターやフックを実行しない。
+pub(super) fn clean(files: &HashSet<String>) -> Result<bool> {
+    if !fs::symlink_metadata(".git")?.is_dir()
+        || !git(&["rev-parse", "--show-prefix"])?
+            .iter()
+            .all(u8::is_ascii_whitespace)
+        || files.iter().any(|p| {
+            !source(p)
+                && !matches!(
+                    p.as_str(),
+                    "package.json"
+                        | ".unused-check-ignore"
+                        | ".gitignore"
+                        | "LICENSE"
+                        | ".node-version"
+                )
+        })
+    {
+        return Err("unsupported autofix project".into());
+    }
+    if !fs::symlink_metadata("src")?.is_dir()
+        || git(&["ls-files", "--stage", "-z"])?
+            .split(|b| *b == 0)
+            .any(|row| !row.is_empty() && !row.starts_with(b"100644 "))
+        || [
+            "MERGE_HEAD",
+            "REBASE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "index.lock",
+            "rebase-apply",
+            "rebase-merge",
+        ]
+        .iter()
+        .any(|f| std::path::Path::new(".git").join(f).exists())
+    {
+        return Err("unsupported Git input or operation in progress".into());
+    }
+    if !git(&[
+        "diff-index",
+        "--cached",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--name-only",
+        "HEAD",
+        "--",
+    ])?
+    .is_empty()
+    {
+        return Ok(false);
+    }
+    for file in files {
+        if !std::path::Path::new(file).try_exists()? {
+            return Ok(false);
+        }
+        let meta = fs::symlink_metadata(file)?;
+        if !meta.is_file() || meta.permissions().readonly() {
+            return Err("unsafe input".into());
+        }
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&meta) != 1
+            || std::os::unix::fs::MetadataExt::mode(&meta) & 0o111 != 0
+        {
+            return Err("linked or executable input".into());
+        }
+        if read(file)?.as_bytes() != git(&["cat-file", "blob", &format!("HEAD:{file}")])? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn removable(file: &str, text: &str) -> bool {
+    // 最初は数値定数を一つだけ公開する単純なモジュールに限定する。
+    let stem = file[4..file.len() - 3].to_ascii_lowercase();
+    ![
+        "config",
+        "generated",
+        "gen",
+        "preload",
+        "bootstrap",
+        "init",
+        "install",
+        "app",
+        "server",
+        "client",
+        "middleware",
+        "env",
+        "tool",
+        "license",
+        "lock",
+        "index",
+        "worker",
+        "manifest",
+        "setup",
+        "test",
+        "build",
+        "vite",
+        "entry",
+        "plugin",
+        "favicon",
+        "route",
+        "main",
+        "cli",
+        "service",
+        "register",
+    ]
+    .iter()
+    .any(|word| stem.contains(word))
+        && Regex::new(r"^\s*export\s+const\s+[a-zA-Z_]\w*\s*=\s*[0-9]+;?\s*$")
+            .unwrap()
+            .is_match(text)
+}
+
+// 退避した実体を再確認してから削除する。競合時には別のファイルを上書きしない。
+#[cfg(unix)]
+fn remove_checked(path: &str, text: &str, original: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let dir = format!(".unused-check-{}", std::process::id());
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let tmp = format!("{dir}/source");
+    fs::rename(path, &tmp)?;
+    let moved = fs::symlink_metadata(&tmp)?;
+    if !moved.is_file()
+        || moved.dev() != original.dev()
+        || moved.ino() != original.ino()
+        || moved.nlink() != 1
+        || read(&tmp)? != text
+    {
+        return Err(format!("input changed; inspect {tmp}").into());
+    }
+    fs::remove_file(tmp)?;
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
+pub(super) fn automatic(
+    g: &Graph,
+    used: &BTreeSet<&String>,
+    data: &Value,
+    findings: &[Value],
+    ignores: &[Value],
+    mode: Mode,
+) -> Result<bool> {
+    if let Mode::Verify(expected) = mode {
+        if expected != findings {
+            return Err("unexpected diagnostics after autofix".into());
+        }
+        return Ok(false);
+    }
+    scope(g, None)?;
+    if findings.iter().any(|v| v["category"] == "ignore") || !g.diagnostics.is_empty() {
+        return Err("invalid ignore or incomplete analysis".into());
+    }
+    // 独立した候補だけを変更する。動的な根拠は ignore の有無にかかわらず拒否する。
+    if !g.hints.is_empty() || !g.writes.is_empty() || !g.untracked_reads.is_empty() {
+        return Err("incomplete autofix evidence".into());
+    }
+    let mut changes = vec![];
+    // ある診断を除外したファイルを別の診断経由で書き換えない。
+    let protected = ignores
+        .iter()
+        .map(|rule| glob_pattern(rule["target"].as_str().unwrap()))
+        .collect::<Result<Vec<_>>>()?;
+    let mut updates = BTreeMap::new();
+    let mut expected = findings.to_vec();
+    let mut remaining = g.files.clone();
+    for file in g
+        .files
+        .iter()
+        .filter(|p| source(p))
+        .collect::<BTreeSet<_>>()
+    {
+        let text = read(file)?;
+        if g.roots.contains_key(file) || protected.iter().any(|rule| rule.is_match(file)) {
+            continue;
+        }
+        if let Some(row) = findings
+            .iter()
+            .find(|v| v["file"] == *file && v["category"] == "files" && v["confidence"] == "high")
+            && cfg!(unix)
+            && g.opaque.is_empty()
+            && removable(file, &text)
+            && !g
+                .edges
+                .iter()
+                .any(|(from, to, _)| from == file || to == file)
+            && !g.directives.iter().any(|(path, ..)| path == file)
+            && !used.contains(file)
+        {
+            changes.push(json!({"file":file,"action":"delete","reason":row["detail"]}));
+            remaining.remove(file);
+            updates.insert(file, (text, None, fs::symlink_metadata(file)?));
+            expected.retain(|v| v["file"] != *file);
+            continue;
+        }
+        if !used.contains(file) {
+            continue;
+        }
+        let names = candidates(&data["modules"], file);
+        if names.is_empty()
+            || names.iter().any(|name| {
+                !findings.iter().any(|v| {
+                    v["file"] == *file
+                        && v["detail"] == *name
+                        && matches!(v["category"].as_str(), Some("exports" | "types"))
+                })
+            })
+        {
+            continue;
+        }
+        let (edits, Some((before, after))) = plan(g, used, file, &names)? else {
+            continue;
+        };
+        changes.push(json!({"file":file,"action":"remove-export","edits":edits}));
+        updates.insert(file, (before, Some(after), fs::symlink_metadata(file)?));
+        expected.retain(|v| {
+            !(v["file"] == *file && matches!(v["category"].as_str(), Some("exports" | "types")))
+        });
+    }
+    let apply = matches!(mode, Mode::Apply) && !changes.is_empty();
+    if apply {
+        if !clean(&g.files)? {
+            return Err("working tree changed".into());
+        }
+        scope(g, None)?;
+        for (file, (before, after, _meta)) in updates {
+            if read(file)? != before {
+                return Err("input changed".into());
+            }
+            if let Some(after) = after {
+                replace(file, &before, &after)?
+            } else {
+                #[cfg(unix)]
+                remove_checked(file, &before, &_meta)?;
+            }
+        }
+        super::analyze(remaining, &["--ci".into()], Some(Mode::Verify(expected)))?;
+    }
+    println!("{}", json!({"applied":apply,"changes":changes}));
     Ok(false)
 }

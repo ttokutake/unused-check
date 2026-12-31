@@ -10,7 +10,7 @@ pnpm と Vite を使うリポジトリを読み取り専用で静的解析し、
 - まず pnpm、TypeScript／JavaScript、Vite を対象にします。GitHub Actions と Cloudflare の固有処理はそれぞれ無効化できるアダプターに分けます。
 - HTML、スクリプト、テスト、起動条件のあるワークフロー、そこから呼ばれる再利用ワークフロー、Worker の入口などから追跡します。ビルド出力は元のソースに対応付けます。
 - import、CSS の import と URL、画像、フォント、アイコン、マニフェスト、静的アセットのパスをたどります。公開ディレクトリへのコピーだけでは使用済みと判定しません。
-- 動的参照や独自の生成処理が不明でも未参照ファイルを報告します。静的に判定できた候補と確度の低い候補を区別し、未解決の参照も別に示します。自動削除はしません。
+- 動的参照や独自の生成処理が不明でも未参照ファイルを報告します。静的に判定できた候補と確度の低い候補を区別し、未解決の参照も別に示します。通常実行と CI は読み取り専用です。Rust 試作だけは、[変更案を確認](prototype/README.md#explicit-autofix)した後、明示的な `--autofix` で限定した未使用ファイルの削除と不要な export の解除ができます。
 - JS 版の明示的な除外には、Git で追跡する `.unused-check-ignore` のリポジトリ相対パスや glob、ソースの先頭コメント `// unused-check:ignore-file <reason>`（CSS、HTML、シェルでも該当のコメント記法を使用）、手動の入口指定 `unused-check:keep <reason>` が使えます。除外ファイルも入口として依存先をたどります。該当なし、不正、重複のパターンは報告します。旧コメント `unused-check:ignore` も除外に使えますが、移行を促す診断を出します。動的参照の除外は該当ファイル内に限ります。
 - ローカルと CI で、対象のビルドやスクリプトの実行、外部サービスへの接続、秘密情報の取得をせずに動作させます。CLI の整備に合わせて安定した JSON 診断と読みやすい要約を提供します。
 
@@ -25,7 +25,7 @@ pnpm と Vite を使うリポジトリを読み取り専用で静的解析し、
 | 循環 | 実行時 import の強連結成分（SCC）の試作 | 型専用と実行時の正確な解決 |
 | フレームワークとツールの入口 | スクリプト・テスト、Vite、GitHub Actions、Wrangler の初期対応 | 対応ツールの網羅的なテスト例、設定解析、プラグイン |
 | ワークスペースと本番モード | pnpm カタログ・ワークスペース検査、ローカルパッケージのサブパス、パッケージ別の依存、TS のパス別名 | モノレポ全体のグラフと解決、実行用と開発用の区別 |
-| CLI と CI | JSON レポート、アセットと動的参照の厳格モードを任意指定 | 安定した診断コード、対応方法の分かる説明、終了コード、再現可能な結果。自動削除はしない |
+| CLI と CI | JSON レポート、アセットと動的参照の厳格モードを任意指定 | 安定した診断コード、対応方法の分かる説明、終了コード、再現可能な結果。通常実行と CI では削除しない |
 
 既存の検査を置き換える前に、代表的な pnpm・Vite プロジェクトと合成テストを読み取り専用で比較し、差を確認します。
 
@@ -41,7 +41,7 @@ pnpm と Vite を使うリポジトリを読み取り専用で静的解析し、
 
 - `assets.used[path]` で到達可能なファイルから入口へさかのぼれます。ルートの Vite 設定では静的な既定 export と単純な `defineConfig` コールバックを実行せずに読みます。文字列の別名は import、CSS の URL、対象を含める glob に適用します。`false` を含む `publicDir` の指定は既定値を上書きし、解析器の明示設定が最優先です。
 - アイコンは HTML のリンク、CSS の URL、Vite の import、Worker のファイル読み込みから追跡できます。ウェブマニフェストと HTML からリンクされた JSON マニフェストではショートカットのアイコンも対象です。`favicon.ico` という名前だけでは根拠になりません。削除前にブラウザの暗黙の要求と外部利用を確認してください。
-- `assets.possibleBrowserFallbacks` では、ブラウザから暗黙に要求される可能性のある2種類を、確認済み参照や未使用候補と分けます。到達可能な HTML に対応するアイコンのリンクがなく、検出した [Vite の公開ディレクトリ](https://vite.dev/guide/assets#the-public-directory)直下に該当ファイルがあることが条件です。[HTML のファビコン探索](https://html.spec.whatwg.org/multipage/links.html#rel-icon)の `/favicon.ico` と [Apple のホーム画面用アイコン探索](https://developer.apple.com/library/archive/documentation/AppleApplications/Reference/SafariWebContent/ConfiguringWebApplications/ConfiguringWebApplications.html)の `/apple-touch-icon.png` が対象です。サイズ違い、ルート以外への配置、サーバーでの書き換えは手動確認が必要です。ビルドに含まれるだけでは実際の通信の有無や転送量は分かりません。
+- `assets.possibleBrowserFallbacks` にブラウザの暗黙の探索規約に該当する2種類の根拠を記録し、`assets.used` に含めます。到達可能な HTML に対応するアイコンのリンクがなく、検出した [Vite の公開ディレクトリ](https://vite.dev/guide/assets#the-public-directory)直下に該当ファイルがあることが条件です。[HTML のファビコン探索](https://html.spec.whatwg.org/multipage/links.html#rel-icon)の `/favicon.ico` と [Apple のホーム画面用アイコン探索](https://developer.apple.com/library/archive/documentation/AppleApplications/Reference/SafariWebContent/ConfiguringWebApplications/ConfiguringWebApplications.html)の `/apple-touch-icon.png` が対象です。サイズ違い、ルート以外への配置、サーバーでの書き換えは手動確認が必要です。ビルドに含まれるだけでは実際の通信の有無や転送量は分かりません。
 - ルートの単純な `vite build` スクリプトでは `assets.unresolved[].possibleBuild` が出力ディレクトリと整合する読み込みを示します。ループ内のリテラル、テンプレートの接頭辞、Node のディレクトリエントリーの親と名前が根拠になります。接頭辞が一致しても実行時に別の階層へ移動する可能性があります。ビルドは実行せず、出力の存在も仮定しません。動的参照の厳格モードでは失敗対象です。
 - 公開ディレクトリへの再帰的な `cpSync` から絶対 URL と追跡中のコピー元を対応付け、設定の行を示せます。ビルドモードによって通り得る経路なので、コピー先の各ファイルには利用元の確認が必要です。
 - `assets.resolvedReads` は作業ディレクトリをリポジトリのルートと仮定し、リテラル、ローカル定数、単純な Node のパス式から特定した追跡対象を記録します。`assets.optionalReads` は対応する `existsSync` 条件の内側にある未追跡の読み込み先を記録します。ディスク上の実在は確認しません。
