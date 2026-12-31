@@ -120,3 +120,50 @@ test("SVG components distinguish unused exports from orphan files in both tools"
   assert.deepEqual(knip.issues.flatMap(i=>i.exports.map(e=>e.name)),["Dead"]);
   assert.deepEqual(ours.exports.unusedExports.map(e=>e.name),["Dead"]);
 });
+
+test("pnpm catalogs, optional peer imports and missing references agree with Knip",()=>{
+  const {knip,ours}=compare({
+    "package.json":JSON.stringify({name:"probe",private:true,type:"module",scripts:{start:"node index.js"},
+      dependencies:{alpha:"catalog:",beta:"catalog:next",missing:"catalog:next"},
+      peerDependencies:{opt:"*",req:"*",spare:"*"},peerDependenciesMeta:{opt:{optional:true},spare:{optional:true}}}),
+    "pnpm-workspace.yaml":"catalog:\n  alpha: '1'\n  gamma: '2'\ncatalogs:\n  next:\n    beta: '1'\n    delta: '2'\n",
+    "index.js":'import "opt";import "req";import "alpha";import "beta";import "missing";import "not-declared";import "./broken.js";'
+  });
+  function check(key,actual,expected){
+    const names=knip.issues.flatMap(i=>i[key].map(x=>x.namespace?x.namespace+"/"+x.name:x.name)).sort();
+    assert.deepEqual(names,expected);
+    assert.deepEqual(actual.sort(),expected);
+  }
+  const d=ours.dependencies;
+  check("catalog",d.unusedCatalogEntries.map(x=>x.namespace+"/"+x.name),["default/gamma","next/delta"]);
+  check("catalogReferences",d.catalogIssues.map(x=>x.namespace+"/"+x.name),["next/missing"]);
+  check("optionalPeerDependencies",d.referencedOptionalPeers.map(x=>x.name),["opt"]);
+  check("unlisted",d.unlistedDependencies.map(x=>x.name),["not-declared"]);
+  check("unresolved",ours.modules.unresolvedImportCandidates.map(x=>x.specifier),["./broken.js"]);
+  assert.deepEqual(d.unusedDependencyCandidates,[]);
+});
+
+test("exact package imports distinguish an unused subpath from a used target",()=>{
+  const {knip,ours}=compare({
+    "package.json":JSON.stringify({name:"probe",private:true,type:"module",scripts:{start:"node index.js"},
+      imports:{"#live":"./live.js","#unused":"./used.js"}}),
+    "index.js":'import "#live"; import "./used.js";',"live.js":"export {};","used.js":"export {};"
+  });
+  assert.deepEqual(knip.issues.flatMap(i=>i.subpaths.map(x=>x.name)),["#unused"]);
+  assert.deepEqual(ours.assets.unusedSubpaths.map(x=>x.name),["#unused"]);
+  assert.deepEqual(ours.assets.unusedSuspects,[]);
+  assert.deepEqual(ours.modules.unresolvedImportCandidates,[]);
+});
+
+test("named types and namespace members match Knip on direct imports",()=>{
+  const {knip,ours}=compare({
+    "package.json":JSON.stringify({name:"types",private:true,scripts:{start:"tsx main.ts"}}),
+    "knip.json":'{"entry":["main.ts"],"project":["*.ts"]}',
+    "main.ts":'import {Helpers,type Used} from "./lib"; const n:Used=Helpers.live();console.log(n);',
+    "lib.ts":'export type Used=number; export interface Spare { n:number } export namespace Helpers {export function live(){return 1} export function dead(){return 2}}'
+  });
+  assert.deepEqual(knip.issues.flatMap(i=>i.types.map(x=>x.name)),["Spare"]);
+  assert.deepEqual(ours.exports.unusedTypes.map(x=>x.name),["Spare"]);
+  assert.deepEqual(knip.issues.flatMap(i=>i.namespaceMembers.map(x=>x.name)),["dead"]);
+  assert.deepEqual(ours.members.namespaceMembers.map(x=>x.name),["dead"]);
+});

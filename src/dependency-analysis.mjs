@@ -33,9 +33,14 @@ export function analyzeDependencies(root,graph,imports) {
   if(paths.has("pnpm-workspace.yaml"))try{workspace=yaml(read("pnpm-workspace.yaml"))??{};}catch{diagnostics.push({file:"pnpm-workspace.yaml",reason:"invalid workspace configuration"});}
   const workspacePatterns=Array.isArray(workspace.packages)?workspace.packages:[];
   const memberNames=new Map();
+  const catalogs=new Map(Object.entries(workspace.catalogs??{}));
+  if(workspace.catalog)catalogs.set("default",workspace.catalog);
+  const catalogUses=new Set(), unusedCatalogEntries=[], referencedOptionalPeers=[];
+  const inWorkspace=dir=>dir==="." || (workspacePatterns.some(p=>typeof p==="string"&&!p.startsWith("!")&&picomatch.isMatch(dir,p)) &&
+    !workspacePatterns.some(p=>typeof p==="string"&&p.startsWith("!")&&picomatch.isMatch(dir,p.slice(1))));
   for(const [file,pkg] of manifests)if(typeof pkg.name==="string"){
     const dir=posix.dirname(file);
-    if(file==="package.json"||workspacePatterns.some(p=>typeof p==="string"&&!p.startsWith("!")&&picomatch.isMatch(dir,p))&&!workspacePatterns.some(p=>typeof p==="string"&&p.startsWith("!")&&picomatch.isMatch(dir,p.slice(1))))memberNames.set(pkg.name,file);
+    if(inWorkspace(dir))memberNames.set(pkg.name,file);
   }
   const used=new Map(),externalBinaries=[],unlistedBins=[],catalogIssues=[];
   const owner=file=>{
@@ -101,9 +106,10 @@ export function analyzeDependencies(root,graph,imports) {
     for(const script of Object.values(pkg.scripts??{}))command(file,file,script);
     for(const [group,entries] of groups.map(g=>[g,pkg[g]??{}]))for(const [name,version] of Object.entries(entries)){
       if(typeof version!=="string")continue;
-      if(version.startsWith("catalog:")){
-        const catalogName=version.slice("catalog:".length),values=catalogName?workspace.catalogs?.[catalogName]:workspace.catalog;
-        if(!Object.hasOwn(values??{},name))catalogIssues.push({file,group,name,reference:version,reason:"catalog dependency is missing"});
+      if(version.startsWith("catalog:") && inWorkspace(posix.dirname(file))){
+        const namespace=version.slice("catalog:".length)||"default", values=catalogs.get(namespace);
+        catalogUses.add(JSON.stringify([namespace,name]));
+        if(!Object.hasOwn(values??{},name))catalogIssues.push({file,group,name,reference:version,namespace,reason:"catalog dependency is missing"});
       }
       if(version.startsWith("workspace:")&&!memberNames.has(name)&&!version.startsWith("workspace:../")&&!version.startsWith("workspace:./"))
         catalogIssues.push({file,group,name,reference:version,reason:"workspace package name not found"});
@@ -136,6 +142,11 @@ export function analyzeDependencies(root,graph,imports) {
       }catch{diagnostics.push({file,reason:"invalid TypeScript configuration"});}
     }
   }
+  for(const [namespace,entries] of catalogs){
+    if(!entries || typeof entries!=="object" || Array.isArray(entries))continue;
+    for(const name of Object.keys(entries))if(!catalogUses.has(JSON.stringify([namespace,name])))
+      unusedCatalogEntries.push({file:"pnpm-workspace.yaml",namespace,name});
+  }
   const usedDependencies=[],unusedDependencyCandidates=[],unlistedDependencies=[];
   for(const [k,refs] of used){
     const [file,name]=JSON.parse(k);
@@ -143,8 +154,16 @@ export function analyzeDependencies(root,graph,imports) {
   }
   for(const [file,pkg] of manifests)for(const group of groups)for(const name of Object.keys(pkg[group]??{})){
     const refs=used.get(JSON.stringify([file,name]));
+    if(group==="peerDependencies" && pkg.peerDependenciesMeta?.[name]?.optional===true){
+      if(refs){
+        usedDependencies.push({file,group,name,refs});
+        const imports=refs.filter(ref=>ref.specifier);
+        if(imports.length)referencedOptionalPeers.push({file,name,refs:imports});
+      }
+      continue;
+    }
     if(refs)usedDependencies.push({file,group,name,refs});
     else unusedDependencyCandidates.push({file,group,name});
   }
-  return {usedDependencies,unusedDependencyCandidates,unlistedDependencies,unlistedBinaryCandidates:unlistedBins,externalBinaries,catalogIssues,diagnostics,workspaceMembers:[...memberNames].map(([name,path])=>({name,path})),coverage:"static imports, recognized script commands, Vitest coverage, tsconfig types/extends, pnpm catalog and workspace declarations; plugin and workspace entry reachability still incomplete"};
+  return {unusedCatalogEntries,referencedOptionalPeers,usedDependencies,unusedDependencyCandidates,unlistedDependencies,unlistedBinaryCandidates:unlistedBins,externalBinaries,catalogIssues,diagnostics,workspaceMembers:[...memberNames].map(([name,path])=>({name,path})),coverage:"static imports, recognized script commands, Vitest coverage, tsconfig types/extends, pnpm catalog and workspace declarations; plugin and workspace entry reachability still incomplete"};
 }

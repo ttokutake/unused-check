@@ -51,11 +51,12 @@ export function analyze(root, {
   const build=viteBuild(pkgData,vite);
   const hasVite=vite.file || build || pkgData?.devDependencies?.vite || pkgData?.dependencies?.vite;
   const pages=new Map();
-  const runtime=runtimeReads();
+  const runtime=runtimeReads(githubActions!==false);
   const resolvedReads=[], optionalReads=[], runtimeBindings=[], runtimeUrls=[];
-  const localModules=Object.create(null);
+  const localModules=Object.create(null), subpathRefs=[];
   function localImport(from,specifier,why) {
     const target=aliasTarget(vite.aliases,specifier.split(/[?#]/)[0]);
+    if(!target && specifier.startsWith("#"))subpathRefs.push({from,specifier});
     const resolved=target ? model.resolveModule("index.html","./"+target) : model.resolveModule(from,specifier);
     if(target) {
       why+=" via Vite alias "+specifier;
@@ -480,6 +481,15 @@ export function analyze(root, {
   const used=new Map([...roots].map(([f,why])=>[f,[{file:f,why}]]));
   const queue=[...roots.keys()];
   for(let i=0;i<queue.length;i++){const from=queue[i];for(const [to,why] of edges.get(from)??[]){if(!used.has(to)){used.set(to,[...used.get(from),{file:to,why}]);queue.push(to);}}}
+  const unusedSubpaths=[];
+  for(const pkg of model.packages.values()){
+    for(const [name,target] of Object.entries(pkg.data.imports??{})){
+      if(!name.startsWith("#") || name.includes("*") || typeof target!=="string" ||
+          !target.startsWith("./") || target.split("/").includes(".."))continue;
+      if(!subpathRefs.some(r=>used.has(r.from) && r.specifier===name && model.containingPackage(r.from)===pkg))
+        unusedSubpaths.push({file:pkg.file,name,target});
+    }
+  }
   runtime.connect(used);
   const suppressedUnknown=unknown.filter(u=>ignored.has(u.file));
   const reachableUnknown=unknown.filter(u=>!ignored.has(u.file)&&(used.has(u.file)||!files.has(u.file)));
@@ -502,7 +512,7 @@ export function analyze(root, {
     runtimeBindings:runtimeBindings.filter(r=>used.has(r.file)),
     optionalReads:optionalReads.filter(r=>used.has(r.file)),
     resolvedReads:resolvedReads.filter(r=>used.has(r.file)),
-    possibleBrowserFallbacks, used:Object.fromEntries(used), localModules, possibleDynamicReferences,
+    unusedSubpaths, possibleBrowserFallbacks, used:Object.fromEntries(used), localModules, possibleDynamicReferences,
     candidates:reachableUnknown.length?[]:candidates, uncertain:reachableUnknown.length?candidates:[],
     unusedSuspects:candidates, unresolved:reachableUnknown, suppressedUnknown, diagnostics,
     manual:Object.fromEntries(manual), ignored:Object.fromEntries(ignored)

@@ -96,6 +96,11 @@ export function createProjectModel(files,read){
         if(results.length)return results;
       }
     }
+    if(spec.startsWith("#") && pkg && Object.hasOwn(pkg.data.imports??{},spec)){
+      const target=pkg.data.imports[spec];
+      if(typeof target==="string" && target.startsWith("./") && !target.split("/").includes(".."))
+        return [matchPath(posix.join(pkg.dir,target))].filter(Boolean);
+    }
     const dep=workspacePackage(spec);
     if(dep){
       const name=dep.data.name;

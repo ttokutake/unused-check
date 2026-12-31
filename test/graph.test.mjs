@@ -844,3 +844,38 @@ test("Playwright paths require the test import and the matching callback paramet
   const g=analyze(f.root,{tracked:f.tracked});
   assert.deepEqual(g.unresolved.map(x=>x.runtimeOrigin?.kind),["Playwright download","Playwright outputPath",undefined,undefined]);
 });
+
+test("runner input evidence follows direct callers without reading environment values",()=>{
+  const f=fixture({"package.json":'{"scripts":{"start":"node main.js"}}',
+    "main.js":'import {join} from "node:path";import {readFileSync} from "node:fs";\n'+
+      'function config(dir){readFileSync(join(dir,"file.json"));}\n'+
+      'function build(env){const {RUNNER_TEMP: temp}=env; const dir=join(temp,"build");config(dir);}\n'+
+      'function other(env){const config=custom; config(join(env.RUNNER_TEMP,"other"));}\n'+
+      'const {GITHUB_EVENT_PATH:event}=process.env; readFileSync(event);\n'+
+      'function shadow(process){readFileSync(process.env.GITHUB_EVENT_PATH); }\nreadFileSync(join(process.env.RUNNER_TEMP,"file"));'});
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.equal(g.unresolved.length,4);
+  assert.deepEqual(g.unresolved[0].possibleCallers,[{kind:"RUNNER_TEMP parameter",line:3,callLine:3}]);
+  assert.deepEqual(g.unresolved[1].runtimeOrigin,{kind:"GITHUB_EVENT_PATH",line:5});
+  assert.equal(g.unresolved[2].runtimeOrigin,undefined);
+  const off=analyze(f.root,{tracked:f.tracked,githubActions:false});
+  assert.equal(off.unresolved.length,4);
+  assert.ok(off.unresolved.every(x=>!x.possibleCallers && !x.runtimeOrigin));
+});
+
+test("catalog usage and exact subpaths are scoped to the declaring workspace",async()=>{
+  const {analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const f=fixture({
+    "package.json":'{"scripts":{"start":"node index.js"},"imports":{"#a":"./root.js","#skip/*":"./*.js"}}',
+    "index.js":'import "#a";',"root.js":"",
+    "pnpm-workspace.yaml":"packages: ['packages/*', '!packages/excluded']\ncatalogs:\n  default:\n    dep: '1'\n  other:\n    dep: '2'\n",
+    "packages/a/package.json":'{"dependencies":{"dep":"catalog:"},"imports":{"#a":"./unused.js"}}',
+    "packages/a/dead.js":'import "#a";',"packages/a/unused.js":"",
+    "packages/excluded/package.json":'{"dependencies":{"dep":"catalog:other"}}'
+  });
+  const graph=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(graph.unusedSubpaths,[{file:"packages/a/package.json",name:"#a",target:"./unused.js"}]);
+  const report=analyzeDependencies(f.root,graph,{observedDependencies:{}});
+  assert.deepEqual(report.catalogIssues,[]);
+  assert.deepEqual(report.unusedCatalogEntries,[{file:"pnpm-workspace.yaml",namespace:"other",name:"dep"}]);
+});
