@@ -113,6 +113,7 @@ struct Run {
     line: usize,
     anchor: Option<usize>,
     command: Option<String>,
+    directory: String,
 }
 fn workflow_runs(text: &str) -> Vec<Run> {
     let mut anchors = BTreeMap::<&str, (usize, String)>::new();
@@ -120,6 +121,10 @@ fn workflow_runs(text: &str) -> Vec<Run> {
     let mut remaining = 4 * 1024 * 1024usize;
     let mut steps = None;
     let mut step_key = None;
+    let mut step = 0;
+    let mut parents = Vec::<(usize, &str, usize)>::new();
+    // Mapping order is immaterial. Resolve defaults only after collecting all keys.
+    let mut directories = BTreeMap::new();
 
     let mut lines = text.lines().enumerate().peekable();
     let mut runs = Vec::new();
@@ -141,11 +146,39 @@ fn workflow_runs(text: &str) -> Vec<Run> {
         }
         if list_item && steps.is_some() && step_key.is_none_or(|previous| indent <= previous) {
             step_key = Some(indent);
+            step = index + 1;
         }
         let Some((key, value)) = mapping.split_once(':') else {
             continue;
         };
         let key = key.trim();
+        while parents.last().is_some_and(|(level, _, _)| *level >= indent) {
+            parents.pop();
+        }
+        let job = match parents.as_slice() {
+            [(_, "jobs", _), (_, _, id), ..] => *id,
+            _ => 0,
+        };
+        if key == "working-directory" {
+            let scope = match parents.as_slice() {
+                [(_, "defaults", _), (_, "run", _)] => Some(0),
+                [(_, "jobs", _), (_, _, _), (_, "defaults", _), (_, "run", _)] => Some(job),
+                _ if step_key == Some(indent) => Some(step),
+                _ => None,
+            };
+            if let Some(scope) = scope {
+                let raw = value.trim().split(" #").next().unwrap().trim();
+                let dir = raw
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .or_else(|| raw.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                    .unwrap_or(raw);
+                directories.insert(scope, dir);
+            }
+        }
+        if value.trim().is_empty() || value.trim_start().starts_with('#') {
+            parents.push((indent, key, index + 1));
+        }
         if key == "steps" {
             steps = Some(indent);
         }
@@ -159,11 +192,16 @@ fn workflow_runs(text: &str) -> Vec<Run> {
                     remaining -= s.len();
                     s.clone()
                 });
-                runs.push(Run {
-                    line: index + 1,
-                    anchor: resolved.map(|(n, _)| *n),
-                    command,
-                });
+                runs.push((
+                    job,
+                    step,
+                    Run {
+                        directory: String::new(),
+                        line: index + 1,
+                        anchor: resolved.map(|(n, _)| *n),
+                        command,
+                    },
+                ));
             }
             continue;
         }
@@ -203,14 +241,28 @@ fn workflow_runs(text: &str) -> Vec<Run> {
             anchors.insert(name, (index + 1, command.clone()));
         }
         if is_run {
-            runs.push(Run {
-                line: index + 1,
-                anchor: None,
-                command: Some(command),
-            });
+            runs.push((
+                job,
+                step,
+                Run {
+                    directory: String::new(),
+                    line: index + 1,
+                    anchor: None,
+                    command: Some(command),
+                },
+            ));
         }
     }
-    runs
+    runs.into_iter()
+        .map(|(job, step, mut run)| {
+            run.directory = [step, job, 0]
+                .into_iter()
+                .find_map(|key| directories.get(&key).copied())
+                .unwrap_or(".")
+                .into();
+            run
+        })
+        .collect()
 }
 
 struct Graph {
@@ -358,6 +410,7 @@ impl Graph {
                     line: line_no,
                     anchor,
                     command: run,
+                    directory,
                 } in workflow_runs(&read(&f)?)
                 {
                     let Some(run) = run else {
@@ -372,7 +425,27 @@ impl Graph {
                     if let Some(def) = anchor {
                         why.push_str(&format!(" from anchor at line {def}"));
                     }
-                    self.shell_paths(&f, "package.json", &run, line_no, &why);
+                    let Some(dir) = relative_output("", &directory).filter(|_| {
+                        !directory.is_empty() && !directory.contains(['$', '*', '&', '~'])
+                    }) else {
+                        if run.split_whitespace().any(|w| {
+                            matches!(w, "node" | "tsx" | "bash" | "sh" | "python" | "python3")
+                        }) {
+                            self.warnings.push((
+                                f.clone(),
+                                line_no,
+                                "unknown workflow working-directory".into(),
+                            ));
+                        }
+                        continue;
+                    };
+                    let base = if dir.is_empty() {
+                        "package.json".to_string()
+                    } else {
+                        why.push_str(&format!(" in {dir}"));
+                        format!("{dir}/package.json")
+                    };
+                    self.shell_paths(&f, &base, &run, line_no, &why);
                     for line in run.lines().map(str::trim).filter(|s| !s.starts_with('#')) {
                         for args in workspace::script_commands(line) {
                             let argv = workspace::command_args(&args);
@@ -380,14 +453,14 @@ impl Graph {
                             if let Some((tool, rest)) = argv.split_first() {
                                 match tool.as_str() {
                                     "node" | "tsx" => {
-                                        self.node_command(&f, "package.json", rest, line_no, &why)
+                                        self.node_command(&f, &base, rest, line_no, &why)
                                     }
                                     "python" | "python3" | "bash" | "sh" => {
                                         if let Some(path) = rest.first()
                                             && !path.starts_with('-')
                                             && !path.contains('$')
                                         {
-                                            self.connect(&f, "package.json", path, &why);
+                                            self.connect(&f, &base, path, &why);
                                         }
                                     }
                                     _ => {}

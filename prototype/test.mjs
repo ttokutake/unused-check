@@ -632,3 +632,52 @@ test("simple shell substitutions respect literal quotes and comments",t=>{
   for(const path of ["compute.js","version.js","trap.js"])put(path);
   assert.deepEqual(check(1).unused,["trap.js"]);
 });
+
+test("Actions directory precedence selects only the script executed by each step",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const {put,check,cwd}=project(t);
+  const paths=["app/check.mjs","check.mjs","job/check.mjs","wf/check.mjs"];
+  for(const path of paths)put(path,'throw Error("fixture must never execute");');
+  put("package.json","{}");
+  const f=".github/workflows/test.yml";
+  for(const [workflow,job,step,expected] of [
+    [false,false,"","check.mjs"],
+    [false,false,"./app","app/check.mjs"],
+    [true,false,"","wf/check.mjs"],
+    [true,true,"","job/check.mjs"],
+    [true,true,"./app","app/check.mjs"],
+    [true,true,"${{ matrix.dir }}",null]
+  ]){
+    put(f,[
+      "on: push","jobs:","  ci:","    runs-on: ubuntu-latest","    steps:",
+      "      - run: node ./check.mjs",
+      ...(step?["        working-directory: "+step]:[]),
+      ...(job?["    defaults:","      run:","        working-directory: ./job"]:[]),
+      ...(workflow?["defaults:","  run:","    working-directory: ./wf"]:[])
+    ].join("\n"));
+    const unused=paths.filter(path=>path!==expected);
+    const rust=check(1),js=analyze(cwd);
+    assert.deepEqual(rust.unused,unused);
+    assert.deepEqual(js.unusedSuspects,unused);
+    if(expected){
+      assert.ok(rust.edges.some(([from,to])=>from===f&&to===expected));
+    }else{
+      assert.equal(rust.unresolved[0][2],"unknown workflow working-directory");
+      assert.equal(js.unresolved[0].reason,"unknown workflow working-directory");
+    }
+  }
+  put(f,"on: push\njobs:\n  ci:\n    steps:\n      - working-directory: ./app\n        run: node check.mjs\n      - run: node ./check.mjs");
+  assert.deepEqual(check(1).unused,["job/check.mjs","wf/check.mjs"]);
+  assert.deepEqual(analyze(cwd).unusedSuspects,["job/check.mjs","wf/check.mjs"]);
+});
+
+test("workspace npm scripts use the member directory for bare file paths",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const {put,check,cwd}=project(t);
+  put("package.json",'{"workspaces":["app"]}');
+  put("app/package.json",'{"name":"app","scripts":{"check":"node check.mjs"}}');
+  put("app/check.mjs");
+  put("check.mjs");
+  assert.deepEqual(check(1).unused,["check.mjs"]);
+  assert.deepEqual(analyze(cwd).unusedSuspects,["check.mjs"]);
+});

@@ -128,7 +128,7 @@ export function analyze(root, {
       ref(from,normalized,reason);
       return;
     }
-    if(based==="." || !raw.startsWith(".")) variants.add(posix.normalize(raw));
+    if(reason!=="script command" && (based==="." || !raw.startsWith("."))) variants.add(posix.normalize(raw));
     for(const v of [...variants]) for(const suffix of ext) {variants.add(v+suffix);variants.add(posix.join(v,"index"+suffix));}
     for(const v of variants) if(files.has(v)) ref(from,v,reason);
     if(directory) for(const f of files) { if(f.startsWith(normalized.replace(/\/$/,"")+"/")) ref(from,f,reason); }
@@ -347,7 +347,12 @@ export function analyze(root, {
       const v=tokens[j]?.replace(/^["']|["']$/g,"");
       if(!v||v.startsWith("-"))continue;
       if(v.includes("$"))unknown.push({file:from,reason:"dynamic script command",expression:v});
-      else if(media.test(v))resolveRef(from,v,"script command",{based:cwd});
+      else if(media.test(v)){
+        if(typeof cwd!=="string"||!cwd||/[$*~]/.test(cwd)||posix.isAbsolute(cwd)||/^\.\.(?:\/|$)/.test(posix.normalize(cwd))){
+          unknown.push({file:from,reason:"unknown workflow working-directory"});
+        }
+        else resolveRef(from,v,"script command",{based:cwd});
+      }
     }
   }
   function conventionalTests(from, scripts) {
@@ -385,11 +390,11 @@ export function analyze(root, {
         if(files.has(p))ref(file,p,"GitHub Actions reusable workflow");
         else for(const name of ["action.yml","action.yaml"])if(files.has(posix.join(p,name)))ref(file,posix.join(p,name),"GitHub Actions local action");
       }
-      const dir=node["working-directory"]??cwd;
+      const dir=node["working-directory"]??node.defaults?.run?.["working-directory"]??cwd;
       if(typeof node.run==="string")command(file,node.run,dir);
       for(const value of Object.values(node))visit(value,dir);
     }
-    visit(data,data?.defaults?.run?.["working-directory"]??".");
+    visit(data);
   }
   const pkg="package.json";
   if(files.has(pkg))rootFile(pkg,"package manifest");
