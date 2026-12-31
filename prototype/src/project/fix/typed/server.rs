@@ -233,46 +233,10 @@ fn calls(text: &str, name: &str, entry: &str, exported: bool) -> Result<(usize, 
     }
     let scope = body.ok_or("no retained entry")?;
     let start = offset.ok_or("missing helper")?;
-    let id = sem
-        .scoping()
-        .get_root_binding(name.into())
-        .ok_or("unknown function")?;
-    let mut refs = vec![];
-    for r in sem.symbol_references(id) {
-        let span = sem.reference_span(r);
-        if !scope.contains_inclusive(span)
-            || !matches!(sem.nodes().parent_kind(r.node_id()),AstKind::CallExpression(c) if c.callee.span()==span && !c.optional)
-        {
-            return Err("indirect helper use".into());
-        }
-        refs.push(span.start as usize);
-    }
-    if refs.is_empty()
-        || text.matches(name).count() != refs.len() + 1
-        || sem
-            .nodes()
-            .iter()
-            .filter(|n| matches!(n.kind(),AstKind::BindingIdentifier(b) if b.name==name))
-            .count()
-            != 1
-    {
-        return Err("ambiguous local calls".into());
-    }
+    let refs = local_calls(sem, text, name, &[scope])?;
     Ok((start, refs))
 }
 
 pub(super) fn edit(text: &str, name: &str, entry: &str) -> Result<(String, usize)> {
-    let (start, refs) = calls(text, name, entry, true)?;
-    let mut after = text.to_owned();
-    after.replace_range(start..start + "export ".len(), "");
-    let (offset, updated) = calls(&after, name, entry, false)?;
-    if start != offset
-        || !updated
-            .iter()
-            .map(|p| if *p >= start { p + "export ".len() } else { *p })
-            .eq(refs)
-    {
-        return Err("helper references changed".into());
-    }
-    Ok((after, start))
+    edit_helper(text, |source, public| calls(source, name, entry, public))
 }

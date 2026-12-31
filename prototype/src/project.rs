@@ -1498,6 +1498,9 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
             // 書き込み前の再解析では、変更候補のモジュールだけをメモリ上で置換する。
             match &mode {
                 Some(fix::Mode::Trial(file, text)) if file == &f => g.module(&f, text, ci_mode)?,
+                Some(fix::Mode::TrialBatch(edits)) if edits.contains_key(&f) => {
+                    g.module(&f, &edits[&f], ci_mode)?
+                }
                 _ => g.module(&f, &read(&f)?, ci_mode)?,
             }
         }

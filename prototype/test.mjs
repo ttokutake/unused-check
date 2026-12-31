@@ -1562,3 +1562,73 @@ test("同名の束縛・間接利用・外部公開・不明な入口を持つ�
     unchanged();
   }
 });
+
+const workflowApp={
+  "package.json":JSON.stringify({type:"module",private:true}),
+  "src/main.ts":"const ready=true;",
+  "index.html":'<script type="module" src="/src/main.ts"></script>',
+  ".github/workflows/test.yml":"on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node tools/run.mjs\n      - run: node tools/run.test.mjs\n",
+  "tools/run.mjs":'import { execute } from "./lib/main.mjs"; if (import.meta.main) execute();',
+  "tools/run.test.mjs":'import test from "node:test"; import { execute } from "./lib/main.mjs"; test("fixture",()=>execute());',
+  "tools/lib/main.mjs":'import { check } from "./validate.mjs";\nexport function normalize(x){return x.trim()}\nexport function execute(){return check(normalize("ok"))}',
+  "tools/lib/validate.mjs":'// テスト入力\r\nexport function valid(x){return x.length>0}\r\nexport function check(x){return valid(x)}'
+};
+test("通常のワークフローとテストからたどれる別々の補助関数を同時に非公開にする",t=>{
+  const {cwd,inspect,unchanged,git}=committed(t,workflowApp,false);
+  assert.equal(inspect(1,"--ci").errors,2);
+  const plan=inspect(0,"--preview");
+  unchanged();
+  assert.deepEqual(plan.changes.map(c=>c.edits[0].name).sort(),["normalize","valid"]);
+  assert.deepEqual(inspect(0,"--autofix"),{...plan,applied:true});
+  for(const c of plan.changes){
+    assert.equal(c.action,"remove-export");
+    assert.equal(readFileSync(join(cwd,c.file),"utf8"),workflowApp[c.file].replace("export function","function"));
+  }
+  assert.equal(git("diff","--cached","--name-only"),"");
+  assert.equal(inspect(0,"--ci").errors,0);
+  assert.deepEqual(inspect(0,"--autofix").changes,[]);
+});
+
+test("公開・動的な利用・除外・入口や束縛の不一致はワークフロー修正全体を止める",t=>{
+  const cli=workflowApp["tools/run.mjs"],file="tools/lib/validate.mjs",source=workflowApp[file];
+  for(const change of [
+    {"package.json":JSON.stringify({private:true,type:"module",exports:"./tools/lib/validate.mjs"})},
+    {"package.json":JSON.stringify({private:false,type:"module"})},
+    {"tools/run.mjs":cli.replace("import.meta.main","true")},
+    {"tools/run.mjs":cli+'import(name);'},
+    {"tools/run.mjs":cli+'export * from "./lib/validate.mjs";'},
+    {"tools/run.mjs":cli+'import * as mod from "./lib/validate.mjs";console.log(mod);'},
+    {"tools/run.test.mjs":'import test from "node:test";test("x",()=>{});'},
+    {[file]:source.replace("return valid(x)","const handler=valid;return handler(x)")},
+    {[file]:source.replace("return valid(x)","{let valid=true;void valid}return valid(x)")},
+    {[file]:source.replace("export function check","function check")},
+    {[file]:"// unused-check:ignore-file 外部から利用\n"+source},
+    {".unused-check-ignore":file+" # 外部から利用"},
+    {"vite.config.ts":"export default {plugins:[custom()]};"}
+  ]){
+    const {run,unchanged}=committed(t,{...workflowApp,...change},false);
+    const out=run("--autofix");
+    if(out.status===0)assert.deepEqual(JSON.parse(out.stdout).changes,[]);
+    else assert.equal(out.status,2,out.stderr);
+    unchanged();
+  }
+  const {put,inspect,git}=committed(t,workflowApp,false);
+  put(file,source+"\n");
+  assert.deepEqual(inspect(0,"--autofix").changes,[]);
+  assert.equal(git("diff","--name-only").trim(),file);
+});
+
+test("外部ツールのパス解決と動的なモジュール利用を区別する",t=>{
+  for(const [specifier,allowed] of [['"@fixture/tool/bin.js"',true],['name',false],['"./lib/main.mjs"',false]]){
+    const files={...workflowApp,
+      "package.json":JSON.stringify({private:true,type:"module",devDependencies:{"@fixture/tool":"1.0.0"}}),
+      "tools/run.test.mjs":workflowApp["tools/run.test.mjs"]+
+        'import { createRequire } from "node:module"; createRequire(import.meta.url).resolve('+specifier+');'
+    };
+    const {run,unchanged}=committed(t,files,false);
+    const result=run("--preview");
+    assert.equal(result.status,allowed?0:2,result.stderr||result.stdout);
+    if(allowed)assert.equal(JSON.parse(result.stdout).changes.length,2);
+    unchanged();
+  }
+});
