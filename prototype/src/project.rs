@@ -1550,7 +1550,11 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         return Err("export fix requires an exclusive project option".into());
     }
     let args = if fix.is_some() { &args[..0] } else { args };
-    let ci_mode = args.iter().any(|a| a == "--ci");
+    let files_only = args.iter().any(|a| a == "--files");
+    if files_only && args.iter().filter(|a| *a == "--files").count() > 1 {
+        return Err("duplicate --files".into());
+    }
+    let ci_mode = files_only || args.iter().any(|a| a == "--ci");
     let markdown = args.iter().any(|a| a == "--format=markdown");
     if args.iter().filter(|a| a.starts_with("--format=")).count() > 1
         || args
@@ -1576,6 +1580,7 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         !matches!(
             a.as_str(),
             "--ci"
+                | "--files"
                 | "--format=json"
                 | "--format=markdown"
                 | "--strict-dynamic"
@@ -1782,7 +1787,7 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         return fix::run(&g, &used, &report, target, apply);
     }
     if ci_mode {
-        return ci::report(&g, &used, &report, markdown, mode);
+        return ci::report(&g, &used, &report, markdown, files_only, mode);
     }
     println!("{report}");
     Ok(!candidates.is_empty()

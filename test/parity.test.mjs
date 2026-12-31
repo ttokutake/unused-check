@@ -26,6 +26,11 @@ function compare(files,args=[]) {
       const probe=spawnSync(binary,["--project"],{cwd:root,encoding:"utf8"});
       assert.ok([0,1].includes(probe.status),probe.stderr||probe.error?.message);
       result.native=JSON.parse(probe.stdout);
+      // 除外のない比較用プロジェクトでは、ファイル限定の判定も同じ集合になる。
+      const scoped=spawnSync(binary,["--files"],{cwd:root,encoding:"utf8"});
+      assert.equal(scoped.status,result.native.unused.length?1:0,scoped.stderr||scoped.stdout);
+      const report=JSON.parse(scoped.stdout);
+      assert.deepEqual(report.findings.map(x=>x.file).sort(),[...result.native.unused].sort());
     }
     return result;
   } finally {rmSync(root,{recursive:true,force:true});}

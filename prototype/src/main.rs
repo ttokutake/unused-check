@@ -18,6 +18,9 @@ const EXT: [&str; 8] = [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".
 
 fn run() -> Result<bool, Box<dyn Error>> {
     let mut todo: Vec<String> = env::args().skip(1).collect();
+    if todo.first().is_some_and(|a| a == "--files") {
+        todo.insert(0, "--project".into());
+    }
     let project = todo.first().is_some_and(|a| a == "--project");
     let output = Command::new("git")
         .args(["ls-files", "-z", "--", if project { "." } else { "src/" }])

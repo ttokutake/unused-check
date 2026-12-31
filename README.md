@@ -2,6 +2,8 @@
 
 Rust 試作の [CI 判定と理由付き除外](prototype/README.md#confidence-based-ci-preview)では、未除外の未使用候補や静的な未解決 import があれば失敗します。動的参照だけでは失敗しません。JS 版の終了条件は従来どおりです。
 
+`knip --files` からの移行を試す場合、Rust 試作の `unused-check-probe --files` で未使用ファイルと無効な除外に判定を限定できます。画像や CSS などの追跡資材も対象です。
+
 pnpm と Vite を使うリポジトリを読み取り専用で静的解析し、未使用候補と判定の根拠を示します。Knip を独立した実装で置き換えるのが目標です。Knip は開発時の比較だけに使い、解析器からは呼び出しません。
 
 <a id="design-and-rollout"></a>
