@@ -1,0 +1,619 @@
+use super::{EXT, tracked::Resolver};
+use oxc_allocator::Allocator;
+use oxc_ast::{
+    AstKind,
+    ast::{Argument, Expression},
+};
+use oxc_parser::{ParseOptions, Parser};
+use oxc_semantic::SemanticBuilder;
+use oxc_span::{GetSpan, SourceType};
+use regex::Regex;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    error::Error,
+    fs,
+    path::Path,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+fn script(f: &str) -> bool {
+    EXT.iter().any(|ext| f.ends_with(ext))
+}
+fn read(f: &str) -> Result<String> {
+    let p = std::env::current_dir()?.canonicalize()?.join(f);
+    if p.canonicalize()? != p || !p.is_file() {
+        return Err(format!("unsafe input {f}").into());
+    }
+    Ok(fs::read_to_string(p)?)
+}
+fn capture<'a>(s: &'a str, re: &str) -> Option<&'a str> {
+    Regex::new(re)
+        .unwrap()
+        .captures(s)?
+        .get(1)
+        .map(|m| m.as_str())
+}
+
+struct Graph {
+    files: HashSet<String>,
+    resolver: Resolver,
+    public: Option<String>,
+    worker: Option<String>,
+    roots: BTreeMap<String, String>,
+    edges: BTreeSet<(String, String, String)>,
+    warnings: Vec<(String, usize, String)>,
+    ignored: BTreeSet<String>,
+    diagnostics: Vec<String>,
+}
+impl Graph {
+    fn root(&mut self, f: &str, why: &str) {
+        let f = f.trim_start_matches("./");
+        if self.files.contains(f) {
+            self.roots.insert(f.into(), why.into());
+        }
+    }
+    fn link(&mut self, from: &str, base: &str, spec: &str, why: &str) {
+        self.connect(from, base, spec, why);
+    }
+    fn connect(&mut self, from: &str, base: &str, spec: &str, why: &str) -> bool {
+        let path = spec.split(['?', '#']).next().unwrap();
+        if path.is_empty() || path.starts_with("//") || path.contains(':') {
+            return false;
+        }
+        let mut dest = None;
+        if (path.starts_with('/') || base == "index.html")
+            && let Some(dir) = &self.public
+        {
+            let f = format!("{dir}/{}", path.trim_start_matches('/'));
+            if self.files.contains(&f) {
+                dest = Some(f);
+            }
+        }
+        let resolved = dest.or_else(|| {
+            if let Some(relative) = path.strip_prefix('/') {
+                Some(relative.into())
+            } else {
+                self.resolver.resolve(base, &format!("./{path}"))
+            }
+        });
+        if let Some(target) = resolved.filter(|t| self.files.contains(t)) {
+            self.edges.insert((from.into(), target, why.into()));
+            true
+        } else {
+            false
+        }
+    }
+    fn commands(&mut self, actions: bool) -> Result<()> {
+        let command = Regex::new(
+            r"(?:^|^run:\s+|^[- ]+run:\s+|\$\(|&&\s*|`)node\s+(?:--\S+\s+)*([\w./-]+\.[cm]?[jt]sx?)\b",
+        )?;
+        for f in self.files.iter().cloned().collect::<BTreeSet<_>>() {
+            let workflow = actions
+                && f.starts_with(".github/workflows/")
+                && (f.ends_with(".yml") || f.ends_with(".yaml"));
+            if workflow || f == "README.md" {
+                for line in read(&f)?
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.starts_with('#'))
+                {
+                    for c in command.captures_iter(line) {
+                        self.root(&c[1], &format!("node command in {f}"))
+                    }
+                }
+            }
+            if f == "tsconfig.json" || f.ends_with("/tsconfig.json") {
+                let dir = Path::new(&f).parent();
+                if let Ok(ts) = serde_json::from_str::<Value>(&read(&f)?)
+                    && ts["include"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|p| p == "*.ts"))
+                    && ts.get("exclude").is_none()
+                {
+                    for path in &self.files {
+                        if path.ends_with(".d.ts") && Path::new(path).parent() == dir {
+                            self.roots.insert(path.clone(), f.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn entries(&mut self, cloudflare: bool) -> Result<()> {
+        self.root("index.html", "HTML entry");
+        if self.files.contains("package.json") {
+            let pkg: Value = serde_json::from_str(&read("package.json")?)?;
+            for v in [&pkg["main"], &pkg["bin"]]
+                .into_iter()
+                .chain(pkg["bin"].as_object().into_iter().flat_map(|o| o.values()))
+            {
+                if let Some(f) = v.as_str() {
+                    self.root(f, "package.json main/bin")
+                }
+            }
+            for cmd in pkg["scripts"]
+                .as_object()
+                .into_iter()
+                .flat_map(|s| s.values())
+                .filter_map(Value::as_str)
+            {
+                for part in cmd.split("&&") {
+                    let mut words = part.split_whitespace();
+                    match words.next() {
+                        Some("node" | "tsx") => {
+                            if let Some(path) = words.find(|w| !w.starts_with('-'))
+                                && script(path)
+                            {
+                                self.root(path, "package.json script")
+                            }
+                        }
+                        Some("vitest") => {
+                            let paths: Vec<_> = words
+                                .take_while(|s| !s.starts_with('-'))
+                                .filter(|w| *w != "run")
+                                .collect();
+                            self.tests(&paths, "package.json vitest");
+                        }
+                        Some("playwright") if words.next() == Some("test") => {
+                            for f in ["playwright.config.ts", "playwright.config.js"] {
+                                if self.files.contains(f) {
+                                    self.root(f, "package.json playwright");
+                                    let config = read(f)?;
+                                    if let Some(dir) =
+                                        capture(&config, r#"\btestDir\s*:\s*["']([^"']+)["']"#)
+                                    {
+                                        self.tests(&[dir], "Playwright testDir")
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if cloudflare {
+            for f in ["wrangler.jsonc", "wrangler.json"] {
+                if self.files.contains(f) {
+                    let mut config = read(f)?;
+                    json_strip_comments::strip(&mut config)?;
+                    let data: Value = serde_json::from_str(&config)?;
+                    if let Some(entry) = data["main"].as_str() {
+                        self.worker = Some(entry.trim_start_matches("./").into());
+                        self.root(entry, f);
+                        break;
+                    }
+                }
+            }
+        }
+        let disabled = Regex::new(r"\bpublicDir\s*:\s*false\b")?;
+        for ext in EXT {
+            let f = format!("vite.config{ext}");
+            if self.files.contains(&f) {
+                self.root(&f, "Vite config");
+                let config = read(&f)?;
+                if disabled.is_match(&config) {
+                    self.public = None
+                } else if let Some(dir) = capture(&config, r#"\bpublicDir\s*:\s*["']([^"']+)["']"#)
+                {
+                    self.public = Some(dir.trim_start_matches("./").into());
+                } else if config.contains("const publicDir =") && config.contains("publicDir,") {
+                    self.public=capture(&config,r#"\bcpSync\(\s*["']([^"']+)["']\s*,\s*publicDir\s*,\s*\{\s*recursive:\s*true"#).map(String::from);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn tests(&mut self, paths: &[&str], why: &str) {
+        for f in &self.files {
+            let stem = Path::new(f)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if script(f)
+                && (stem.ends_with(".test") || stem.ends_with(".spec"))
+                && (paths.is_empty()
+                    || paths.iter().any(|d| {
+                        let dir = d.trim_start_matches("./").trim_end_matches('/');
+                        f == dir || f.starts_with(&format!("{dir}/"))
+                    }))
+            {
+                self.roots.insert(f.clone(), why.into());
+            }
+        }
+    }
+    fn ignores(&mut self) -> Result<()> {
+        let name = ".unused-check-ignore";
+        if self.files.contains(name) {
+            let mut seen = HashSet::new();
+            let rules = read(name)?;
+            for p in rules
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('#'))
+            {
+                if p.starts_with(['!', '/'])
+                    || p.contains("..")
+                    || p.contains(['[', ']', '{', '}', '\\'])
+                    || !seen.insert(p)
+                {
+                    self.diagnostics
+                        .push(format!("invalid or duplicate ignore: {p}"));
+                    continue;
+                }
+                let pattern = regex::escape(p)
+                    .replace(r"\*\*/", "(?:.*/)?")
+                    .replace(r"\*\*", ".*")
+                    .replace(r"\*", "[^/]*")
+                    .replace(r"\?", "[^/]");
+                let matcher = Regex::new(&format!("^{pattern}$"))?;
+                let mut found = false;
+                for f in &self.files {
+                    if f != name && matcher.is_match(f) {
+                        self.ignored.insert(f.clone());
+                        found = true;
+                    }
+                }
+                if !found {
+                    self.diagnostics.push(format!("stale ignore: {p}"))
+                }
+            }
+        }
+        Ok(())
+    }
+    fn directive(&mut self, f: &str, text: &str) {
+        if text.split_whitespace().next() == Some("unused-check:ignore-file") {
+            self.ignored.insert(f.into());
+        }
+    }
+    fn asset(&mut self, f: &str, s: &str) -> Result<()> {
+        if f.ends_with(".webmanifest") {
+            let data: Value = serde_json::from_str(s)?;
+            for icon in data["icons"].as_array().into_iter().flatten() {
+                if let Some(path) = icon["src"].as_str() {
+                    self.link(f, f, path, "manifest icon")
+                }
+            }
+        } else {
+            let html = f.ends_with(".html");
+            let comments = Regex::new(if html {
+                r"(?s)<!--(.*?)-->"
+            } else {
+                r"(?s)/\*(.*?)\*/"
+            })?;
+            for c in comments.captures_iter(s) {
+                self.directive(f, &c[1])
+            }
+            let clean = comments.replace_all(s, " ");
+            let pattern = if html {
+                r#"(?i)<(?:link|script|img|source)\b[^>]*?\s(?:href|src)\s*=\s*["']([^"']+)["']"#
+            } else {
+                r#"(?i)(?:url\(\s*["']?|@import\s+["'])([^"'\s)]+)"#
+            };
+            for c in Regex::new(pattern)?.captures_iter(&clean) {
+                self.link(f, f, &c[1], if html { "HTML" } else { "CSS" })
+            }
+        }
+        Ok(())
+    }
+    fn module(&mut self, f: &str, s: &str) -> Result<()> {
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, s, SourceType::from_path(f)?)
+            .with_options(ParseOptions {
+                build_module_record: true,
+                ..Default::default()
+            })
+            .parse();
+        if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+            return Err(format!("parse failed: {f}").into());
+        }
+        for comment in &parsed.program.comments {
+            self.directive(f, comment.content_span().source_text(s))
+        }
+        for spec in parsed
+            .module_record
+            .ok_or("missing module record")?
+            .requested_modules
+            .keys()
+        {
+            if spec.starts_with(['.', '/']) {
+                self.link(f, f, spec.as_str(), "module")
+            }
+        }
+        let semantic = SemanticBuilder::new()
+            .with_build_nodes(true)
+            .build(&parsed.program)
+            .semantic;
+        let constant = |id: &oxc_ast::ast::IdentifierReference| {
+            let scope = semantic.scoping();
+            if let Some(symbol) = id
+                .reference_id
+                .get()
+                .and_then(|r| scope.get_reference(r).symbol_id())
+                && let decl = scope.symbol_declaration(symbol)
+                && let AstKind::VariableDeclaration(d) = semantic.nodes().parent_kind(decl)
+                && d.kind.is_const()
+                && let AstKind::VariableDeclarator(v) = semantic.nodes().kind(decl)
+                && v.id.span().source_text(s) == id.name.as_str()
+                && let Some(Expression::StringLiteral(l)) = &v.init
+                && let Some(path) = l.value.as_str()
+            {
+                Some(path)
+            } else {
+                None
+            }
+        };
+        for node in semantic.nodes().iter() {
+            let span = node.kind().span();
+            let line = || {
+                1 + s.as_bytes()[..span.start as usize]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+            };
+            let warn = |graph: &mut Self, reason: &str| {
+                graph
+                    .warnings
+                    .push((f.into(), line(), format!("dynamic {reason}")));
+            };
+            match node.kind() {
+                AstKind::ImportExpression(i) => {
+                    if let Expression::StringLiteral(l) = &i.source {
+                        if l.value.as_str().unwrap_or_default().starts_with(['.', '/']) {
+                            self.link(f, f, l.value.as_str().unwrap_or_default(), "import()")
+                        }
+                    } else {
+                        if let Expression::Identifier(id) = &i.source
+                            && let Some(path) = constant(id)
+                            && path.starts_with(['.', '/'])
+                        {
+                            if !self.connect(f, f, path, "const import()") {
+                                self.warnings.push((
+                                    f.into(),
+                                    line(),
+                                    "untracked module target".into(),
+                                ));
+                            }
+                        } else {
+                            warn(self, "import")
+                        }
+                    }
+                }
+                AstKind::NewExpression(n) if matches!(&n.callee,Expression::Identifier(id) if id.name=="URL" && semantic.is_reference_to_global_variable(id)) =>
+                {
+                    if n.arguments.len() == 1
+                        && !matches!(n.arguments.first(), Some(Argument::SpreadElement(_)))
+                    {
+                        continue;
+                    }
+                    if let Some(Argument::StringLiteral(l)) = n.arguments.first() {
+                        if n.arguments
+                            .get(1)
+                            .is_some_and(|v| v.span().source_text(s) == "import.meta.url")
+                        {
+                            self.link(f, f, l.value.as_str().unwrap_or_default(), "URL")
+                        }
+                    } else {
+                        warn(self, "URL")
+                    }
+                }
+                AstKind::CallExpression(c) => {
+                    let arg = c.arguments.first();
+                    let callee = c.callee.span().source_text(s);
+                    if callee == "navigator.serviceWorker.register" {
+                        if let Some(Argument::StringLiteral(l)) = arg {
+                            self.link(
+                                f,
+                                "index.html",
+                                l.value.as_str().unwrap_or_default(),
+                                "service worker",
+                            )
+                        } else {
+                            warn(self, "service worker")
+                        }
+                    }
+                    let Expression::Identifier(id) = &c.callee else {
+                        continue;
+                    };
+                    if id.name == "require" && semantic.is_reference_to_global_variable(id) {
+                        if let Some(Argument::StringLiteral(l)) = arg {
+                            if l.value.starts_with('.') {
+                                self.link(f, f, l.value.as_str().unwrap_or_default(), "require")
+                            }
+                        } else {
+                            warn(self, "require")
+                        }
+                    }
+                    // Only follow fs bindings imported from Node, including aliases.
+                    let scope = semantic.scoping();
+                    let Some(symbol) = id
+                        .reference_id
+                        .get()
+                        .and_then(|r| scope.get_reference(r).symbol_id())
+                    else {
+                        continue;
+                    };
+                    let decl = scope.symbol_declaration(symbol);
+                    let AstKind::ImportSpecifier(binding) = semantic.nodes().kind(decl) else {
+                        continue;
+                    };
+                    let AstKind::ImportDeclaration(import) = semantic.nodes().parent_kind(decl)
+                    else {
+                        continue;
+                    };
+                    if !matches!(
+                        import.source.value.as_str().unwrap_or_default(),
+                        "fs" | "node:fs" | "node:fs/promises" | "fs/promises"
+                    ) {
+                        continue;
+                    }
+                    let op = binding.imported.span().source_text(s);
+                    if matches!(op, "readFileSync" | "readFile" | "copyFileSync") {
+                        if let Some(Argument::StringLiteral(l)) = arg {
+                            self.link(f, "package.json", l.value.as_str().unwrap_or_default(), op)
+                        } else if let Some(Argument::Identifier(id)) = arg
+                            && let Some(path) = constant(id)
+                            && self.connect(f, "package.json", path, op)
+                        {
+                            // The binding points to a tracked file.
+                        } else if let Some(Argument::NewExpression(url)) = arg
+                            && matches!(&url.callee,Expression::Identifier(id) if id.name=="URL" && semantic.is_reference_to_global_variable(id))
+                            && let Some(Argument::StringLiteral(l)) = url.arguments.first()
+                            && url
+                                .arguments
+                                .get(1)
+                                .is_some_and(|v| v.span().source_text(s) == "import.meta.url")
+                            && let Some(path) = l.value.as_str()
+                            && self.connect(f, f, path, op)
+                        {
+                            // The path is relative to this module.
+                        } else {
+                            warn(self, op)
+                        }
+                    }
+                    if op == "writeFileSync"
+                        && let Some(Argument::StringLiteral(out)) = arg
+                        && self.worker.as_deref()
+                            == Some(
+                                out.value
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .trim_start_matches("./"),
+                            )
+                        && let Some(Argument::TemplateLiteral(body)) = c.arguments.get(1)
+                        && let Some(first) = body.quasis.first()
+                        && let Some(spec) = capture(
+                            &first.value.raw,
+                            r#"^\s*import\s*\{[^}]*\}\s*from\s*["'](\.[^"']+)["']"#,
+                        )
+                    {
+                        self.link(
+                            f,
+                            out.value.as_str().unwrap_or_default(),
+                            spec,
+                            &format!(
+                                "generated Worker {}",
+                                out.value.as_str().unwrap_or_default()
+                            ),
+                        );
+                    }
+                }
+                AstKind::AssignmentExpression(a) => {
+                    if let Some((_, attr @ ("src" | "href"))) =
+                        a.left.span().source_text(s).rsplit_once('.')
+                    {
+                        if let Expression::StringLiteral(l) = &a.right {
+                            self.link(f, "index.html", l.value.as_str().unwrap_or_default(), "DOM")
+                        } else {
+                            warn(self, &format!("DOM {attr}"))
+                        }
+                    }
+                }
+                AstKind::JSXAttribute(a) => {
+                    let attr = a.name.span().source_text(s);
+                    if matches!(attr, "src" | "href")
+                        && let Some(v) = &a.value
+                    {
+                        let text = v.span().source_text(s);
+                        if text.starts_with('{') {
+                            warn(self, &format!("JSX {attr}"))
+                        } else {
+                            self.link(f, "index.html", text.trim_matches(['"', '\'']), "JSX")
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
+    if args.iter().any(|a| {
+        !matches!(
+            a.as_str(),
+            "--strict-dynamic" | "--no-cloudflare" | "--no-actions"
+        )
+    }) {
+        return Err("unknown project option".into());
+    }
+    let mut g = Graph {
+        resolver: Resolver::new(&files),
+        files,
+        public: Some("public".into()),
+        worker: None,
+        roots: BTreeMap::new(),
+        edges: BTreeSet::new(),
+        warnings: Vec::new(),
+        ignored: BTreeSet::new(),
+        diagnostics: vec![],
+    };
+    g.entries(!args.iter().any(|s| s == "--no-cloudflare"))?;
+    g.commands(!args.iter().any(|s| s == "--no-actions"))?;
+    g.ignores()?;
+    let mut candidates = BTreeSet::new();
+    for f in g.files.iter().cloned().collect::<BTreeSet<_>>() {
+        let asset = f.ends_with(".css") || f.ends_with(".html") || f.ends_with(".webmanifest");
+        if script(&f) {
+            g.module(&f, &read(&f)?)?
+        }
+        if asset {
+            g.asset(&f, &read(&f)?)?
+        }
+        if script(&f)
+            || asset
+            || (f.starts_with("src/")
+                || f.starts_with("public/")
+                || g.public
+                    .as_ref()
+                    .is_some_and(|d| f.starts_with(&format!("{d}/"))))
+                && matches!(
+                    Path::new(&f).extension().and_then(|e| e.to_str()),
+                    Some("png" | "svg" | "jpg" | "jpeg" | "ico" | "webp" | "woff" | "woff2")
+                )
+        {
+            candidates.insert(f);
+        }
+    }
+    for f in &g.ignored {
+        g.roots.insert(f.clone(), "explicit ignore".into());
+    }
+    if g.roots.is_empty() {
+        return Err("no supported project entry".into());
+    }
+    let mut outgoing = BTreeMap::<_, Vec<_>>::new();
+    for (from, to, _) in &g.edges {
+        outgoing.entry(from).or_default().push(to);
+    }
+    let mut todo: Vec<_> = g.roots.keys().collect();
+    let mut used = BTreeSet::new();
+    while let Some(f) = todo.pop() {
+        if used.insert(f)
+            && let Some(next) = outgoing.get(f)
+        {
+            todo.extend(next)
+        }
+    }
+    candidates.retain(|f| !used.contains(f));
+    let edges: Vec<_> = g
+        .edges
+        .iter()
+        .filter(|(f, _, _)| used.contains(f))
+        .collect();
+    g.warnings.sort();
+    let (warnings, suppressed): (Vec<_>, Vec<_>) = g
+        .warnings
+        .iter()
+        .filter(|(f, _, _)| used.contains(f))
+        .partition(|(f, _, _)| !g.ignored.contains(f));
+    println!(
+        "{}",
+        json!({"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics})
+    );
+    Ok(!candidates.is_empty()
+        || !g.diagnostics.is_empty()
+        || (!warnings.is_empty() && args.iter().any(|a| a == "--strict-dynamic")))
+}

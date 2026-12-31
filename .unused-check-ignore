@@ -3,3 +3,5 @@ prototype/Cargo.toml
 prototype/Cargo.lock
 prototype/src/main.rs
 prototype/README.md
+prototype/src/tracked.rs
+prototype/src/project.rs

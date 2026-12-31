@@ -1,8 +1,8 @@
-# Static module experiment
+# Native graph experiment
 
 This developer-only probe takes explicit repository-relative entry paths. It reads Git-tracked JS, JSX, TS, TSX, MJS, CJS, MTS and CTS under `src/`. It follows static relative ESM imports (including types) and re-exports, trying exact paths, extensions and directory indexes in that order. The result contains sorted, deduplicated file edges and unreachable source paths. Exit codes are 0 for no unreachable files, 1 for candidates and 2 for input or parser errors. The experiment assumes a trusted, case-correct checkout with ordinary UTF-8 filenames and no links.
 
-The existing JS CLI remains the reference for full analysis. `reference.mjs` is a smaller TypeScript parser control for this experiment. Each side parses a reachable file once. The Rust side reads Oxc's module record. A shared resolution contract keeps the trial limited to tracked paths. Missing targets, packages, dynamic imports, CommonJS calls, TypeScript aliases and Vite transformations are out of scope. Neither probe discovers test, HTML or Worker entries, interprets ignores, nor reports the other Knip categories. Never delete files based on this output.
+The existing JS CLI remains the reference for full analysis. `reference.mjs` is a smaller TypeScript parser control for this experiment. Each side parses a reachable file once. The Rust side reads Oxc's module record and uses Oxc Resolver against an in-memory index of tracked paths. A shared resolution contract keeps the trial limited to tracked paths. Missing targets, packages, dynamic imports, CommonJS calls, TypeScript aliases and Vite transformations are out of scope. In this explicit-entry mode neither probe discovers test, HTML or Worker entries, interprets ignores, nor reports the other Knip categories. Never delete files based on this output.
 
 ## Reproduce
 
@@ -24,7 +24,7 @@ The test compares both implementations and a staged launcher on a cycle, a type 
 
 A temporary instrumented copy of the full JS CLI measured seven isolated checkouts on Linux x64. Median time through JSON formatting was 2,110 ms. Node startup and module loading accounted for 448 ms. Median phase times were 514 ms for the asset graph, 130 ms for imports, 231 ms for exports, 15 ms for dependency checks and 746 ms for semantic member checks. Medians are independent. Timers around explicit TypeScript calls measured 429 ms for source creation (125 calls, 62 distinct filename strings), 178 ms for program creation and 45 ms for resolution. Timed synchronous file reads and metadata calls totaled 40 ms. These nested timings overlap the phases and omit internal compiler calls. Absolute and relative spellings can identify the same file.
 
-The next JS control should reuse immutable parsed sources where safe and cache resolution by importer and compiler settings. Avoid sharing mutable bound nodes between incompatible programs. For a Rust follow-up, evaluate Oxc semantic bindings for alias and shadowing checks, then Oxc Resolver with pnpm workspace, Vite alias and TypeScript paths fixtures. TypeScript type-level behavior still needs an independent parity check.
+The next JS control should reuse immutable parsed sources where safe and cache resolution by importer and compiler settings. Avoid sharing mutable bound nodes between incompatible programs. Extend the native resolver with pnpm workspace, Vite alias and TypeScript paths fixtures. TypeScript type-level behavior still needs an independent parity check.
 
 ## Measurement
 
@@ -32,20 +32,51 @@ The table compares **only the static graph slice**. It includes process startup,
 
 | Case | Edges | Unreachable | TS control | Rust | Node + Rust |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| App 1 | 10 | 0 | 582.7 / 504.7 / 109.4 | 5.6 / 4.7 / 2.9 | 65.4 / 69.6 / 29.3 |
-| App 2 | 1 | 0 | 607.8 / 481.4 / 103.9 | 7.9 / 6.9 / 2.7 | 80.8 / 70.0 / 29.3 |
-| App 3 | 55 | 8 | 689.8 / 493.1 / 106.5 | 9.5 / 7.2 / 2.6 | 123.0 / 77.3 / 29.3 |
-| App 4 | 22 | 4 | 502.6 / 530.4 / 105.9 | 8.2 / 7.7 / 2.7 | 75.2 / 80.2 / 29.3 |
-| App 5 | 2 | 0 | 594.4 / 582.3 / 104.5 | 7.2 / 5.1 / 2.6 | 83.8 / 65.6 / 29.4 |
-| App 6 | 3 | 9 | 602.2 / 406.8 / 103.7 | 7.9 / 5.6 / 2.6 | 58.9 / 53.3 / 29.3 |
-| App 7 | 5 | 4 | 600.9 / 584.4 / 105.6 | 7.6 / 4.8 / 2.5 | 64.7 / 63.4 / 29.4 |
-| 100 files | 98 | 1 | 440.3 / 480.7 / 95.0 | 24.4 / 5.4 / 2.3 | 123.3 / 64.8 / 29.3 |
-| 1000 files | 998 | 1 | 822.4 / 476.0 / 111.3 | 195.0 / 16.3 / 2.9 | 224.1 / 69.3 / 29.3 |
-| 5000 files | 4998 | 1 | 2062.8 / 639.7 / 114.5 | 1149.8 / 69.5 / 4.5 | 840.7 / 124.9 / 29.4 |
+| App 1 | 10 | 0 | 546.3 / 567.8 / 106.1 | 8.0 / 7.9 / 4.2 | 67.8 / 63.0 / 29.3 |
+| App 2 | 1 | 0 | 474.5 / 647.1 / 101.6 | 8.6 / 6.8 / 4.2 | 62.0 / 96.9 / 29.4 |
+| App 3 | 55 | 8 | 564.7 / 551.2 / 106.5 | 10.9 / 6.3 / 4.0 | 66.7 / 62.2 / 29.3 |
+| App 4 | 22 | 4 | 523.7 / 603.0 / 109.7 | 9.2 / 11.6 / 4.2 | 83.9 / 81.9 / 29.2 |
+| App 5 | 2 | 0 | 501.5 / 505.5 / 102.1 | 6.0 / 6.0 / 4.0 | 68.6 / 63.1 / 29.4 |
+| App 6 | 3 | 9 | 522.7 / 505.1 / 101.6 | 9.8 / 7.3 / 4.0 | 69.3 / 94.6 / 29.4 |
+| App 7 | 5 | 4 | 593.0 / 559.4 / 105.5 | 6.8 / 11.9 / 4.0 | 84.9 / 66.8 / 29.3 |
+| 100 files | 98 | 1 | 452.8 / 500.3 / 95.1 | 16.7 / 6.2 / 3.9 | 81.5 / 61.0 / 29.3 |
+| 1000 files | 998 | 1 | 978.4 / 696.6 / 112.4 | 310.9 / 25.2 / 4.8 | 300.9 / 79.9 / 29.3 |
+| 5000 files | 4998 | 1 | 2764.1 / 1127.6 / 117.0 | 1550.8 / 128.3 / 9.1 | 1573.4 / 162.8 / 29.4 |
 
 Each app used a fixed local checkout and its primary HTML module as the only entry. The synthetic chains use tracked paths `src/m00000.ts` through `src/m{N-1}.ts` with five-digit indices. Each file declares `export const v{i}:number={i};`. Files before index N−2 also re-export the next module via an extensionless relative path. Entry zero reaches N−1 files and N−2 edges. The last file is isolated.
 
 The three commands returned identical JSON and statuses for all inputs. The synthetic oracle found exactly the single orphan at each size. Adding a tracked isolated TS file to each app and then importing it from the entry produced the expected path deltas in all seven cases. No false positives or misses occurred against the bounded oracle. Against the full JS baseline, the single-entry probes report **25 additional paths** in four apps, including tests and additional runtime entries. Four baseline and four linked cases consequently exit 1 instead of 0. There are no known missed injected orphans. This comparison cannot establish recall for unknown real-world defects.
+
+## Project mode
+
+Run the release binary from a trusted checkout root with `--project`. This separate experiment reads tracked UTF-8 source and configuration without running project scripts or loading packages. The JSON includes root reasons, reachable edges as [source, target, reason], sorted unused paths, and dynamic warnings as [file, line, reason]. Follow edges from a root for evidence. Exit 1 covers candidates and ignore diagnostics. Add `--strict-dynamic` to fail on unresolved warnings. Invalid input exits 2.
+
+* Discover index.html, Vite config, package main/bin, simple node/tsx scripts, Vitest scopes, Playwright testDir, documented Node commands, and adjacent ambient declarations for a literal TypeScript *.ts include.
+* Read direct Node commands in workflow text and Wrangler JSON/JSONC main independently. Use `--no-actions` or `--no-cloudflare` to disable that discovery. A named import at the start of a writeFileSync template targeting the configured Worker resolves from the output path.
+* Oxc semantic bindings distinguish global require/URL and named Node fs imports from local functions. Follow simple const imports, CSS URLs and imports, quoted HTML links, manifest icons, service worker registration and a narrow Vite publicDir copy convention. A build reference does not prove a network request.
+* A positive path or simple *, ** or ? pattern in `.unused-check-ignore` or a leading `unused-check:ignore-file` directive in a parsed comment makes a manual root. Its dependencies stay reachable. Its warnings move to suppressed. Invalid, duplicate and unmatched patterns produce diagnostics.
+
+Candidates cover tracked scripts, HTML, CSS and webmanifest files plus common image and font extensions under src, public and the detected public directory. Other tracked data, metadata and documentation are outside this inventory. Configuration and asset patterns are partial. Complex shell/YAML, Vitest excludes, conditional builds, HTML/CSS escapes, browser fallback icons, nested workspace resolution, globs, runtime origins and generator provenance still need work. A matched pattern may overstate reachability. Unsupported references can leave live files in the candidate list. This probe does not implement all 18 issue categories.
+
+### Comparison with the full JS CLI
+
+The same seven snapshots were checked offline with `node src/cli.mjs --strict-assets` from the tool checkout (absolute CLI path, application working directory), native `--project` and the locally packed launcher. Each disposable checkout was checked unchanged, with a newly tracked isolated src/unused-check-probe.ts, and after importing that file from the real entry. Expected unused sets were empty, only the probe, then empty. Expected exits were 0, 1, 0. The comparison covers those outputs and warning locations, without claiming equality for the full file inventory or every edge.
+
+| Input | Extra single-entry candidates | JS warnings | Project warnings |
+| --- | ---: | ---: | ---: |
+| App 1 | 0 | 5 | 5 |
+| App 2 | 0 | 24 | 25 |
+| App 3 | 8 | 9 | 9 |
+| App 4 | 4 | 4 | 4 |
+| App 5 | 0 | 7 | 7 |
+| App 6 | 9 | 21 | 22 |
+| App 7 | 4 | 0 | 0 |
+
+The 25 paths are 21 Vitest entries and four modules reached through tests, configuration or Worker imports. No application ignores were added. Comparing warning multisets by file, line and reason preserves all 70 JS occurrences. Two more reads involve template paths inside loops. The Rust probe leaves those unresolved pending proof of the iterator values. It emits less context than the JS trace. No end-to-end performance ratio is inferred from these different analysis scopes.
+
+## Security checks
+
+The crate forbids unsafe code in its own sources. CI runs locked builds, Clippy with warnings denied and integration tests. These do not audit dependencies. GitHub [supports Rust with CodeQL build mode none](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/manage-your-configuration/codeql-for-compiled-languages). Check for an actual Rust analysis job before counting that coverage. Preserve the Actions and JavaScript/TypeScript analyses.
 
 ## Local npm rehearsal and next steps
 
@@ -53,6 +84,6 @@ The three commands returned identical JSON and statuses for all inputs. The synt
 
 Linux x64 glibc was packed and installed locally. The manifest design also targets Linux musl, macOS and Windows, each on x64 and arm64. The Linux launcher assumes musl when glibc is absent. Verify actual binaries, supported libc baselines, executable permissions and package-manager platform selection on every target before distribution. No registry publication or cross-target release automation is included.
 
-The locked Cargo metadata for 82 third-party packages lists MIT, Apache-2.0, Unicode-3.0 and Unlicense alternatives. The local native tarball included upstream license texts and notices, using the upstream Oxc MIT license at its crate source revision for crates missing a license file. Review target-specific notices, attribution and redistribution obligations before any release.
+The locked Cargo metadata for 136 third-party packages includes MIT, Apache-2.0, Unicode-3.0 and Zlib terms. One dual-licensed crate allows Apache-2.0 or GPL-2.0-only. Use the Apache option for redistribution. The local native tarball included upstream license texts and notices, using upstream MIT licenses at the corresponding Oxc, resolver and built-in modules revisions for crates missing a license file. Review target-specific notices, attribution and redistribution obligations before any release.
 
-Keep the full JS CLI and its 18-category comparison fixtures during migration. Next add pnpm/Vite roots, HTML, CSS, assets and ignores with evidence paths. Keep GitHub Actions and Cloudflare independently switchable. Recheck multi-entry app parity, dynamic warnings, memory and end-to-end time before deciding on a production implementation.
+Keep the full JS CLI and its 18-category comparison fixtures during migration. Next extend workspace resolution and dynamic read evidence. Keep GitHub Actions and Cloudflare independently switchable. Recheck multi-entry app parity, dynamic warnings, memory and end-to-end time before deciding on a production implementation.

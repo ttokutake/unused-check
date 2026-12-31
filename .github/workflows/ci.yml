@@ -39,6 +39,8 @@ jobs:
         run: pnpm test:parity
       - name: Build isolated Rust probe
         run: cargo build --locked --manifest-path prototype/Cargo.toml
+      - name: Check Rust diagnostics
+        run: cargo clippy --locked --manifest-path prototype/Cargo.toml -- -D warnings
       - name: Compare native probe, local launcher and TypeScript control
         run: node --test prototype/test.mjs
   verify:
