@@ -1,8 +1,35 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { resolve, relative, isAbsolute, sep } from "node:path";
+import { spawnSync } from "node:child_process";
+import { resolve, relative, isAbsolute, sep, posix } from "node:path";
 import { isBuiltin } from "node:module";
 import ts from "typescript";
 import {staticPaths} from "./static-paths.mjs";
+
+// 相対 import の解決中に追跡外の package.json や生成物を読まない。
+export function trackedHost(root,graph) {
+  const allowed=new Set(Object.keys(graph.used).map(file=>resolve(root,file)));
+  return {
+    fileExists:file=>allowed.has(resolve(file)),
+    readFile:file=>allowed.has(resolve(file))?readFileSync(file,"utf8"):undefined
+  };
+}
+
+function gitIgnored(root,imports){
+  const paths=new Map();
+  for(const item of imports){
+    const {file,specifier}=item;
+    if(!/^\.\.?\//.test(specifier)||/[\\:\0]/.test(specifier))continue;
+    const path=posix.join(posix.dirname(file),specifier.split(/[?#]/)[0]);
+    if(path===".."||path.startsWith("../")||path===".")continue;
+    paths.set(item,path);
+  }
+  if(!paths.size)return new Set();
+  const input=[...new Set(paths.values())].join("\0")+"\0";
+  const result=spawnSync("git",["check-ignore","-z","--stdin"],{cwd:root,input,encoding:"utf8"});
+  if(result.status!==0)return new Set();
+  const matches=new Set(result.stdout.split("\0"));
+  return new Set([...paths].filter(([,path])=>matches.has(path)).map(([item])=>item));
+}
 
 // First independent TypeScript/JavaScript analysis slice. Results are evidence,
 // not yet parity with Knip. Workspace, tool plugins, CommonJS and exported
@@ -26,6 +53,7 @@ export function analyzeImports(root, graph) {
   }
   const external=new Map(), observedBinaries=[], unlisted=[], unresolved=[], unknown=[], graphEdges=new Map();
   const known=new Set(Object.keys(graph.used));
+  const tracked=trackedHost(root,graph);
   const src=[...known].filter(p=>/\.(?:[cm]?[jt]sx?)$/i.test(p));
   const asset=/\.(?:css|png|jpe?g|svg|ico|webp|avif|gif|woff2?|json|pdf|webmanifest|mp4|webm|wasm)(?:[?#]|$)/i;
   const pkgName=s=>s.startsWith("@")?s.split("/").slice(0,2).join("/"):s.split("/")[0];
@@ -49,7 +77,7 @@ export function analyzeImports(root, graph) {
         if(!typeOnly)for(const path of mapped)if(known.has(path)&&/\.(?:[cm]?[jt]sx?)$/.test(path))edges.add(path);
         return;
       }
-      const resolved=ts.resolveModuleName(spec,f,options,ts.sys).resolvedModule;
+      const resolved=ts.resolveModuleName(spec,f,options,spec.startsWith(".")?tracked:ts.sys).resolvedModule;
       if(resolved){
         const path=rel(resolved.resolvedFileName);
         if(!isAbsolute(path)&&path!==".."&&!path.startsWith("../")&&!path.includes("node_modules/")){
@@ -115,5 +143,6 @@ export function analyzeImports(root, graph) {
     }
   }
   for(const v of graphEdges.keys())if(!index.has(v))connect(v);
-  return {observedBinaries,observedDependencies:Object.fromEntries(external),unlistedImportCandidates:unlisted,unresolvedImportCandidates:unresolved,runtimeCycles:cycles,unknown,coverage:"static reachable source imports only; package scripts, plugin consumers, workspace/catalog dependencies and exported-symbol rules not yet parity"};
+  const ignored=gitIgnored(root,unresolved);
+  return {gitIgnoredImports:[...ignored],observedBinaries,observedDependencies:Object.fromEntries(external),unlistedImportCandidates:unlisted,unresolvedImportCandidates:unresolved.filter(item=>!ignored.has(item)),runtimeCycles:cycles,unknown,coverage:"static reachable source imports only; package scripts, plugin consumers, workspace/catalog dependencies and exported-symbol rules not yet parity"};
 }

@@ -43,7 +43,7 @@ impl Graph {
                     .insert(name);
             }
         }
-        for item in &self.missing {
+        for item in self.missing.difference(&self.git_ignored) {
             if used.contains(&item.0) {
                 usage
                     .entry(self.owner(&item.0))
@@ -809,4 +809,58 @@ pub(super) fn script_commands(text: &str) -> Vec<Vec<String>> {
         }
     }
     commands
+}
+
+// Git 自身にディレクトリ規則・否定・追跡済みの優先順位を判定させる。
+// 実在しないパスも対象。参照先は開かず、判定に失敗したら未解決のまま残す。
+pub(super) fn ignored_imports(g: &Graph, used: &BTreeSet<&String>) -> BTreeSet<(String, String)> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut paths = BTreeMap::<String, Vec<_>>::new();
+    for (file, spec) in &g.missing {
+        if !used.contains(file) || !(spec.starts_with("./") || spec.starts_with("../")) {
+            continue;
+        }
+        let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let Some(path) = relative_output(dir, spec.split(['?', '#']).next().unwrap()) else {
+            continue;
+        };
+        if !path.is_empty() && !path.contains('\0') && !g.files.contains(&path) {
+            paths.entry(path).or_default().push((file, spec));
+        }
+    }
+    if paths.is_empty() {
+        return BTreeSet::new();
+    }
+    let input: Vec<u8> = paths.keys().flat_map(|p| p.bytes().chain([0])).collect();
+    let Ok(mut git) = Command::new("git")
+        .args(["check-ignore", "--stdin", "-z"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return BTreeSet::new();
+    };
+    let mut stdin = git.stdin.take().unwrap();
+    // 大量の一致で入出力が互いに待ち続けないようにする。
+    let result = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(&input));
+        let output = git.wait_with_output();
+        (writer.join(), output)
+    });
+    let (Ok(Ok(())), Ok(out)) = result else {
+        return BTreeSet::new();
+    };
+    if !out.status.success() {
+        return BTreeSet::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter_map(|path| paths.get(path))
+        .flatten()
+        .map(|(file, spec)| ((*file).clone(), (*spec).clone()))
+        .collect()
 }

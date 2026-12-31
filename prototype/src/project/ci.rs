@@ -282,7 +282,7 @@ pub(super) fn report(
             detect("cycles", f, 0, cycle.to_string());
         }
     }
-    for (file, spec) in &g.missing {
+    for (file, spec) in g.missing.difference(&g.git_ignored) {
         if used.contains(file) {
             detect(
                 "unresolved",
@@ -456,6 +456,9 @@ pub(super) fn report(
           .map(|(file,line,kind,detail)|json!({"file":file,"line":line,"kind":kind,"detail":detail})).collect();
         if !evidence.is_empty() {
             report["referenceEvidence"] = json!(evidence);
+        }
+        if let Some(ignored) = data.get("gitIgnoredImports") {
+            report["gitIgnoredImports"] = ignored.clone();
         }
         println!("{report}");
     }
