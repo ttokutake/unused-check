@@ -35,9 +35,15 @@ export function viteConfig(files,read,unknown) {
     const p=posix.normalize(value).replace(/\/$/,"");
     if (p!==".." && !p.startsWith("../")) return p;
   }
-  const pub=unwrap(field(config,"publicDir"));
+  const publicField=field(config,"publicDir");
+  const pub=unwrap(publicField);
   const publicDir=pub?.kind===ts.SyntaxKind.FalseKeyword?false:local(pub);
-  if (pub && publicDir===undefined) report("publicDir");
+  if (publicField && publicDir===undefined) report("publicDir");
+  const buildField=field(config,"build");
+  const build=unwrap(buildField);
+  const output=field(build,"outDir");
+  const outDir=buildField && (!build || !ts.isObjectLiteralExpression(build) || unwrap(field(build,"write"))?.kind===ts.SyntaxKind.FalseKeyword)
+    ? false : output ? local(output)??false : "dist";
   const resolve=unwrap(field(config,"resolve"));
   const alias=unwrap(field(resolve,"alias"));
   if (resolve && !ts.isObjectLiteralExpression(resolve)) report("resolve");
@@ -68,11 +74,38 @@ export function viteConfig(files,read,unknown) {
     ts.forEachChild(node,visit);
   }
   if (publicDir) visit(sf);
-  return {file,aliases,declarations,copies,publicDir:pub?publicDir??false:undefined};
+  return {file,aliases,declarations,copies,outDir,publicDir:publicField?publicDir??false:undefined};
 }
 
 export function aliasTarget(aliases,spec) {
   for (const [key,target] of aliases) {
     if (spec===key || spec.startsWith(key+"/")) return posix.join(target,spec.slice(key.length));
   }
+}
+
+// A static build script can explain a read without proving that a file exists.
+export function viteBuild(pkg,vite) {
+  const outDir=vite.file?vite.outDir:"dist";
+  if (!outDir || outDir===".") return;
+  for (const [script,command] of Object.entries(pkg?.scripts??{})) {
+    if (typeof command!=="string") continue;
+    const first=command.split("&&")[0].trim();
+    if (/^vite\s+build(?:\s+--base\s+\S+)?$/.test(first))
+      return {file:"package.json",script,outDir};
+  }
+}
+
+export function browserFallbacks(pages,used,files,publicDir) {
+  const results=[];
+  if (!publicDir) return results;
+  for (const [rel,name] of [["icon","favicon.ico"],["apple-touch-icon","apple-touch-icon.png"]]) {
+    const file=posix.join(publicDir,name);
+    if (!files.has(file) || used.has(file)) continue;
+    for (const [html,links] of pages) {
+      if (!used.has(html) || links.has(rel)) continue;
+      results.push({file,url:"/"+name,publicDir,html,trace:used.get(html),reason:"possible browser fallback"});
+      break;
+    }
+  }
+  return results;
 }

@@ -717,3 +717,74 @@ test("dynamic JSX icons warn and explicit exceptions stay scoped",()=>{
   assert.deepEqual(g.suppressedUnknown.map(x=>x.file),["ignored.tsx"]);
   assert.deepEqual(g.unresolved.map(x=>[x.file,x.expression]),[["app.tsx","{icon}"]]);
 });
+
+test("browser fallback requires reachable HTML and a Vite public root",()=>{
+  const icons={"public/favicon.ico":"","public/apple-touch-icon.png":"","private/favicon.ico":"",
+    "public/old.png":"","public/archive/apple-touch-icon.png":""};
+  const vite={"package.json":'{"scripts":{"build":"vite build"}}'};
+  const check=files=>{const f=fixture({...icons,...files});return analyze(f.root,{tracked:f.tracked});};
+  const g=check({...vite,"index.html":'<a href="/page.html">page</a>',"page.html":"hello"});
+  assert.deepEqual(g.possibleBrowserFallbacks.map(x=>[x.file,x.url,x.trace.at(-1).file]),[
+    ["public/favicon.ico","/favicon.ico","index.html"],
+    ["public/apple-touch-icon.png","/apple-touch-icon.png","index.html"]]);
+  assert.equal(g.used["public/favicon.ico"],undefined);
+  assert.deepEqual(g.unusedSuspects,["private/favicon.ico","public/archive/apple-touch-icon.png","public/old.png"]);
+  for(const files of [{"index.html":""},{...vite,"orphan.html":""},{...vite,"index.html":"","vite.config.js":"export default {publicDir:false}"},
+    {...vite,"index.html":"","vite.config.js":"export default {publicDir:runtime}"},
+    {...vite,"orphan.html":"",".unused-check-ignore":"orphan.html"}]){
+    const no=check(files);
+    assert.deepEqual(no.possibleBrowserFallbacks,[]);
+    assert.ok(no.unusedSuspects.includes("public/favicon.ico"));
+  }
+});
+
+test("fallback follows custom publicDir, per-page link types and explicit ignores",()=>{
+  const files={"vite.config.ts":'export default {publicDir:"static"}',
+    "index.html":'<link rel="SHORTCUT Icon" href="/brand.svg"><a href="other.html">more</a>',
+    "other.html":'<link rel="apple-touch-icon" href="/brand.png">',
+    "static/brand.png":"","static/brand.svg":"","static/apple-touch-icon.png":"","static/favicon.ico":"",
+    "public/favicon.ico":"","static/favicon-old.ico":""};
+  const f=fixture(files);
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.possibleBrowserFallbacks.map(x=>[x.html,x.url]),[["other.html","/favicon.ico"],["index.html","/apple-touch-icon.png"]]);
+  assert.deepEqual(g.possibleBrowserFallbacks[0].trace.map(x=>x.file),["index.html","other.html"]);
+  assert.deepEqual(g.unusedSuspects,["public/favicon.ico","static/favicon-old.ico"]);
+  const one=fixture({...files,"other.html":'<link rel="icon" href="/brand.svg">',".unused-check-ignore":"static/apple-touch-icon.png"});
+  const result=analyze(one.root,{tracked:one.tracked});
+  assert.deepEqual(result.possibleBrowserFallbacks,[]);
+  assert.ok(result.unusedSuspects.includes("static/favicon.ico"));
+  assert.ok(result.ignored["static/apple-touch-icon.png"]);
+});
+
+test("Vite build evidence preserves partial loop reads and output boundaries",()=>{
+  const files={"package.json":'{"scripts":{"build":"vite build && node pack.js"}}',
+    "vite.config.js":'export default {build:{outDir:"site"}}',
+    "pack.js":'import {readFileSync} from "node:fs"; const root="site";\n'+
+      'for(const path of ["/index.html","/live.png",...more]) readFileSync(root+path);\n'+
+      'const p=`${root}/assets/${name}`;readFileSync(p);\n'+
+      'readFileSync(`site-old/${name}`);readFileSync(`dist/${name}`);readFileSync(`site/../src/${name}`);',
+    "site/live.png":"","site/unused.png":""};
+  const f=fixture(files);
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unusedSuspects,["site/unused.png"]);
+  assert.equal(g.unresolved.length,5);
+  assert.deepEqual(g.unresolved[0].possibleBuild.targets,["site/index.html"]);
+  assert.equal(g.unresolved[1].possibleBuild.prefix,"site/assets/");
+  assert.ok(g.unresolved.slice(2).every(x=>!x.possibleBuild));
+  for(const command of ["node pack.js","vite build --outDir elsewhere && node pack.js"]){
+    const other=fixture({...files,"package.json":JSON.stringify({scripts:{build:command}})});
+    const r=analyze(other.root,{tracked:other.tracked});
+    assert.ok(r.unresolved.length && r.unresolved.every(x=>!x.possibleBuild));
+  }
+});
+
+test("directory reads require the same Node Dirent binding and output directory",()=>{
+  const f=fixture({"package.json":'{"scripts":{"build":"vite build && node build.js"}}',
+    "build.js":'import {readdirSync,readFileSync} from "node:fs";\n'+
+      'const files=readdirSync("dist",{withFileTypes:true}).filter(f=>f.isFile());\n'+
+      'files.map(f=>{const p=`${f.parentPath}/${f.name}`;readFileSync(p);readFileSync(`${f.parentPath}/${other.name}`)});\n'+
+      'readdirSync("src",{withFileTypes:true}).map(f=>readFileSync(`${f.parentPath}/${f.name}`));\n'+
+      'readdirSync("dist").map(f=>readFileSync(`${f.parentPath}/${f.name}`));'});
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.unresolved.map(x=>x.possibleBuild?.via),["readdirSync",undefined,undefined,undefined]);
+});

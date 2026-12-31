@@ -45,7 +45,7 @@ function loopReads(loop,paths) {
   for (const row of array.elements) {
     const env=new Map();
     if (ts.isIdentifier(binding.name)) {
-      if (ts.isSpreadElement(row)) return [];
+      // An unknown spread keeps the read unresolved even when other rows match.
       if (ts.isStringLiteralLike(row)) env.set(binding,row.text);
     } else if (ts.isArrayBindingPattern(binding.name) && ts.isArrayLiteralExpression(row)) {
       if (row.elements.some(ts.isSpreadElement)) return [];
