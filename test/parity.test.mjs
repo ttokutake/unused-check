@@ -51,7 +51,7 @@ test("independent checker agrees with Knip for core unused file/export/dependenc
 });
 
 test("Vite alias and equivalent Knip paths agree on live and orphan modules",()=>{
-  const {knip,ours}=compare({
+  const {knip,ours,native}=compare({
     "package.json":JSON.stringify({name:"alias-fixture",private:true,type:"module",scripts:{start:"node src/main.js"}}),
     "knip.json":JSON.stringify({entry:["src/main.js"],project:["src/**/*.js"],paths:{"@/*":["./src/*"]}}),
     "vite.config.js":'import path from "node:path"; export default {resolve:{alias:{"@":path.resolve("src")}},publicDir:"static"};',
@@ -65,6 +65,11 @@ test("Vite alias and equivalent Knip paths agree on live and orphan modules",()=
   assert.deepEqual(ours.assets.unusedSuspects,["src/orphan.js","static/orphan.png"]);
   assert.deepEqual(knip.issues.flatMap(i=>i.exports.map(e=>e.name)),["unused"]);
   assert.deepEqual(ours.exports.unusedExports.map(e=>e.name),["unused"]);
+  if(native){
+    assert.deepEqual(native.unused,ours.assets.unusedSuspects);
+    assert.deepEqual(native.staticImports.unlisted,[]);
+    assert.deepEqual(nativeNames(native,"exports"),["unused"]);
+  }
 });
 
 test("Knip Vite and Playwright plugins retain HTML and configured test entries",()=>{

@@ -64,7 +64,7 @@ function project(t){
     assert.equal(result.status,expected,result.stderr||result.stdout);
     return JSON.parse(result.stdout);
   }
-  return {put,check};
+  return {put,check,cwd};
 }
 
 test("project roots require a command or config and trace generated Worker imports",t=>{
@@ -215,7 +215,7 @@ test("literal rows keep correlated suffixes, helper calls and tuple evidence",t=
   }
 });
 
-test("packed private platform and launcher install offline without scripts",t=>{
+test("packed private platform and launcher install offline without scripts "+process.platform+"-"+process.arch,t=>{
   const root=mkdtempSync(join(tmpdir(),"probe pack "));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const stage=join(root,"stage");
@@ -233,6 +233,14 @@ test("packed private platform and launcher install offline without scripts",t=>{
   }
   writeFileSync(join(root,"package.json"),'{"private":true}');
   npm(root,"install","./cli.tgz","./native.tgz");
+  const pkg=JSON.parse(readFileSync(join(stage,"native","package.json"),"utf8"));
+  const host=JSON.parse(readFileSync(join(root,"node_modules",pkg.name,"package.json"),"utf8"));
+  assert.deepEqual(host.os,[process.platform]);
+  assert.deepEqual(host.cpu,[process.arch]);
+  if(process.platform==="linux"){
+    process.report.excludeEnv=true;
+    assert.deepEqual(host.libc,[process.report.getReport().header.glibcVersionRuntime?"glibc":"musl"]);
+  }
   const installed=join(root,"node_modules","@unused-check-probe","cli","launcher.cjs");
   const cwd=join(root,"app");
   mkdirSync(cwd);
@@ -328,4 +336,88 @@ test("workspace aliases propagate member usage and missing catalog references st
   assert.deepEqual(r.staticImports.unresolved,[]);
   put("pnpm-workspace.yaml","packages:\n  - 'packages/*'\ncatalog: {live: '1'}\n");
   assert.equal(check(0).catalogs,null);
+});
+
+test("workspace dependencies, private imports and script tools belong to their nearest manifest",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({name:"root",main:"index.js",imports:{"#config":"./config.js"},
+    dependencies:{common:"*",parent:"*"},devDependencies:{typescript:"*"}}));
+  put("index.js",'import "#config";import "parent";');
+  put("config.js","");
+  put("pnpm-workspace.yaml","packages: ['packages/*', '!packages/excluded', 'packages/a/sub']\n");
+  put("packages/a/package.json",JSON.stringify({name:"a",scripts:{check:"tsc -p . && node main.js"},
+    imports:{"#config":"./config.js"},dependencies:{common:"*",unused:"*"},devDependencies:{typescript:"*"}}));
+  put("packages/a/main.js",'import "#config";import "common";import "parent";');
+  put("packages/a/config.js","");
+  put("packages/a/tsconfig.json","{}");
+  put("packages/a/sub/package.json",'{"name":"nested","main":"start.js","dependencies":{"parent":"*"}}');
+  put("packages/a/sub/start.js",'import "common";');
+  put("packages/b/package.json",'{"name":"b","imports":{"#config":"./lost.js"},"dependencies":{"common":"*"}}');
+  put("packages/b/lost.js",'import "common";');
+  put("packages/excluded/package.json",'{"name":"a"}');
+  const r=check(1);
+  assert.deepEqual(r.unused,["packages/b/lost.js","packages/excluded/package.json"]);
+  assert.deepEqual(r.staticImports.unusedDependencyCandidates,{dependencies:["common"],devDependencies:["typescript"]});
+  const a=r.workspaceImports["packages/a/package.json"], b=r.workspaceImports["packages/b/package.json"];
+  assert.deepEqual(a.unlisted,["parent"]);
+  assert.deepEqual(a.unusedDependencyCandidates,{dependencies:["unused"],devDependencies:[]});
+  assert.deepEqual(a.subpaths,[]);
+  assert.deepEqual(b.subpaths,["#config"]);
+  assert.deepEqual(b.unusedDependencyCandidates.dependencies,["common"]);
+  assert.deepEqual(r.workspaceImports["packages/a/sub/package.json"].unlisted,["common"]);
+});
+
+test("conditional package targets match Node self-resolution and respect exact null blocks",t=>{
+  const {put,check,cwd}=project(t);
+  put("package.json",JSON.stringify({name:"host",main:"index.mjs",workspaces:["packages/*"],dependencies:{"@local/ui":"workspace:*"}}));
+  put("index.mjs",'import "@local/ui";import "@local/ui/button";import "@local/ui/blocked";import "@local/ui/other";import "@local/ui/ordered";import "./legacy.cjs";import "./types.ts";');
+  put("legacy.cjs",'require("@local/ui/button");');
+  put("types.ts",'import type {T} from "@local/ui/button";');
+  put("packages/ui/package.json",JSON.stringify({name:"@local/ui",exports:{
+    ".":"./main.js","./*":"./src/*.js","./blocked":null,
+    "./ordered":{default:"./first.js",import:"./never.js"},
+    "./button":{types:"./types.d.ts",import:"./esm.mjs",require:"./legacy.cjs",default:"./fallback.js"}
+  }}));
+  for(const f of ["main.js","esm.mjs","legacy.cjs","first.js","never.js","types.d.ts","fallback.js","src/button.js","src/blocked.js","src/other.js"])put("packages/ui/"+f);
+  const r=check(1);
+  assert.deepEqual(r.unused,["fallback.js","never.js","src/blocked.js","src/button.js"].map(f=>"packages/ui/"+f));
+  assert.deepEqual(r.staticImports.unresolved,[["index.mjs","@local/ui/blocked"]]);
+  const dir=join(cwd,"packages","ui");
+  for(const [from,mode,spec] of [["index.mjs","module","button"],["index.mjs","module","ordered"],["legacy.cjs","commonjs","button"]]){
+    const command=mode==="module"?'new URL(import.meta.resolve("@local/ui/'+spec+'")).pathname':'require.resolve("@local/ui/'+spec+'")';
+    const output=execFileSync(process.execPath,["--input-type="+mode,"-e","console.log("+command+")"],{cwd:dir,encoding:"utf8"});
+    const name=output.trim().split(/[\\/]/).at(-1);
+    assert.ok(r.edges.some(([f,to])=>f===from&&to==="packages/ui/"+name));
+  }
+  assert.ok(r.edges.some(([from,to])=>from==="types.ts"&&to==="packages/ui/types.d.ts"));
+});
+
+test("package scripts follow literal command boundaries and preserve quoted paths",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({scripts:{
+    start:'echo "skip && node trap.js" && MODE=ci pnpm exec node "folder/run this.js"; npm exec -- tsx second.ts',
+    other:"node -e 'trap.js' || echo ok # node trap.js"
+  },devDependencies:{tsx:"*",vite:"*"}}));
+  for(const path of ["trap.js","folder/run this.js","second.ts"])put(path);
+  const r=check(1);
+  assert.deepEqual(r.unused,["trap.js"]);
+  assert.deepEqual(r.staticImports.unusedDependencyCandidates.devDependencies,["vite"]);
+});
+
+test("paths try fallbacks in their workspace and a fake Vite path binding gives no evidence",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({main:"run.ts",workspaces:["libs/*"]}));
+  put("run.ts",'import "alias/a"; import "fake/trap";');
+  put("vite.config.ts",'const path={resolve:x=>x}; export default {resolve:{alias:{fake:path.resolve("src")}}};');
+  put("tsconfig.json",JSON.stringify({compilerOptions:{baseUrl:"src",paths:{"alias/*":["missing/*","*"]}}}));
+  put("src/a.ts");
+  put("src/trap.ts");
+  put("libs/child/package.json",'{"name":"child","main":"run.ts"}');
+  put("libs/child/run.ts",'import "alias/a";');
+  put("libs/child/tsconfig.json",JSON.stringify({compilerOptions:{paths:{"alias/*":["local/*"]}}}));
+  put("libs/child/local/a.ts");
+  const r=check(1);
+  assert.deepEqual(r.unused,["src/trap.ts"]);
+  assert.deepEqual(r.staticImports.unlisted,["fake"]);
+  assert.deepEqual(r.workspaceImports["libs/child/package.json"].unlisted,[]);
 });

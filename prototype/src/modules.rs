@@ -402,7 +402,7 @@ pub fn created_require(sem: &Semantic, expr: &Expression) -> bool {
     imported(sem, &call.callee, "node:module", "createRequire")
 }
 
-fn field<'a>(expr: &'a Expression<'a>, key: &str) -> Option<&'a Expression<'a>> {
+pub(crate) fn field<'a>(expr: &'a Expression<'a>, key: &str) -> Option<&'a Expression<'a>> {
     let Expression::ObjectExpression(object) = expr else {
         return None;
     };
