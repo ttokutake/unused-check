@@ -54,9 +54,13 @@ pub struct Resolver {
 }
 impl Resolver {
     pub fn new(files: &HashSet<String>) -> Self {
-        Self::with_manifests(files, HashMap::new())
+        Self::with_manifests(files, HashMap::new(), &[])
     }
-    pub fn with_manifests(files: &HashSet<String>, manifests: HashMap<String, String>) -> Self {
+    pub fn with_manifests(
+        files: &HashSet<String>,
+        manifests: HashMap<String, String>,
+        custom: &[&str],
+    ) -> Self {
         let root = if cfg!(windows) {
             PathBuf::from(r"C:\project")
         } else {
@@ -85,10 +89,18 @@ impl Resolver {
         };
         let inner = ResolverGeneric::new_with_file_system(
             index,
-            options.clone().with_condition_names(&["import"]),
+            options
+                .clone()
+                .with_condition_names(&[&["import"][..], custom].concat()),
         );
-        let require = inner.clone_with_options(options.clone().with_condition_names(&["require"]));
-        let types = inner.clone_with_options(options.with_condition_names(&["types", "import"]));
+        let require = inner.clone_with_options(
+            options
+                .clone()
+                .with_condition_names(&[&["require"][..], custom].concat()),
+        );
+        let types = inner.clone_with_options(
+            options.with_condition_names(&[&["types", "import"][..], custom].concat()),
+        );
         Self {
             root,
             inner,

@@ -55,7 +55,26 @@ fn local_path(p: &str) -> bool {
     p.starts_with("./") && !p.contains('*') && !p.split('/').any(|part| part == "..")
 }
 
+// Normalize repository-relative paths without probing the working tree.
+fn relative_output(base: &str, path: &str) -> Option<String> {
+    if path.starts_with('/') || path.contains([':', '\\']) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in base.split('/').chain(path.split('/')) {
+        match part {
+            "" | "." => (),
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
 struct Graph {
+    writes: BTreeSet<(String, String, usize)>,
     evidence: BTreeSet<(String, String, &'static str)>,
     cloudflare: bool,
     modules: BTreeMap<String, super::modules::Facts>,
@@ -656,6 +675,15 @@ impl Graph {
                         }
                     }
                     if op == "writeFileSync"
+                        && c.arguments.len() >= 2
+                        && let Some(Argument::StringLiteral(out)) = arg
+                        && let Some(path) = out.value.as_str()
+                        && let Some(target) =
+                            relative_output(self.owner(f).trim_end_matches("package.json"), path)
+                    {
+                        self.writes.insert((target, f.into(), line()));
+                    }
+                    if op == "writeFileSync"
                         && let Some(Argument::StringLiteral(out)) = arg
                         && self.worker.as_deref()
                             == Some(
@@ -715,7 +743,20 @@ impl Graph {
 }
 
 pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
+    let conditions: Vec<_> = args
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--condition="))
+        .collect();
+    if conditions
+        .iter()
+        .any(|c| c.is_empty() || matches!(*c, "require" | "import" | "types" | "default"))
+    {
+        return Err("expected a custom package condition".into());
+    }
     if args.iter().any(|a| {
+        if a.starts_with("--condition=") {
+            return false;
+        }
         !matches!(
             a.as_str(),
             "--strict-dynamic" | "--no-cloudflare" | "--no-actions"
@@ -724,6 +765,7 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         return Err("unknown project option".into());
     }
     let mut g = Graph {
+        writes: BTreeSet::new(),
         evidence: BTreeSet::new(),
         cloudflare: !args.iter().any(|s| s == "--no-cloudflare"),
         modules: BTreeMap::new(),
@@ -744,7 +786,7 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         ignored: BTreeSet::new(),
         diagnostics: vec![],
     };
-    g.workspace()?;
+    g.workspace(&conditions)?;
     g.entries(g.cloudflare)?;
     g.commands(!args.iter().any(|s| s == "--no-actions"))?;
     if !args.iter().any(|s| s == "--no-cloudflare")
@@ -800,10 +842,31 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         .iter()
         .filter(|(f, _, _)| used.contains(f))
         .partition(|(f, _, _)| !g.ignored.contains(f));
+    // Evidence only. A reachable writer does not prove execution or ordering.
+    let mut possible_outputs = Vec::new();
+    for (from, spec) in &g.missing {
+        if !used.contains(from) || !spec.starts_with("./") && !spec.starts_with("../") {
+            continue;
+        }
+        let dir = from.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let Some(path) = relative_output(dir, spec) else {
+            continue;
+        };
+        for (output, writer, line) in &g.writes {
+            if used.contains(writer)
+                && (output == &path
+                    || output
+                        .strip_prefix(&path)
+                        .is_some_and(|suffix| EXT.contains(&suffix)))
+            {
+                possible_outputs.push(json!({"file":from,"specifier":spec,"output":output,"writer":writer,"line":line}));
+            }
+        }
+    }
     let (root_imports, workspaces) = g.import_reports(&used);
     println!(
         "{}",
-        json!({"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics})
+        json!({"possibleOutputs":possible_outputs,"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics})
     );
     Ok(!candidates.is_empty()
         || !g.diagnostics.is_empty()

@@ -374,7 +374,7 @@ impl Graph {
         }
         json!({"evidence":evidence,"unusedDependencyCandidates":candidates,"subpaths":subpaths,"withoutStaticImport":groups,"unlisted":unlisted,"optionalPeerDependencies":optional,"unresolved":missing})
     }
-    pub(super) fn workspace(&mut self) -> Result<()> {
+    pub(super) fn workspace(&mut self, conditions: &[&str]) -> Result<()> {
         let mut raw = HashMap::new();
         let root = if self.files.contains("package.json") {
             let text = read("package.json")?;
@@ -483,7 +483,7 @@ impl Graph {
                 .insert(file.clone(), serde_json::from_str(&text)?);
             raw.insert(file.clone(), text);
         }
-        self.resolver = Resolver::with_manifests(&self.files, raw);
+        self.resolver = Resolver::with_manifests(&self.files, raw, conditions);
         for (file, pkg) in &self.manifests {
             if let Some(name) = pkg["name"].as_str()
                 && self.packages.insert(name.into(), file.clone()).is_some()
