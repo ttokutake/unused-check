@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { resolve, relative, sep, posix, isAbsolute } from "node:path";
 import ts from "typescript";
+import {trackedHost} from "./js-analysis.mjs";
 import {staticPaths} from "./static-paths.mjs";
 
 const script = /\.[cm]?[jt]sx?$/i;
@@ -13,6 +14,7 @@ const key = (path, name) => JSON.stringify([path, name]);
 export function analyzeExports(root, graph) {
   root = realpathSync(root);
   const known = new Set(Object.keys(graph.used).filter(p => script.test(p)));
+  const tracked=trackedHost(root,graph);
   const opaqueNamespaces=new Map(), duplicateAliases=[];
   const tables = new Map(), stars = [], uses = [], duplicates = [], unknown = [], runtimeClassNames=new Map();
   const pathName = p => relative(root,p).split(sep).join("/");
@@ -26,7 +28,7 @@ export function analyzeExports(root, graph) {
     if(!spec)return null;
     const mapped=graph.localModules?.[file]?.[spec];
     if(mapped)return mapped.find(p=>known.has(p));
-    const found=ts.resolveModuleName(spec,resolve(root,file),options,ts.sys).resolvedModule;
+    const found=ts.resolveModuleName(spec,resolve(root,file),options,spec.startsWith(".")?tracked:ts.sys).resolvedModule;
     if(found){const p=pathName(found.resolvedFileName);if(!isAbsolute(p)&&known.has(p))return p;}
     if(!spec.startsWith("."))return null;
     const base=posix.normalize(posix.join(posix.dirname(file),spec));

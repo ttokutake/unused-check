@@ -301,6 +301,7 @@ struct Graph {
     edges: BTreeSet<(String, String, String)>,
     imports: BTreeSet<(String, String)>,
     missing: BTreeSet<(String, String)>,
+    git_ignored: BTreeSet<(String, String)>,
     manifests: BTreeMap<String, Value>,
     warnings: Vec<(String, usize, String)>,
     ignored: BTreeSet<String>,
@@ -770,13 +771,15 @@ impl Graph {
                     }
                 }
             }
-            let pattern = if html {
-                r#"(?i)<(?:link|script|img|source)\b[^>]*?\s(?:href|src)\s*=\s*["']([^"']+)["']"#
+            if html {
+                for (url, _) in proof::html_references(&clean) {
+                    self.link(f, f, url, "HTML");
+                }
             } else {
-                r#"(?i)(?:url\(\s*["']?|@import\s+["'])([^"'\s)]+)"#
-            };
-            for c in Regex::new(pattern)?.captures_iter(&clean) {
-                self.link(f, f, &c[1], if html { "HTML" } else { "CSS" })
+                let css = Regex::new(r#"(?i)(?:url\(\s*["']?|@import\s+["'])([^"'\s)]+)"#)?;
+                for c in css.captures_iter(&clean) {
+                    self.link(f, f, &c[1], "CSS");
+                }
             }
         }
         Ok(())
@@ -1466,6 +1469,7 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         edges: BTreeSet::new(),
         imports: BTreeSet::new(),
         missing: BTreeSet::new(),
+        git_ignored: BTreeSet::new(),
         manifests: BTreeMap::new(),
         warnings: Vec::new(),
         ignored: BTreeSet::new(),
@@ -1604,8 +1608,17 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         .filter(|(file, _, _)| used.contains(file))
         .map(|(file, line, path)| json!({"file":file,"line":line,"target":path}))
         .collect();
+    g.git_ignored = workspace::ignored_imports(&g, &used);
     let (root_imports, workspaces) = g.import_reports(&used);
-    let report = json!({"untrackedReads":reads,"possibleOutputs":possible_outputs,"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics});
+    let mut report = json!({"untrackedReads":reads,"possibleOutputs":possible_outputs,"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics});
+    if !g.git_ignored.is_empty() {
+        report["gitIgnoredImports"] = json!(
+            g.git_ignored
+                .iter()
+                .map(|(file, spec)| json!({"file":file,"specifier":spec}))
+                .collect::<Vec<_>>()
+        );
+    }
     if let Some((target, apply)) = fix {
         return fix::run(&g, &used, &report, target, apply);
     }

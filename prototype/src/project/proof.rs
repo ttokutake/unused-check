@@ -67,29 +67,46 @@ pub(super) fn vite_layout(text: &str) -> Option<(String, Option<String>)> {
     Some((root, dir))
 }
 
+// 明示参照と暗黙アイコンの判定で同じ属性を読む。ほかの属性値の中の href は拾わない。
+pub(super) fn html_references(html: &str) -> impl Iterator<Item = (&str, &str)> {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)<(link|script|img|source)(\s(?:[^"'>]|"[^"]*"|'[^']*')*)>"#).unwrap()
+    });
+    static ATTR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\s+([^\s"'=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#).unwrap()
+    });
+    TAG.captures_iter(html).filter_map(|tag| {
+        let link = tag[1].eq_ignore_ascii_case("link");
+        let mut url = None;
+        let mut rel = None;
+        for attr in ATTR.captures_iter(tag.get(2)?.as_str()) {
+            let key = &attr[1];
+            let value = attr.iter().skip(2).flatten().next()?.as_str().trim();
+            if key.eq_ignore_ascii_case(if link { "href" } else { "src" }) {
+                url.get_or_insert(value);
+            } else if link && key.eq_ignore_ascii_case("rel") {
+                rel.get_or_insert(value);
+            }
+        }
+        url.filter(|v| !v.is_empty())
+            .map(|v| (v, rel.unwrap_or("")))
+    })
+}
+
 pub(super) fn implicit_icons(html: &str) -> super::Result<Vec<&'static str>> {
     let inert = Regex::new(
         r"(?is)<template\b[^>]*>.*?</template\s*>|<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>",
     )?;
     let clean = inert.replace_all(html, " ");
-    let href = Regex::new(r#"(?i)\shref\s*=\s*(?:"[^"]*\S[^"]*"|'[^']*\S[^']*'|[^\s"'>]+)"#)?;
-    let rel = Regex::new(r#"(?i)\srel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)?;
     let mut icons = vec![
         ("icon", "favicon.ico"),
         ("apple-touch-icon", "apple-touch-icon.png"),
     ];
-    for tag in Regex::new(r"(?i)<link\b[^>]*>")?.find_iter(&clean) {
-        if href.is_match(tag.as_str())
-            && let Some(c) = rel.captures(tag.as_str())
-            && let Some(value) = c.iter().skip(1).flatten().next()
-        {
-            icons.retain(|(key, _)| {
-                !value
-                    .as_str()
-                    .split_ascii_whitespace()
-                    .any(|t| t.eq_ignore_ascii_case(key))
-            });
-        }
+    for (_, rel) in html_references(&clean) {
+        icons.retain(|(key, _)| {
+            !rel.split_ascii_whitespace()
+                .any(|t| t.eq_ignore_ascii_case(key))
+        });
     }
     Ok(icons.into_iter().map(|(_, name)| name).collect())
 }

@@ -1228,6 +1228,13 @@ test("生成予定の名前と実ファイルの状態を区別し、未解決 i
     writer:"scripts/build.mjs",line:3,writerEntry:"package.json script",buildStep:1,importLine:1,
     requestedNames:["assets"],templateExport:"assets",namedImportsMatch:true,status:"missing"});
   assert.ok(before.findings.some(x=>x.category==="unresolved"));
+  // 同じ実行順と予定名でも、条件次第で生成されない。名前だけで解決済みにしない。
+  put("scripts/build.mjs",writer.replace('write(".worker/', 'if(false) write(".worker/'));
+  const conditional=inspect(1,...args);
+  assert.equal(conditional.possibleOutputs[0].namedImportsMatch,true);
+  assert.equal(conditional.possibleOutputs[0].buildStep,1);
+  assert.ok(conditional.findings.some(x=>x.category==="unresolved" && x.detail==="../.worker/assets"));
+  put("scripts/build.mjs",writer);
   execFileSync(process.execPath,["scripts/build.mjs"],{cwd});
   const path=join(cwd,output.output);
   assert.equal(readFileSync(path,"utf8"),'export const assets=new Map([["icon","data"]]);\n');
@@ -1255,4 +1262,86 @@ test("内部利用の行は同じ束縛だけを集計し、同名の引数や�
   const {findings}=check(1,"--ci");
   assert.deepEqual(findings.find(x=>x.detail==="T").localUseLines,[3]);
   assert.deepEqual(findings.find(x=>x.detail==="reply").localUseLines,[5,6]);
+});
+
+test("引用符の有無にかかわらず明示されたアイコンだけを JS・Rust・CI で追跡する",t=>{
+  const {cwd,put,check,inspect}=project(t);
+  put("package.json",'{"scripts":{"build":"vite build"}}');
+  for(const dir of ["public","static"]){
+    for(const name of ["brand.png","spare.png","favicon.ico"])put(dir+"/"+name);
+  }
+  for(const [config,dir] of [['{}',"public"],['{publicDir:"static"}',"static"],["{publicDir:false}",null]]){
+    put("vite.config.ts","export default "+config);
+    for(const quote of ['"',"'",""]){
+      put("index.html",`<link rel=icon href=${quote}/brand.png${quote}>`);
+      const graph=check(1);
+      const ci=inspect(1,"--ci");
+      const js=spawnSync(process.execPath,[join(here,"../src/cli.mjs"),"--strict-assets"],{cwd,encoding:"utf8"});
+      assert.equal(js.status,1,js.stderr);
+      const assets=JSON.parse(js.stdout).assets;
+      const expected=["public","static"].flatMap(d=>["brand.png","spare.png","favicon.ico"].map(n=>d+"/"+n))
+        .filter(file=>file!==dir+"/brand.png").sort();
+      assert.deepEqual(assets.unusedSuspects,expected);
+      assert.deepEqual(graph.unused,expected);
+      assert.deepEqual(ci.findings.filter(x=>x.category==="files").map(x=>x.file).sort(),expected);
+      if(dir){
+        assert.equal(assets.used[dir+"/brand.png"].at(-1).file,dir+"/brand.png");
+        assert.ok(graph.edges.some(([from,to,why])=>from==="index.html" && to===dir+"/brand.png" && why==="HTML"));
+      }
+    }
+  }
+  put("vite.config.ts","export default {}");
+  put("index.html",`<LINK title='demo href=/spare.png >' HREF = /brand.png?v=1 REL="shortcut ICON">`);
+  assert.ok(check(1).edges.some(([from,to])=>from==="index.html" && to==="public/brand.png"));
+  assert.ok(inspect(1).unused.includes("public/spare.png"));
+});
+
+test("Git の除外は追跡外の相対 import だけに適用し、未生成・実在で結果を変えない",t=>{
+  const {cwd,put,check,inspect}=project(t);
+  put("package.json",'{"private":true,"main":"server/worker.ts"}');
+  put("server/worker.ts",'import {assets} from "../.worker/assets";');
+  put("server/old.ts","export const old=1;");
+  execFileSync("git",["add","."],{cwd});
+  put(".gitignore",".worker/\nserver/old.ts\n");
+  put("server/.gitignore","out/*.js\n!out/required.js\n");
+  put("server/worker.ts",[
+    'import {assets} from "../.worker/assets";','import "./out/ignored file.js";',
+    'import "./out/required.js";','import "../.wroker/assets";','import "./local.js";'
+  ].join("\n"));
+  execFileSync("git",["add","."],{cwd});
+  const js=()=>{
+    const p=spawnSync(process.execPath,[join(here,"../src/cli.mjs"),"--strict-assets"],{cwd,encoding:"utf8"});
+    assert.equal(p.status,1,p.stderr);
+    return JSON.parse(p.stdout);
+  };
+  const ignored=["../.worker/assets","./out/ignored file.js"].sort();
+  const missing=["./out/required.js","../.wroker/assets","./local.js"].sort();
+  const names=items=>items.map(x=>x.specifier).sort();
+  for(const present of [false,true]){
+    if(present){
+      put(".worker/assets.js","invalid JavaScript !");
+      put("server/out/ignored file.js","invalid JavaScript !");
+      put("server/local.js","export const local=1;");
+    }
+    const r=inspect(1,"--ci");
+    assert.deepEqual(names(r.gitIgnoredImports),ignored);
+    assert.deepEqual(r.findings.filter(x=>x.category==="unresolved").map(x=>x.detail).sort(),missing);
+    assert.ok(r.findings.some(x=>x.file==="server/old.ts" && x.category==="files"));
+    const projectReport=inspect(1);
+    assert.deepEqual(projectReport.staticImports.unresolved.map(x=>x[1]).sort(),missing);
+    const {assets,modules}=js();
+    assert.ok(assets.unusedSuspects.includes("server/old.ts"));
+    assert.deepEqual(names(modules.gitIgnoredImports),ignored);
+    assert.deepEqual(names(modules.unresolvedImportCandidates),missing);
+  }
+});
+
+test("未生成の Git 除外パスへの import だけでは CI を止めない",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"main":"server/worker.ts"}');
+  put(".gitignore",".worker/\n");
+  put("server/worker.ts",'import { assets } from "../.worker/assets";');
+  const r=check(0,"--ci");
+  assert.equal(r.errors,0);
+  assert.deepEqual(r.gitIgnoredImports,[{file:"server/worker.ts",specifier:"../.worker/assets"}]);
 });
