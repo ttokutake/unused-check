@@ -224,7 +224,7 @@ test("packed private platform and launcher install offline without scripts "+pro
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const stage=join(root,"stage");
   mkdirSync(stage);
-  // A disposable test artifact only. Distribution requires reviewed notices.
+  // 使い捨ての試験用代替ファイル。配布用の告知は別途照合する。
   execFileSync(process.execPath,[join(here,"stage.mjs"),native,stage,join(here,"Cargo.toml")]);
   function npm(cwd,...args){
     return execFileSync("npm",args,{cwd,encoding:"utf8",shell:process.platform==="win32",
@@ -240,6 +240,11 @@ test("packed private platform and launcher install offline without scripts "+pro
   const pkg=JSON.parse(readFileSync(join(stage,"native","package.json"),"utf8"));
   const host=JSON.parse(readFileSync(join(root,"node_modules",pkg.name,"package.json"),"utf8"));
   assert.deepEqual(host.os,[process.platform]);
+  const platformDir=join(root,"node_modules","@unused-check-probe",host.name.split("/")[1]);
+  assert.deepEqual(readFileSync(join(platformDir,"THIRD_PARTY_NOTICES")),readFileSync(join(here,"Cargo.toml")));
+  for(const dir of [platformDir,join(root,"node_modules","@unused-check-probe","cli")]){
+    assert.deepEqual(readFileSync(join(dir,"LICENSE")),readFileSync(join(here,"..","LICENSE")));
+  }
   assert.deepEqual(host.cpu,[process.arch]);
   if(process.env.GITHUB_ACTIONS==="true"){
     assert.equal(process.arch,process.env.RUNNER_ARCH.toLowerCase());
@@ -1989,4 +1994,57 @@ test("--files はファイルと不正な除外だけで判定し、他分類の
   assert.equal(JSON.parse(run(0)).ignores[0].review,true);
   put("src/main.ts","const = ;");
   run(2);
+});
+
+test("ローカルの再利用ワークフローから複合アクションと Node 入口をたどる",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const {put,check,cwd}=project(t);
+  const ci=".github/workflows/check.yml",reuse=".github/workflows/reuse.yaml";
+  const composite=".github/actions/check/action.yml",dir=".github/actions/task/";
+  put("package.json",'{"private":true}');
+  put(ci,[
+    "on: push","jobs:","  check:","    uses: './"+reuse+"' # 呼び出し",
+    "    with:","      uses: ./.github/workflows/unrelated.yml",
+    "  remote:","    uses: owner/repo/.github/workflows/unrelated.yml@main"
+  ].join("\n"));
+  put(reuse,"on:\n  workflow_call:\njobs:\n  run:\n    steps:\n      - uses: ./.github/actions/check");
+  put(composite,[
+    "runs:","  using: composite","  steps:",
+    "    - run: node tools/check.mjs","      shell: bash",
+    "    - uses: ./.github/actions/task","      with:","        uses: ./.github/actions/unused"
+  ].join("\n"));
+  put(dir+"action.yaml",'runs:\n  using: "node24"\n  pre: pre.js\n  main: ./main.js\n  post: post.js');
+  put(".github/actions/unused/action.yml","runs:\n  using: composite\n  steps:\n    - run: node dead.js\n      shell: bash");
+  put(".github/workflows/unrelated.yml","on: [workflow_call]\njobs:\n  do:\n    steps:\n      - run: node dead.js");
+  put(".github/workflows/mixed.yml","on:\n  workflow_call:\n  push:\njobs:\n  do:\n    steps:\n      - run: node mixed.js");
+  for(const file of ["tools/check.mjs",dir+"main.js",dir+"pre.js",dir+"post.js","main.js","mixed.js","dead.js"])
+    put(file,'throw Error("実行禁止");');
+  const expected=[".github/actions/unused/action.yml",".github/workflows/unrelated.yml","dead.js","main.js"];
+  const graph=check(1);
+  assert.deepEqual(graph.unused,expected);
+  assert.deepEqual(analyze(cwd).unusedSuspects,expected);
+  assert.deepEqual(check(1,"--files").findings.map(x=>x.file).sort(),expected);
+  assert.ok(graph.edges.some(([from,to,why])=>from===ci&&to===reuse&&why==="workflow uses at line 4"));
+  assert.ok(graph.edges.some(([from,to])=>from===composite&&to===dir+"action.yaml"));
+  assert.ok(check(1,"--no-actions").unused.includes("mixed.js"));
+  put(ci,"on: push\njobs:\n  check:\n    uses: ./../"+reuse);
+  const detached=check(1).unused;
+  assert.deepEqual(detached,analyze(cwd).unusedSuspects);
+  for(const path of [reuse,composite,dir+"main.js","tools/check.mjs"])assert.ok(detached.includes(path));
+});
+
+test("外部から呼び出せるワークフローは除外後も修正を許可しない",t=>{
+  const file=".github/workflows/public.yml";
+  const {run,unchanged,inspect}=committed(t,{
+    ...workflowApp,
+    [file]:"on: workflow_call\njobs:\n  job:\n    steps:\n      - run: node tools/run.mjs",
+    ".unused-check-ignore":file+" # 外部リポジトリから利用"
+  },false);
+  assert.equal(inspect(0,"--files").ignores[0].matches,1);
+  for(const flag of ["--preview","--autofix"]){
+    const result=run(flag);
+    assert.equal(result.status,2);
+    assert.match(result.stderr,/external Actions consumers possible/);
+    unchanged();
+  }
 });

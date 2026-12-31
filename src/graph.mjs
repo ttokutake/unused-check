@@ -385,20 +385,40 @@ export function analyze(root, {
     }
   }
   function workflow(file, data) {
-    const on=data?.on;
-    if(typeof on==="string"&&on!=="workflow_call"||Array.isArray(on)&&on.some(x=>x!=="workflow_call")||on&&typeof on==="object"&&Object.keys(on).some(x=>x!=="workflow_call"))rootFile(file,"GitHub Actions trigger");
-    function visit(node,cwd="."){
-      if(!node||typeof node!=="object")return;
-      if(typeof node.uses==="string"&&node.uses.startsWith("./")){
-        const p=posix.normalize(node.uses);
-        if(files.has(p))ref(file,p,"GitHub Actions reusable workflow");
-        else for(const name of ["action.yml","action.yaml"])if(files.has(posix.join(p,name)))ref(file,posix.join(p,name),"GitHub Actions local action");
+    function steps(list,cwd="."){
+      if(!Array.isArray(list))return;
+      for(const step of list){
+        if(typeof step?.uses==="string"&&step.uses.startsWith("./")){
+          for(const name of ["action.yml","action.yaml"]){
+            const path=posix.join(step.uses,name);
+            if(files.has(path)){ref(file,path,"GitHub Actions local action");break;}
+          }
+        }
+        if(typeof step?.run==="string")command(file,step.run,step["working-directory"]??cwd);
       }
-      const dir=node["working-directory"]??node.defaults?.run?.["working-directory"]??cwd;
-      if(typeof node.run==="string")command(file,node.run,dir);
-      for(const value of Object.values(node))visit(value,dir);
     }
-    visit(data);
+    // アクションの JS 入口は定義ファイル基準、複合ステップは作業領域基準。
+    if(file.startsWith(".github/actions/")){
+      const runs=data?.runs;
+      if(runs?.using==="composite")steps(runs.steps);
+      if(["node16","node20","node24"].includes(runs?.using)){
+        for(const key of ["pre","main","post"]){
+          const path=runs[key];
+          if(typeof path==="string"&&!posix.isAbsolute(path))ref(file,posix.join(posix.dirname(file),path),"GitHub Actions "+key);
+        }
+      }
+      return;
+    }
+    const on=data?.on;
+    const events=typeof on==="string"?[on]:Array.isArray(on)?on:Object.keys(on??{});
+    if(events.some(x=>x!=="workflow_call"))rootFile(file,"GitHub Actions trigger");
+    for(const job of Object.values(data?.jobs??{})){
+      if(typeof job?.uses==="string"&&job.uses.startsWith("./")){
+        const target=posix.normalize(job.uses);
+        if(/^\.github\/workflows\/[^/]+\.ya?ml$/.test(target))ref(file,target,"GitHub Actions reusable workflow");
+      }
+      steps(job?.steps,job?.defaults?.run?.["working-directory"]??data.defaults?.run?.["working-directory"]);
+    }
   }
   const pkg="package.json";
   if(files.has(pkg))rootFile(pkg,"package manifest");

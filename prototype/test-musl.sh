@@ -28,6 +28,11 @@ docker run --rm -i --network none --user node --cap-drop ALL --security-opt no-n
   npm pack --offline --ignore-scripts ../stage/cli ../stage/native
   npm install --offline --ignore-scripts --no-audit --no-fund ./*.tgz
   test -x "node_modules/@unused-check-probe/linux-$ARCH-musl/probe"
+  # インストール後もライセンスと試験用の告知が完全に残ることを確認する。
+  platform=node_modules/@unused-check-probe/linux-$ARCH-musl
+  cmp "$platform/THIRD_PARTY_NOTICES" ../prototype/Cargo.toml
+  cmp "$platform/LICENSE" ../LICENSE
+  cmp node_modules/@unused-check-probe/cli/LICENSE ../LICENSE
   cd ../project
   git init -q
   echo "<html></html>" > index.html

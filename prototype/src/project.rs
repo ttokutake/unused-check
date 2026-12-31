@@ -111,23 +111,33 @@ fn regular_file(output: &str) -> std::result::Result<fs::Metadata, &'static str>
     Err("unknown")
 }
 
-// Extract simple run scalars only. Skip other block values as a unit so
-// command-looking examples in environment variables do not create edges.
+// 環境変数の例をコマンドと誤認しないよう、ブロック値はまとめて読み取る。
 struct Run {
     line: usize,
     anchor: Option<usize>,
     command: Option<String>,
     directory: String,
 }
-fn workflow_runs(text: &str) -> Vec<Run> {
+#[derive(Default)]
+struct Workflow {
+    calls: Vec<(usize, String)>,
+    runs: Vec<Run>,
+    call_only: bool,
+    other_event: bool,
+    runtime: String,
+    scripts: Vec<(usize, String)>,
+}
+
+fn workflow_steps(text: &str, action: bool) -> Workflow {
+    let mut result = Workflow::default();
     let mut anchors = BTreeMap::<&str, (usize, String)>::new();
-    // Limit total copied alias text. Only earlier scalar definitions are eligible.
+    // 先行するスカラーの別名だけを解決し、文書内のコピー量を制限する。
     let mut remaining = 4 * 1024 * 1024usize;
     let mut steps = None;
     let mut step_key = None;
     let mut step = 0;
     let mut parents = Vec::<(usize, &str, usize)>::new();
-    // Mapping order is immaterial. Resolve defaults only after collecting all keys.
+    // キーの順序によらず既定値を決めるため、全項目を読んでから解決する。
     let mut directories = BTreeMap::new();
 
     let mut lines = text.lines().enumerate().peekable();
@@ -163,6 +173,52 @@ fn workflow_runs(text: &str) -> Vec<Run> {
             [(_, "jobs", _), (_, _, id), ..] => *id,
             _ => 0,
         };
+        // ブロック形式のジョブとステップだけを対象にし、with や env の例を除く。
+        let scalar = value.trim().split(" #").next().unwrap().trim();
+        let scalar = scalar
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| scalar.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(scalar);
+        let step_field = step_key == Some(indent)
+            && match parents.as_slice() {
+                [(_, "runs", _), (_, "steps", _)] => action,
+                [(_, "jobs", _), (_, _, _), (_, "steps", _)] | [(_, "steps", _)] => !action,
+                _ => false,
+            };
+        if action && matches!(parents.as_slice(), [(_, "runs", _)]) {
+            match key {
+                "using" => result.runtime = scalar.into(),
+                "pre" | "main" | "post" => result.scripts.push((index + 1, scalar.into())),
+                _ => {}
+            }
+        }
+        if !action {
+            if parents.is_empty() && matches!(key, "on" | "'on'" | "\"on\"") {
+                result.call_only = matches!(scalar, "workflow_call" | "[workflow_call]");
+            } else if matches!(parents.as_slice(), [(_, "on" | "'on'" | "\"on\"", _)]) {
+                if key == "workflow_call" {
+                    result.call_only = true;
+                } else {
+                    result.other_event = true;
+                }
+            }
+        }
+        if key == "uses"
+            && scalar.starts_with("./")
+            && !scalar.contains(['$', '@'])
+            && let Some(path) = relative_output("", scalar)
+        {
+            let job_field = !action && matches!(parents.as_slice(), [(_, "jobs", _), (_, _, _)]);
+            if job_field
+                && path.starts_with(".github/workflows/")
+                && path.matches('/').count() == 2
+                && (path.ends_with(".yml") || path.ends_with(".yaml"))
+                || step_field && path.starts_with(".github/actions/")
+            {
+                result.calls.push((index + 1, path));
+            }
+        }
         if key == "working-directory" {
             let scope = match parents.as_slice() {
                 [(_, "defaults", _), (_, "run", _)] => Some(0),
@@ -171,13 +227,7 @@ fn workflow_runs(text: &str) -> Vec<Run> {
                 _ => None,
             };
             if let Some(scope) = scope {
-                let raw = value.trim().split(" #").next().unwrap().trim();
-                let dir = raw
-                    .strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .or_else(|| raw.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-                    .unwrap_or(raw);
-                directories.insert(scope, dir);
+                directories.insert(scope, scalar);
             }
         }
         if value.trim().is_empty() || value.trim_start().starts_with('#') {
@@ -186,7 +236,7 @@ fn workflow_runs(text: &str) -> Vec<Run> {
         if key == "steps" {
             steps = Some(indent);
         }
-        let is_run = key == "run" && step_key == Some(indent);
+        let is_run = key == "run" && step_field;
         let mut value = value.trim();
         if let Some(alias) = value.strip_prefix('*') {
             if is_run {
@@ -257,7 +307,8 @@ fn workflow_runs(text: &str) -> Vec<Run> {
             ));
         }
     }
-    runs.into_iter()
+    result.runs = runs
+        .into_iter()
         .map(|(job, step, mut run)| {
             run.directory = [step, job, 0]
                 .into_iter()
@@ -266,7 +317,8 @@ fn workflow_runs(text: &str) -> Vec<Run> {
                 .into();
             run
         })
-        .collect()
+        .collect();
+    result
 }
 
 struct Graph {
@@ -395,7 +447,7 @@ impl Graph {
             ));
         }
     }
-    fn commands(&mut self, actions: bool) -> Result<()> {
+    fn commands(&mut self, actions: bool, fixing: bool) -> Result<()> {
         for name in [
             "package.json",
             "README.md",
@@ -425,11 +477,56 @@ impl Graph {
             }
             let workflow = actions
                 && f.starts_with(".github/workflows/")
+                && f.matches('/').count() == 2
                 && (f.ends_with(".yml") || f.ends_with(".yaml"));
-            if workflow {
-                self.root(&f, "GitHub Actions workflow");
+            let action = actions
+                && f.starts_with(".github/actions/")
+                && (f.ends_with("/action.yml") || f.ends_with("/action.yaml"));
+            if workflow || action {
                 let workflow_text = read(&f)?;
-                if ci::check_only_workflow(&workflow_text) {
+                // リポジトリ外の呼び出し元を列挙できないため、除外の有無によらず変更しない。
+                if fixing && (action || workflow_text.contains("workflow_call")) {
+                    return Err("external Actions consumers possible".into());
+                }
+                let steps = workflow_steps(&workflow_text, action);
+                if workflow && (!steps.call_only || steps.other_event) {
+                    self.root(&f, "GitHub Actions workflow");
+                }
+                if action && steps.runtime != "composite" {
+                    if matches!(steps.runtime.as_str(), "node16" | "node20" | "node24") {
+                        let dir = f.rsplit_once('/').unwrap().0;
+                        for (line, script) in steps.scripts {
+                            if let Some(path) = relative_output(dir, &script)
+                                && self.files.contains(&path)
+                            {
+                                self.edges.insert((
+                                    f.clone(),
+                                    path,
+                                    format!("action script at line {line}"),
+                                ));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for (line, path) in steps.calls {
+                    let target = if path.starts_with(".github/actions/") {
+                        ["action.yml", "action.yaml"]
+                            .map(|name| format!("{path}/{name}"))
+                            .into_iter()
+                            .find(|p| self.files.contains(p))
+                    } else {
+                        self.files.contains(&path).then_some(path)
+                    };
+                    if let Some(target) = target {
+                        self.edges.insert((
+                            f.clone(),
+                            target,
+                            format!("workflow uses at line {line}"),
+                        ));
+                    }
+                }
+                if workflow && ci::check_only_workflow(&workflow_text) {
                     self.check_only.insert(f.clone());
                 }
                 for Run {
@@ -437,7 +534,7 @@ impl Graph {
                     anchor,
                     command: run,
                     directory,
-                } in workflow_runs(&workflow_text)
+                } in steps.runs
                 {
                     let Some(run) = run else {
                         self.warnings.push((
@@ -1631,7 +1728,10 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
     };
     g.workspace(&conditions)?;
     g.entries(g.cloudflare)?;
-    g.commands(!args.iter().any(|s| s == "--no-actions"))?;
+    g.commands(
+        !args.iter().any(|s| s == "--no-actions"),
+        mode.is_some() || fix.is_some(),
+    )?;
     if !args.iter().any(|s| s == "--no-cloudflare")
         && g.worker.is_some()
         && let Some(dir) = g.public.clone()
