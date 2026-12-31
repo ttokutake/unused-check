@@ -1,4 +1,6 @@
 // 修正対象は入口と利用先を確認できる非公開 ESM アプリに限定する。引数のパスからファイルを探索しない。
+mod assets;
+pub(super) use assets::asset;
 mod typed;
 pub(super) use typed::type_leaf;
 mod worker;
@@ -370,6 +372,7 @@ pub(super) fn clean(files: &HashSet<String>) -> Result<bool> {
 fn clean_after(files: &HashSet<String>, written: &BTreeMap<String, String>) -> Result<bool> {
     let react = typed::profile(files);
     let jobs = workflow::profile(files);
+    let assets = assets::profile(files);
     if !fs::symlink_metadata(".git")?.is_dir()
         || !git(&["rev-parse", "--show-prefix"])?
             .iter()
@@ -378,6 +381,7 @@ fn clean_after(files: &HashSet<String>, written: &BTreeMap<String, String>) -> R
             && !jobs
             && files.iter().any(|p| {
                 !source(p)
+                    && !(assets && assets::allowed(p))
                     && !(p == "pnpm-lock.yaml" && files.contains("index.html"))
                     && !matches!(
                         p.as_str(),
@@ -391,6 +395,9 @@ fn clean_after(files: &HashSet<String>, written: &BTreeMap<String, String>) -> R
             })
     {
         return Err("unsupported autofix project".into());
+    }
+    if assets && !git(&["ls-files", "--others", "-z"])?.is_empty() {
+        return Err("untracked Vite input".into());
     }
     if jobs {
         workflow::inputs(files)?;
@@ -461,7 +468,14 @@ fn clean_after(files: &HashSet<String>, written: &BTreeMap<String, String>) -> R
 }
 
 fn ordinary_name(file: &str) -> bool {
-    let stem = file[4..file.len() - 3].to_ascii_lowercase();
+    let stem = file
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .split('.')
+        .next()
+        .unwrap()
+        .to_ascii_lowercase();
     ![
         "config",
         "generated",
@@ -504,7 +518,7 @@ fn removable(file: &str, text: &str) -> bool {
 
 // 計画時に開いた実体を保持し、パスの差し替えやハードリンクを検出する。
 fn pin(path: &str) -> Result<fs::File> {
-    if source(path)
+    if (source(path) || asset(path))
         && Command::new("git")
             .args(["check-ignore", "--quiet", "--no-index", "--", path])
             .status()?
@@ -560,9 +574,21 @@ fn identity(file: &fs::File) -> Result<(u64, u64)> {
     Ok((info.volume_serial_number(), info.file_index()))
 }
 
-fn remove_checked(path: &str, text: &str, original: fs::File) -> Result<()> {
+// 識別情報を検査したハンドルから直接読み、バイナリも変換せず照合する。
+fn same_file(path: &str, id: (u64, u64), expected: &[u8]) -> Result<bool> {
+    use std::io::Read;
+    let mut file = pin(path)?;
+    if identity(&file)? != id || file.metadata()?.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes == expected)
+}
+
+fn remove_checked(path: &str, expected: &[u8], original: fs::File) -> Result<()> {
     let id = identity(&original)?;
-    if identity(&pin(path)?)? != id || read(path)? != text {
+    if !same_file(path, id, expected)? {
         return Err("input changed before deletion".into());
     }
     let dir = format!(".unused-check-{}", std::process::id());
@@ -573,7 +599,7 @@ fn remove_checked(path: &str, text: &str, original: fs::File) -> Result<()> {
     let tmp = format!("{dir}/source");
     fs::rename(path, &tmp)?;
     // 不一致なら退避先を残す。元のパスに別のファイルを上書きしない。
-    if pin(&tmp).and_then(|m| identity(&m)).ok() != Some(id) || read(&tmp)? != text {
+    if !same_file(&tmp, id, expected).unwrap_or(false) {
         return Err(format!("input changed; inspect {tmp}").into());
     }
     fs::remove_file(tmp)?;
@@ -604,6 +630,9 @@ pub(super) fn automatic(
             return Err("unexpected diagnostics after autofix".into());
         }
         return Ok(false);
+    }
+    if assets::profile(&g.files) {
+        return assets::run(g, used, findings, ignores, matches!(mode, Mode::Apply));
     }
     if workflow::profile(&g.files) {
         return workflow::run(g, used, findings, ignores, matches!(mode, Mode::Apply));
@@ -712,7 +741,11 @@ pub(super) fn automatic(
             if let Some(after) = after {
                 replace(file, &before, &after)?
             } else {
-                remove_checked(file, &before, pinned.ok_or("missing pinned file")?)?;
+                remove_checked(
+                    file,
+                    before.as_bytes(),
+                    pinned.ok_or("missing pinned file")?,
+                )?;
             }
         }
         super::analyze(remaining, &["--ci".into()], Some(Mode::Verify(expected)))?;

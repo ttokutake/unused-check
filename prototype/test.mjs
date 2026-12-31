@@ -852,7 +852,7 @@ function committed(t,changes={},defaults=true){
   git("add",".");
   git("-c","user.name=Fixture","-c","user.email=test@example.invalid","commit","-qm","fixture");
   const run=(...args)=>spawnSync(native,["--project",...args],{cwd,env:localEnv,encoding:"utf8"});
-  const unchanged=()=>{for(const [f,v] of Object.entries(files))assert.equal(readFileSync(join(cwd,f),"utf8"),v)};
+  const unchanged=()=>{for(const [f,v] of Object.entries(files))assert.deepEqual(readFileSync(join(cwd,f)),Buffer.from(v),f)};
   return {...p,run,git,unchanged};
 }
 
@@ -1784,4 +1784,89 @@ test("作業ツリーから削除された静的 import 先は未解決として
   assert.ok(inspect(1,"--ci").findings.some(row=>row.category==="unresolved" && row.file==="src/main.ts"));
   assert.equal(inspect(0,"--autofix").applied,false);
   assert.equal(git("diff","--name-only").trim(),"src/lib.ts");
+});
+
+const pixel=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=","base64");
+const assetProject={
+  "package.json":JSON.stringify(vitePackage),
+  "index.html":viteFiles["index.html"],
+  "src/main.ts":'import "./assets/live.css";import badge from "./assets/badge.png";',
+  "src/assets/live.css":'.live { color: #063; background-image: url("./live.png"); }',
+  "src/assets/spare.css":".spare { color: #036; }",
+  "src/assets/live.png":pixel,
+  "src/assets/badge.png":pixel,
+  "src/assets/spare.png":pixel,
+  "public/apple-touch-icon.png":pixel,
+  "public/favicon.ico":"icon"
+};
+
+test("Vite の孤立した PNG と CSS だけを削除し、直接・間接・暗黙の参照を残す",t=>{
+  const {inspect,unchanged,git}=committed(t,assetProject,false);
+  const files=["src/assets/spare.css","src/assets/spare.png"];
+  const graph=inspect(1);
+  assert.deepEqual(graph.unused,files);
+  assert.ok(graph.edges.some(([a,b])=>a==="src/assets/live.css" && b==="src/assets/live.png"));
+  const report=inspect(1,"--ci");
+  assert.deepEqual(report.findings.map(x=>x.file).sort(),files);
+  assert.ok(report.findings.every(x=>x.confidence==="high"));
+  const plan=inspect(0,"--preview");
+  assert.deepEqual(plan.changes.map(x=>x.file).sort(),files);
+  assert.ok(plan.changes.every(x=>x.action==="delete" && x.reason.includes("src/main.ts")));
+  unchanged();
+  assert.deepEqual(inspect(0,"--autofix"),{...plan,applied:true});
+  assert.deepEqual(git("diff","--name-only").trim().split(/\r?\n/),files);
+  assert.equal(git("diff","--cached","--name-only"),"");
+  assert.equal(inspect(0,"--ci").errors,0);
+  assert.deepEqual(inspect(0).edges,graph.edges);
+  assert.deepEqual(inspect(0,"--autofix").changes,[]);
+});
+
+test("Vite の資材を参照に切り替えると削除案からも消える",t=>{
+  const {inspect,unchanged}=committed(t,{...assetProject,
+    "src/main.ts":assetProject["src/main.ts"]+'import "./assets/spare.css";',
+    "src/assets/spare.css":'.spare { background: url("./spare.png"); }'
+  },false);
+  assert.equal(inspect(0,"--ci").errors,0);
+  assert.deepEqual(inspect(0,"--autofix").changes,[]);
+  unchanged();
+});
+
+test("Vite の公開先・動的利用・依存・除外が不明なら資材をまとめて保護する",t=>{
+  const entry="src/main.ts",start=assetProject[entry],style="src/assets/spare.css";
+  for(const changes of [
+    {"package.json":JSON.stringify({...vitePackage,private:false})},
+    {"package.json":JSON.stringify({...vitePackage,exports:"./src/assets/spare.css"})},
+    {"vite.config.ts":'export default {publicDir:"src/assets"}'},
+    {"vite.config.ts":"export default {publicDir:false}"},
+    {"public/other.png":pixel},
+    {"src/assets/favicon.png":pixel},
+    {"src/assets/generated.css":".tag { color: red; }"},
+    {"src/assets/spare.png":"not PNG"},
+    {"index.html":'<link rel="stylesheet" href="/src/assets/spare.css">'+assetProject["index.html"]},
+    {[entry]:start+'import.meta.glob("./assets/*.png");'},
+    {[entry]:start+'new URL(`./assets/${name}.png`,import.meta.url);'},
+    {[entry]:start+'import "./assets/missing.css";'},
+    {[style]:'.old { background: url("./spare.png"); }'},
+    {[style]:'.old { background: url("./missing.png"); }'},
+    {[style]:'@import "./live.css";'},
+    {[style]:'/* unused-check:ignore-file 別のビルドで利用 */ .old { color: red; }'},
+    {".unused-check-ignore":"src/assets/spare.png # 手動で利用"}
+  ]){
+    const {run,unchanged}=committed(t,{...assetProject,...changes},false);
+    assert.equal(run("--autofix").status,2,JSON.stringify(changes));
+    unchanged();
+  }
+});
+
+test("Vite の未コミット変更やリンクを資材削除で失わない",t=>{
+  const file="src/assets/spare.png";
+  const {cwd,put,git,run,inspect}=committed(t,assetProject,false);
+  put(file,Buffer.concat([pixel,pixel]));
+  assert.equal(inspect(0,"--autofix").applied,false);
+  assert.deepEqual(readFileSync(join(cwd,file)),Buffer.concat([pixel,pixel]));
+  assert.equal(git("diff","--name-only").trim(),file);
+  put(file,pixel);
+  linkSync(join(cwd,file),join(cwd,".git/linked-pixel"));
+  assert.equal(run("--autofix").status,2);
+  assert.equal(git("diff","--name-only"),"");
 });

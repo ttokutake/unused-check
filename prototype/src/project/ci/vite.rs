@@ -16,8 +16,35 @@ pub(crate) fn image(f: &str) -> bool {
         })
 }
 
+// CSS の高確度判定は単純な宣言と、実際に解決できた同階層の PNG 参照に絞る。
+// エスケープ・コメント・関数・@規則などが残る場合は通常の要確認判定に戻す。
+fn simple_style(g: &Graph, file: &str) -> bool {
+    static URL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"url\("\./([A-Za-z0-9_-]+\.png)"\)"#).unwrap());
+    static SIMPLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\A(?:\s*\.[A-Za-z_-][\w-]*\s*\{(?:\s*[a-z-]+\s*:\s*[a-zA-Z0-9# .%_-]+;)+\s*\})+\s*\z",
+        )
+        .unwrap()
+    });
+    let Ok(text) = read(file) else {
+        return false;
+    };
+    URL.captures_iter(&text).all(|c| {
+        g.edges.contains(&(
+            file.to_string(),
+            format!("src/assets/{}", &c[1]),
+            "CSS".into(),
+        ))
+    }) && SIMPLE.is_match(&URL.replace_all(&text, "image"))
+}
+
+fn style(file: &str) -> bool {
+    file.ends_with(".css") && fix::asset(file)
+}
+
 pub(super) fn candidate(f: &str) -> bool {
-    source(f) || image(f)
+    source(f) || image(f) || style(f)
 }
 
 // 名前空間、再エクスポート、任意の呼び出し、動的参照などは要確認とする。
@@ -127,6 +154,10 @@ pub(super) fn boundary(g: &Graph, pkg: &Value) -> std::result::Result<String, St
         if source(f) {
             if !g.vite_simple.contains(f) || !stems.insert(f.rsplit_once('.').unwrap().0) {
                 return Err(format!("unsupported syntax or ambiguous module in {f}"));
+            }
+        } else if style(f) {
+            if !simple_style(g, f) {
+                return Err(format!("unverified stylesheet {f}"));
             }
         } else if is_vite(f)
             && !config
