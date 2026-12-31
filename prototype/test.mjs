@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {execFileSync,spawnSync} from "node:child_process";
 import {mkdirSync,mkdtempSync,writeFileSync,renameSync,rmSync,readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
-import {dirname,join,resolve} from "node:path";
+import {delimiter,dirname,join,resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 import test from "node:test";
 
@@ -241,13 +241,21 @@ test("packed private platform and launcher install offline without scripts "+pro
     process.report.excludeEnv=true;
     assert.deepEqual(host.libc,[process.report.getReport().header.glibcVersionRuntime?"glibc":"musl"]);
   }
-  const installed=join(root,"node_modules","@unused-check-probe","cli","launcher.cjs");
+  const cli=JSON.parse(readFileSync(join(root,"node_modules","@unused-check-probe","cli","package.json"),"utf8"));
+  for(const arch of ["x64","arm64"]){
+    for(const target of ["win32-"+arch,"darwin-"+arch,"linux-"+arch+"-gnu","linux-"+arch+"-musl"]){
+      assert.equal(cli.optionalDependencies["@unused-check-probe/"+target],host.version);
+    }
+  }
   const cwd=join(root,"app");
   mkdirSync(cwd);
   writeFileSync(join(cwd,"index.html"),"<p>entry</p>");
   execFileSync("git",["init","-q"],{cwd});
   execFileSync("git",["add","index.html"],{cwd});
-  assert.deepEqual(JSON.parse(execFileSync(process.execPath,[installed,"--project"],{cwd})).unused,[]);
+  // Exercise the executable shim installed by npm, including the Windows wrapper.
+  const env={...process.env,PATH:join(root,"node_modules",".bin")+delimiter+process.env.PATH};
+  const stdout=execFileSync("unused-check-probe",["--project"],{cwd,env,shell:process.platform==="win32"});
+  assert.deepEqual(JSON.parse(stdout).unused,[]);
 });
 
 test("native module evidence follows named re-exports and ignores shadowed member uses",t=>{
@@ -420,4 +428,48 @@ test("paths try fallbacks in their workspace and a fake Vite path binding gives 
   assert.deepEqual(r.unused,["src/trap.ts"]);
   assert.deepEqual(r.staticImports.unlisted,["fake"]);
   assert.deepEqual(r.workspaceImports["libs/child/package.json"].unlisted,[]);
+});
+
+test("possible generated modules keep unresolved status and require reachable fs writers",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({main:"server/main.ts",scripts:{build:"node scripts/build.mjs"}}));
+  put("server/main.ts",'import "../.worker/assets";import "../fake";import "../hidden";import "../assets";');
+  put("scripts/build.mjs",[
+    'import {writeFileSync as emit} from "node:fs";',
+    'emit("./.worker/assets.js","");',
+    'function shadow(emit){emit("fake.js","")}',
+    'emit("../assets.js","");'
+  ].join("\n"));
+  put("orphan.js",'import {writeFileSync} from "node:fs";writeFileSync("hidden.js","");');
+  const r=check(1);
+  assert.deepEqual(r.unused,["orphan.js"]);
+  assert.equal(r.staticImports.unresolved.length,4);
+  assert.deepEqual(r.possibleOutputs,[{file:"server/main.ts",specifier:"../.worker/assets",output:".worker/assets.js",writer:"scripts/build.mjs",line:2}]);
+});
+
+test("custom conditions follow package order for imports and exports without leaking into defaults",t=>{
+  const {put,check,cwd}=project(t);
+  put("package.json",JSON.stringify({name:"app",main:"index.mjs",workspaces:["lib"],
+    imports:{"#env":{development:"./dev.js",default:"./prod.js"}}}));
+  put("index.mjs",'import "#env";import "lib/entry";');
+  put("lib/package.json",JSON.stringify({name:"lib",exports:{"./entry":{worker:"./edge.js",development:"./local.js",default:"./normal.js"}}}));
+  for(const f of ["dev.js","prod.js","lib/edge.js","lib/local.js","lib/normal.js"])put(f);
+  assert.deepEqual(check(1).unused,["dev.js","lib/edge.js","lib/local.js"]);
+  const r=check(1,"--condition=development","--condition=worker");
+  assert.deepEqual(r.unused,["lib/local.js","lib/normal.js","prod.js"]);
+  const resolved=execFileSync(process.execPath,["--conditions=development","--conditions=worker","--input-type=module","-e",'console.log(import.meta.resolve("lib/entry"))'],{cwd:join(cwd,"lib"),encoding:"utf8"});
+  assert.ok(resolved.trim().endsWith("/lib/edge.js"));
+});
+
+test("local const chains narrow enum usage while mutable, exported and dynamic aliases stay open",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"main":"main.ts"}');
+  put("defs.ts","export enum Color {Green,Red}");
+  const use=body=>put("main.ts",'import {Color as C} from "./defs";'+body);
+  use('const a=C;const b=a;console.log(b["Green"]);function f(b){return b.Red}');
+  assert.deepEqual(check(0).modules.issues.enumMembers,[{file:"defs.ts",owner:"Color",name:"Red"}]);
+  for(const code of ["let a=C;a.Green","export const a=C;a.Green","const a=C;export {a as Palette};a.Green","const a=C;a[key]","const a=C;consume(a)"]){
+    use(code);
+    assert.deepEqual(check(0).modules.issues.enumMembers??[],[],code);
+  }
 });

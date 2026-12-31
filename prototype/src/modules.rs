@@ -22,11 +22,33 @@ pub struct Facts {
     pub binaries: Set<String>,
 }
 
-fn access(sem: &Semantic, symbol: SymbolId) -> Set<String> {
-    sem.symbol_references(symbol)
-        .map(|r| {
+fn access(sem: &Semantic, symbol: SymbolId, record: &ModuleRecord) -> Set<String> {
+    let mut fields = Set::new();
+    let mut pending = vec![symbol];
+    let mut seen = Set::new();
+    while let Some(symbol) = pending.pop() {
+        if !seen.insert(symbol) {
+            continue;
+        }
+        for r in sem.symbol_references(symbol) {
             let span = sem.reference_span(r);
-            match sem.nodes().parent_kind(r.node_id()) {
+            let field = match sem.nodes().parent_kind(r.node_id()) {
+                AstKind::VariableDeclarator(v)
+                    if v.init.as_ref().is_some_and(|init| init.span() == span)
+                        && let BindingPattern::BindingIdentifier(id) = &v.id
+                        && let Some(alias) = id.symbol_id.get()
+                        && let AstKind::VariableDeclaration(decl) =
+                            sem.nodes().parent_kind(v.node_id.get())
+                        && decl.kind.is_const()
+                        && !record.local_export_entries.iter().any(|entry| {
+                            entry.local_name.name().and_then(|name| {
+                                sem.scoping().get_root_binding(name.as_str().into())
+                            }) == Some(alias)
+                        }) =>
+                {
+                    pending.push(alias);
+                    continue;
+                }
                 AstKind::StaticMemberExpression(m) if m.object.span() == span => {
                     m.property.name.to_string()
                 }
@@ -40,9 +62,11 @@ fn access(sem: &Semantic, symbol: SymbolId) -> Set<String> {
                     "".into()
                 }
                 _ => "*".into(),
-            }
-        })
-        .collect()
+            };
+            fields.insert(field);
+        }
+    }
+    fields
 }
 
 impl Facts {
@@ -96,7 +120,7 @@ impl Facts {
                 ImportImportName::Name(n) => n.name.to_string(),
                 ImportImportName::Default(_) => "default".into(),
                 ImportImportName::NamespaceObject => {
-                    for field in access(sem, symbol) {
+                    for field in access(sem, symbol, record) {
                         if field.is_empty() {
                             facts.opaque.insert(dest.clone());
                         } else {
@@ -108,7 +132,7 @@ impl Facts {
                 _ => continue,
             };
             facts.references.insert((dest.clone(), name.clone()));
-            for field in access(sem, symbol) {
+            for field in access(sem, symbol, record) {
                 facts.accesses.insert((
                     dest.clone(),
                     name.clone(),
@@ -162,7 +186,7 @@ impl Facts {
                     _ => {}
                 }
                 if !members.is_empty() {
-                    for field in access(sem, symbol) {
+                    for field in access(sem, symbol, record) {
                         facts.accesses.insert((
                             file.into(),
                             name.clone(),
