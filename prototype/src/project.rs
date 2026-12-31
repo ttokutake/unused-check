@@ -1389,7 +1389,7 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         return analyze(files, &["--ci".into()], mode);
     }
     // 削除をステージせずに再検査できるよう、Git が作業ツリーで削除と認識した
-    // ソースだけを除く。修正時の照合にはインデックス全体を残す。
+    // ソースと資材だけを除く。修正時の照合にはインデックス全体を残す。
     let mut files = files;
     if !args
         .iter()
@@ -1402,7 +1402,7 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
             return Err("cannot check deleted sources".into());
         }
         for path in String::from_utf8(out.stdout)?.split_terminator('\0') {
-            if script(path)
+            if (script(path) || fix::asset(path))
                 && fs::symlink_metadata(path)
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             {

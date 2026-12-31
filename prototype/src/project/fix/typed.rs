@@ -690,7 +690,7 @@ fn delete_type(g: &Graph, findings: &[Value], item: &Value, apply: bool) -> Resu
         if !clean(&g.files)? {
             return Err("inputs changed".into());
         }
-        remove_checked(target, &before, original)?;
+        remove_checked(target, before.as_bytes(), original)?;
         super::super::analyze(files, &["--ci".into()], Some(Mode::Verify(expected)))?;
     }
     println!(
