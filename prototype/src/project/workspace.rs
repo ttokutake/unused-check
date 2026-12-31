@@ -211,21 +211,50 @@ impl Graph {
             .flatten()
             .filter_map(|(key, v)| Some((key, v.as_str()?)))
         {
+            let (cwd, tail) = shell_prefix(dir, cmd);
+            let mut known = cwd.is_some();
+            let cwd = cwd.unwrap_or_default();
+            let base = if cwd.is_empty() {
+                "package.json".to_string()
+            } else {
+                format!("{cwd}/package.json")
+            };
             let mut line = 1;
-            if cmd.contains('$') {
+            if cmd.contains('$') || cmd.contains("cd ") {
                 let literal = serde_json::to_string(cmd)?;
                 line = read(manifest)?
                     .lines()
                     .position(|line| line.contains(&literal))
                     .unwrap_or(0)
                     + 1;
-                self.shell_paths(manifest, manifest, cmd, line, &format!("scripts.{name}"));
+                if known {
+                    self.shell_paths(manifest, &base, tail, line, &format!("scripts.{name}"));
+                }
             }
-            for args in script_commands(cmd) {
+            for args in script_commands(tail) {
                 let argv = command_args(&args);
                 self.command_tools(manifest, &argv.join(" "));
                 let mut words = argv.iter().map(String::as_str);
-                match words.next() {
+                let tool = words.next();
+                if matches!(tool, Some("cd" | "pushd" | "popd")) {
+                    known = false;
+                }
+                if !known {
+                    if matches!(
+                        tool,
+                        Some(
+                            "node" | "tsx" | "python" | "python3" | "bash" | "sh" | "tsc" | "quint"
+                        )
+                    ) {
+                        self.warnings.push((
+                            manifest.into(),
+                            line,
+                            format!("unknown shell directory in scripts.{name}"),
+                        ));
+                    }
+                    continue;
+                }
+                match tool {
                     Some("tsc") => {
                         while let Some(flag) = words.next() {
                             if matches!(flag, "-p" | "--project")
@@ -236,18 +265,26 @@ impl Graph {
                                 } else {
                                     format!("{dir}/tsconfig.json")
                                 };
-                                self.connect(manifest, manifest, &config, "TypeScript project");
+                                self.connect(manifest, &base, &config, "TypeScript project");
                             }
                         }
                     }
                     Some("quint") if words.next() == Some("run") => {
                         if let Some(model) = words.next() {
-                            self.connect(manifest, manifest, model, "Quint model");
+                            self.connect(manifest, &base, model, "Quint model");
+                        }
+                    }
+                    Some("bash" | "sh" | "python" | "python3") => {
+                        if let Some(path) = words.next()
+                            && !path.starts_with(['-', '/'])
+                            && !path.contains('$')
+                        {
+                            self.connect(manifest, &base, path, &format!("scripts.{name}"));
                         }
                     }
                     Some("node" | "tsx") => self.node_command(
                         manifest,
-                        manifest,
+                        &base,
                         &argv[1..],
                         line,
                         &format!("scripts.{name}"),

@@ -77,6 +77,31 @@ fn relative_output(base: &str, path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+// 各ステップ・npm script の先頭の単純な cd だけを解決する。
+// && 以外の分岐、変数展開やルート外への移動は元のディレクトリと仮定しない。
+fn shell_prefix<'a>(dir: &str, text: &'a str) -> (Option<String>, &'a str) {
+    static CD: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r#"^cd[ \t]+(?:--[ \t]+)?(?:"([\w./ -]+)"|'([\w./ -]+)'|([\w./-]+))[ \t]*(?:&&|\r?\n)"#,
+        )
+        .unwrap()
+    });
+    let mut cwd = dir.trim_end_matches('/').to_string();
+    let mut tail = text.trim_start();
+    while let Some(m) = CD.captures(tail) {
+        let path = m.iter().skip(1).flatten().next().unwrap().as_str();
+        tail = tail[m[0].len()..].trim_start();
+        if tail.contains("||") || tail.contains(';') {
+            return (None, tail);
+        }
+        let Some(next) = relative_output(&cwd, path).filter(|_| !path.starts_with('-')) else {
+            return (None, tail);
+        };
+        cwd = next;
+    }
+    (Some(cwd), tail)
+}
+
 // Inspect metadata only, without following links or reading generated content.
 fn regular_file(output: &str) -> std::result::Result<fs::Metadata, &'static str> {
     let mut path = std::path::PathBuf::new();
@@ -562,18 +587,45 @@ impl Graph {
                         }
                         continue;
                     };
+                    let (dir, tail) = shell_prefix(&dir, &run);
+                    let changed = tail != run.trim_start();
+                    let mut known = dir.is_some();
+                    let dir = dir.unwrap_or_default();
                     let base = if dir.is_empty() {
                         "package.json".to_string()
                     } else {
                         why.push_str(&format!(" in {dir}"));
                         format!("{dir}/package.json")
                     };
-                    self.shell_paths(&f, &base, &run, line_no, &why);
-                    for line in run.lines().map(str::trim).filter(|s| !s.starts_with('#')) {
+                    if known {
+                        self.shell_paths(&f, &base, tail, line_no, &why);
+                    }
+                    for line in tail.lines().map(str::trim).filter(|s| !s.starts_with('#')) {
                         for args in workspace::script_commands(line) {
                             let argv = workspace::command_args(&args);
                             self.command_tools(&f, &argv.join(" "));
                             if let Some((tool, rest)) = argv.split_first() {
+                                if matches!(tool.as_str(), "cd" | "pushd" | "popd") {
+                                    known = false;
+                                }
+                                let script = matches!(
+                                    tool.as_str(),
+                                    "node" | "tsx" | "python" | "python3" | "bash" | "sh"
+                                );
+                                // cd 後の起動経路は従来の修正用の証明に含めない。
+                                if fixing && script && (changed || !known) {
+                                    return Err("unsupported shell directory for autofix".into());
+                                }
+                                if !known {
+                                    if script {
+                                        self.warnings.push((
+                                            f.clone(),
+                                            line_no,
+                                            "unknown shell directory".into(),
+                                        ));
+                                    }
+                                    continue;
+                                }
                                 match tool.as_str() {
                                     "node" | "tsx" => {
                                         self.node_command(&f, &base, rest, line_no, &why)

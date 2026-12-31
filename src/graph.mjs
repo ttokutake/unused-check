@@ -335,7 +335,22 @@ export function analyze(root, {
   }
   function command(from, value, cwd=".") {
     if(typeof value!=="string")return;
+    // 作業ディレクトリは呼び出しごとに閉じ、展開や分岐は実行しない。
+    value=value.trimStart();
+    let cd;
+    while((cd=/^cd[ \t]+(?:--[ \t]+)?(?:"([\w./ -]+)"|'([\w./ -]+)'|([\w./-]+))[ \t]*(?:&&|\r?\n)/.exec(value))){
+      const path=cd[1]??cd[2]??cd[3];
+      value=value.slice(cd[0].length).trimStart();
+      if(typeof cwd!=="string"||!cwd||path.startsWith("-")||posix.isAbsolute(path)||value.includes("||")||value.includes(";")){cwd=null;break;}
+      cwd=posix.join(cwd,path);
+      if(/^\.\.(?:\/|$)/.test(cwd)){cwd=null;break;}
+    }
     for(const tokens of shellCommands(value)){
+      if(["cd","pushd","popd"].includes(tokens[0])){cwd=null;continue;}
+      if(cwd===null){
+        if(["node","tsx","ts-node","bash","sh","python","python3","tsc","quint"].includes(tokens[0]))unknown.push({file:from,reason:"unknown shell directory"});
+        continue;
+      }
       let i=0;
       if(["pnpm","npm","npx","env"].includes(tokens[i]))i++;
       if(tokens[i]==="exec")i++;

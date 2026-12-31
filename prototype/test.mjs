@@ -2048,3 +2048,62 @@ test("外部から呼び出せるワークフローは除外後も修正を許�
     unchanged();
   }
 });
+
+test("Actions の cd はステップ内でだけ有効で、ジョブの既定から相対解決する",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const {put,check,cwd}=project(t);
+  const workflow=".github/workflows/ci.yml";
+  put("package.json","{}");
+  put(workflow,[
+    "on: push","jobs:","  test:","    defaults:","      run:","        working-directory: ./app",
+    "    steps:","      - run: |","          cd tools","          node check.mjs",
+    "      - run: node other.mjs","      - run: cd ../shared && bash test.sh",
+    "      - run: cd -- 'with space' && node ./task.js"
+  ].join("\n"));
+  const used=["app/tools/check.mjs","app/other.mjs","shared/test.sh","app/with space/task.js"];
+  const unused=["app/check.mjs","app/task.js","app/test.sh","app/tools/other.mjs","check.mjs"];
+  for(const file of [...used,...unused])put(file,file.endsWith(".sh")?"exit 99":'throw Error("実行禁止")');
+  const r=check(1);
+  assert.deepEqual(r.unused,unused);
+  assert.deepEqual(analyze(cwd).unusedSuspects,unused);
+  assert.deepEqual(check(1,"--files").findings.map(x=>x.file).sort(),unused);
+  assert.ok(r.edges.some(([from,to,why])=>from===workflow&&to===used[0]&&why.includes("in app/tools")));
+});
+
+test("npm script の cd はパッケージ基準で、動的な移動や分岐でルートの同名ファイルを使わない",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const {put,check,cwd}=project(t);
+  put("package.json",JSON.stringify({workspaces:["app"]}));
+  put("app/package.json",JSON.stringify({name:"app",scripts:{
+    run:"cd sub && cd tools && node check.js",
+    check:"cd ../tools && bash check.sh",
+    decoy:'echo "cd sub && node dead.js"'
+  }}));
+  const unused=["app/check.js","app/check.sh","app/dead.js","check.js"];
+  for(const file of [...unused,"app/sub/tools/check.js","tools/check.sh"])put(file);
+  assert.deepEqual(check(1).unused,unused);
+  assert.deepEqual(analyze(cwd).unusedSuspects,unused);
+  for(const cmd of ['cd "$RUNNER_TEMP" && node check.js',"cd ../escape && node check.js","cd app || node check.js","cd /tmp && node check.js","cd app; node check.js","cd app && node check.js || node check.js"]){
+    put(".github/workflows/check.yml","on: push\njobs:\n  test:\n    steps:\n      - run: "+cmd);
+    const r=check(1);
+    assert.deepEqual(r.unused,unused,cmd);
+    assert.deepEqual(analyze(cwd).unusedSuspects,unused,cmd);
+    assert.ok(r.unresolved.some(x=>x[2]==="unknown shell directory"),cmd);
+  }
+});
+
+test("動的な cd 単独は失敗にせず修正の根拠にも使わない",t=>{
+  const file=".github/workflows/check.yml";
+  for(const cmd of ['cd "$TEMP" && node tools/run.mjs',"cd tools&&node run.mjs"]){
+    const {run,inspect,unchanged}=committed(t,{...workflowApp,
+      [file]:"on: push\njobs:\n  test:\n    steps:\n      - run: "+cmd
+    },false);
+    assert.equal(inspect(0,"--files").errors,0);
+    for(const flag of ["--preview","--autofix"]){
+      const result=run(flag);
+      assert.equal(result.status,2);
+      assert.match(result.stderr,/unsupported shell directory/);
+      unchanged();
+    }
+  }
+});
