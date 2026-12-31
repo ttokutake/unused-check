@@ -210,6 +210,11 @@ pub(super) fn report(
     let incoming: BTreeSet<_> = g.edges.iter().map(|(_, to, _)| to.as_str()).collect();
     for file in data["unused"].as_array().unwrap() {
         let f = file.as_str().unwrap();
+        if vite && fix::type_leaf(g, used, f).is_ok() {
+            let reason = "private React entry, isolated type-only module without inbound or outbound references";
+            rows.insert((true, "files".into(), f.into(), 0, reason.into()));
+            continue;
+        }
         let proof = if !(if vite {
             vite::candidate(f)
         } else {

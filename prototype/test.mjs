@@ -1,7 +1,7 @@
 // unused-check:keep Native probe test entry in CI
 import assert from "node:assert/strict";
 import {execFileSync,spawnSync} from "node:child_process";
-import {chmodSync,mkdirSync,mkdtempSync,writeFileSync,renameSync,rmSync,symlinkSync,utimesSync,readFileSync} from "node:fs";
+import {linkSync,chmodSync,mkdirSync,mkdtempSync,writeFileSync,renameSync,rmSync,symlinkSync,utimesSync,readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {delimiter,dirname,join,resolve} from "node:path";
 import {fileURLToPath} from "node:url";
@@ -508,7 +508,7 @@ test("verify outputs inspects only metadata and never changes graph reachability
   put("package.json",'{"main":"app.js","scripts":{"build":"node build.mjs"}}');
   put("app.js",'import "./out/data";');
 
-  put("build.mjs",'import {chmodSync,mkdirSync,writeFileSync} from "node:fs";mkdirSync("out");writeFileSync("out/data.js","export default 1");');
+  put("build.mjs",'import {linkSync,chmodSync,mkdirSync,writeFileSync} from "node:fs";mkdirSync("out");writeFileSync("out/data.js","export default 1");');
   const base=check(0);
   const inspect=(status,extra={})=>{
     const report=readIndex(0,"--verify-outputs");
@@ -862,14 +862,12 @@ test("プレビューと明示した修正は一致し、宣言・使用中の�
   unchanged();
   assert.equal(preview.applied,false);
   assert.equal(preview.changes[0].action,"remove-export");
-  if(process.platform!=="win32"){
-    assert.deepEqual(preview.changes[1],{action:"delete",file:"src/old.ts",reason:"private package main src/main.ts, no incoming edge or reachable path"});
-  }
+  assert.deepEqual(preview.changes[1],{action:"delete",file:"src/old.ts",reason:"private package main src/main.ts, no incoming edge or reachable path"});
   assert.deepEqual(inspect(0,"--autofix"),{...preview,applied:true});
   assert.equal(readFileSync(join(cwd,"src/lib.ts"),"utf8")," const spare=1;export const live=2;");
   assert.equal(readFileSync(join(cwd,"src/keep.ts"),"utf8"),"export const keep=1;");
   assert.equal(git("diff","--cached","--name-only"),"");
-  assert.equal(git("diff","--name-only").trim().split("\n").includes("src/old.ts"),process.platform!=="win32");
+  assert.ok(git("diff","--name-only").trim().split("\n").includes("src/old.ts"));
   assert.deepEqual(inspect(0,"--autofix").changes,[]);
 });
 
@@ -1708,4 +1706,82 @@ test("Worker の生成契約、クラス外の利用、公開範囲、動的参�
     else assert.equal(result.status,2,result.stderr);
     unchanged();
   }
+});
+
+test("孤立した定数だけを削除し、同じ形式で利用中の定数を残す",t=>{
+  for(const vite of [false,true]){
+    const {inspect,git,unchanged}=committed(t,{
+      ...(vite?{"index.html":viteFiles["index.html"],"package.json":viteFiles["package.json"]}:{}),
+      "src/lib.ts":'export const live="blue";',
+      "src/old.ts":'export const old="green";'
+    });
+    const plan=inspect(0,"--preview");
+    unchanged();
+    assert.deepEqual(plan.changes.map(x=>[x.file,x.action]),[["src/old.ts","delete"]]);
+    assert.deepEqual(inspect(0,"--autofix"),{...plan,applied:true});
+    assert.equal(git("diff","--name-only").trim(),"src/old.ts");
+    assert.equal(inspect(0,"--ci").errors,0);
+  }
+});
+
+test("ハードリンクや追跡後の Git 除外があるファイルは削除しない",t=>{
+  for(const linked of [false,true]){
+    const {cwd,git,run,unchanged}=committed(t,{"src/lib.ts":"export const live=2;"});
+    if(linked)linkSync(join(cwd,"src/old.ts"),join(cwd,".git/linked-copy"));
+    else writeFileSync(join(cwd,".git/info/exclude"),"src/old.ts\n");
+    assert.equal(run("--autofix").status,2);
+    unchanged();
+    assert.equal(git("diff","--name-only"),"");
+  }
+});
+
+const isolatedTypes={
+  ...reactApp,
+  "src/state.ts":reactApp["src/state.ts"].slice(7).replace("type Progress = { offset: number; complete: boolean };",'import type { Progress } from "./progress";'),
+  "src/progress.ts":"export type Progress = { offset: number; complete: boolean };",
+  "src/unused-record.ts":"export type UnusedRecord = { offset: number; complete: boolean };"
+};
+test("React の型専用ファイルを識別し、使用中の型を保護する",t=>{
+  const {inspect,unchanged,git}=committed(t,isolatedTypes,false);
+  const before=inspect(1,"--ci");
+  assert.deepEqual(before.findings.map(x=>[x.file,x.confidence]),[["src/unused-record.ts","high"]]);
+  const plan=inspect(0,"--preview");
+  unchanged();
+  assert.deepEqual(plan.changes,[{action:"delete",file:"src/unused-record.ts",reason:before.findings[0].detail}]);
+  assert.deepEqual(inspect(0,"--autofix"),{...plan,applied:true});
+  assert.equal(git("diff","--name-only").trim(),"src/unused-record.ts");
+  assert.equal(inspect(0,"--ci").errors,0);
+  assert.deepEqual(inspect(0,"--autofix").changes,[]);
+});
+test("型の外部利用や暗黙の入口、動的探索、除外が疑われる構成を保護する",t=>{
+  const file="src/unused-record.ts",entry="src/start.tsx",start=isolatedTypes[entry];
+  for(const change of [
+    {"package.json":JSON.stringify({...reactManifest,private:false})},
+    {"package.json":JSON.stringify({...reactManifest,types:file})},
+    {"src/test.ts":isolatedTypes[file],[file]:"export type Placeholder = { key: number };"},
+    {[entry]:start+'import("./unused-record");'},
+    {[entry]:start+'import("./"+name);'},
+    {[entry]:start+'import.meta.glob("./*.ts");'},
+    {[entry]:start+'export * from "./unused-record";'},
+    {[entry]:start+'import "./screen.css";',"src/screen.css":"body{background:url(./unused-record.ts)}"},
+    {"public/favicon.ico":"icon"},
+    {"src/assets/logo.png":"png"},
+    {[file]:isolatedTypes[file]+"\nrun();"},
+    {[file]:"// generated\n"+isolatedTypes[file]},
+    {[file]:"// unused-check:ignore-file external\n"+isolatedTypes[file]},
+    {".unused-check-ignore":file+" # 別のツールで利用"}
+  ]){
+    const {run,unchanged}=committed(t,{...isolatedTypes,...change},false);
+    const result=run("--autofix");
+    assert.ok([0,2].includes(result.status),result.stderr);
+    unchanged();
+  }
+});
+
+test("作業ツリーから削除された静的 import 先は未解決として残す",t=>{
+  const {cwd,inspect,git}=committed(t);
+  rmSync(join(cwd,"src/lib.ts"));
+  assert.ok(inspect(1,"--ci").findings.some(row=>row.category==="unresolved" && row.file==="src/main.ts"));
+  assert.equal(inspect(0,"--autofix").applied,false);
+  assert.equal(git("diff","--name-only").trim(),"src/lib.ts");
 });
