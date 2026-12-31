@@ -265,7 +265,7 @@ test("packed private platform and launcher install offline without scripts "+pro
   const stdout=execFileSync("unused-check-probe",["--project"],{cwd,env,shell:process.platform==="win32"});
   assert.deepEqual(JSON.parse(stdout).unused,[]);
   const report=execFileSync("unused-check-probe",["--project","--ci"],{cwd,env,shell:process.platform==="win32"});
-  assert.deepEqual(JSON.parse(report),{schemaVersion:1,errors:0,warnings:0,findings:[]});
+  assert.deepEqual(JSON.parse(report),{schemaVersion:2,errors:0,findings:[],ignores:[],possibleOutputs:[]});
 });
 
 test("native module evidence follows named re-exports and ignores shadowed member uses",t=>{
@@ -684,7 +684,7 @@ test("workspace npm scripts use the member directory for bare file paths",async 
   assert.deepEqual(analyze(cwd).unusedSuspects,["check.mjs"]);
 });
 
-test("CI blocks a proven private orphan, never an implicit asset or uncertain reference",t=>{
+test("CI blocks both high confidence and review findings",t=>{
   const {put,check,cwd}=project(t);
   put("package.json",'{"private":true,"type":"module","main":"./src/main.js"}');
   put("src/main.js",'import "./live.js";');
@@ -692,50 +692,50 @@ test("CI blocks a proven private orphan, never an implicit asset or uncertain re
   put("src/orphan.js","export const unused=2;");
   put("public/favicon.ico");
   const r=check(1,"--ci");
-  assert.equal(r.schemaVersion,1);
-  assert.deepEqual([r.errors,r.warnings],[1,2]);
-  assert.deepEqual(r.findings.filter(f=>f.severity==="error"),[{
-    category:"files",severity:"error",file:"src/orphan.js",line:null,
+  assert.equal(r.schemaVersion,2);
+  assert.equal(r.errors,3);
+  assert.deepEqual(r.findings.filter(f=>f.confidence==="high"),[{
+    category:"files",severity:"error",confidence:"high",file:"src/orphan.js",line:null,
     detail:"private package main src/main.js, no incoming edge or reachable path"
   }]);
   assert.deepEqual(r,check(1,"--ci","--format=json"));
   const md=spawnSync(native,["--project","--ci","--format=markdown"],{cwd,encoding:"utf8"});
   assert.equal(md.status,1);
-  assert.match(md.stdout,/Errors 1 · Warnings 2/);
-  assert.match(md.stdout,/error\*\* files .src\/orphan.js/);
+  assert.match(md.stdout,/Errors 3 · Ignores 0/);
+  assert.match(md.stdout,/error\*\* files .*src\/orphan.js/);
   put("src/main.js",'import "./live.js";import "./orphan.js";');
-  assert.equal(check(0,"--ci").findings.some(x=>x.category==="files"&&x.file==="src/orphan.js"),false);
+  assert.equal(check(1,"--ci").findings.some(x=>x.category==="files"&&x.file==="src/orphan.js"),false);
   for(const code of ["import(target);","eval(source);",'import "./missing.js";','require(user);']){
     put("src/main.js",code);
-    const out=check(0,"--ci");
-    assert.ok(out.findings.some(x=>x.file==="src/orphan.js"&&x.severity==="warning"));
+    const out=check(1,"--ci");
+    assert.ok(out.findings.some(x=>x.file==="src/orphan.js"&&x.confidence==="review"));
   }
   put("src/main.js","import(target);");
-  assert.ok(check(0,"--ci").findings.some(x=>x.category==="uncertain"&&x.line===1));
+  assert.ok(check(1,"--ci").findings.some(x=>x.category==="uncertain"&&x.line===1));
   check(1,"--strict-dynamic");
 });
 
-test("CI treats public entry conventions, generated paths and ignore diagnostics as warnings",t=>{
+test("CI requires reasons and separates generated evidence from violations",t=>{
   const {put,check}=project(t);
   put("package.json",'{"private":true,"main":"src/main.js","exports":{"./api":"./src/api.js"}}');
   put("src/main.js","");
   put("src/api.js","export const api=1;");
-  assert.ok(check(0,"--ci").findings.some(x=>x.file==="src/api.js"));
+  assert.ok(check(1,"--ci").findings.some(x=>x.file==="src/api.js"));
   put("package.json",'{"main":"src/main.js"}');
-  assert.ok(check(0,"--ci").findings.some(x=>x.detail.includes("public")));
+  assert.ok(check(1,"--ci").findings.some(x=>x.detail.includes("public")));
   put("package.json",'{"private":true,"main":"src/main.js"}');
   put("src/generated/output.js","");
-  assert.equal(check(0,"--ci").errors,0);
-  put(".unused-check-ignore","src/generated/*\nold.js\n");
+  assert.ok(check(1,"--ci").findings.every(x=>x.confidence==="review"));
+  put(".unused-check-ignore","src/generated/* # external build\nold.js\n");
   put("src/api.js","// unused-check:ignore-file intentional\nimport(input);");
-  const r=check(0,"--ci");
+  const r=check(1,"--ci");
   assert.deepEqual(r.findings.map(x=>x.category),["ignore"]);
-  put(".unused-check-ignore","src/generated/*\n");
+  put(".unused-check-ignore","src/generated/* # external build\n");
   assert.deepEqual(check(0,"--ci").findings,[]);
   put("src/main.js",'import "../dist/data.js";');
   put("src/api.js",'import {writeFileSync} from "node:fs";writeFileSync("dist/data.js","");');
   put("package.json",'{"private":true,"main":"src/main.js","scripts":{"build":"node src/api.js"}}');
-  assert.ok(check(0,"--ci","--verify-outputs").findings.some(x=>x.category==="generated"&&x.detail.includes("missing")));
+  assert.ok(check(1,"--ci","--verify-outputs").possibleOutputs.some(x=>x.status==="missing"));
 });
 
 test("CI analysis failures have a distinct exit and hostile Markdown is bounded",t=>{
@@ -750,15 +750,15 @@ test("CI analysis failures have a distinct exit and hostile Markdown is bounded"
   }
   put("src/main.js","");
   put(".unused-check-ignore",Array.from({length:67},(_,i)=>"@team <a> ` [link](https://example.invalid) ${{ github.token }} "+i).join("\n"));
-  assert.equal(check(0,"--ci").warnings,67);
-  const md=execFileSync(native,["--project","--ci","--format=markdown"],{cwd,encoding:"utf8"});
+  assert.equal(check(1,"--ci").errors,67);
+  const md=spawnSync(native,["--project","--ci","--format=markdown"],{cwd,encoding:"utf8"}).stdout;
   assert.doesNotMatch(md,/@|<a>|https:|\$\{|::/);
   assert.match(md,/7 more findings/);
   assert.ok(md.length<26000);
 });
 
 test("trusted Actions adapter updates one bot comment and resolves without publishing raw input",async()=>{
-  const {publishWarnings}=await import("./actions.mjs");
+  const {publishIgnores}=await import("./actions.mjs");
   const comments=[],summaries=[],annotations=[];
   const bot={id:41898282,login:"github-actions[bot]"};
   const sha="a".repeat(40);
@@ -775,23 +775,31 @@ test("trusted Actions adapter updates one bot comment and resolves without publi
   const pulls={get:async()=>({data:{state:"open",head:{repo:{id:7},sha}}})};
   const options={context,core,sourceWorkflowId:8,github:{rest:{issues,pulls}}};
   const hostile="@org `\n::warning::\n${{ secrets.X }} [click](https://example.invalid) <img>";
-  const raw=(n,file=hostile)=>JSON.stringify({schemaVersion:1,errors:0,warnings:n,
-    findings:Array.from({length:n},()=>({category:"files",line:3,file,detail:hostile,severity:"warning"}))});
-  const send=data=>publishWarnings(data,options);
+  const raw=(n,file=hostile)=>JSON.stringify({schemaVersion:2,errors:0,findings:[],
+    ignores:Array.from({length:n},()=>({category:"files",line:3,file,target:file,at:null,name:null,
+      reason:"外部利用 "+hostile,matches:0,review:true}))});
+  const send=data=>publishIgnores(data,options);
   assert.equal(await send(raw(0)),"clean");
   assert.equal(await send(raw(45)),"created");
   assert.doesNotMatch(comments[0].body,/@|::|https:|\$\{|<img>|\[click\]/);
-  assert.equal(comments[0].body.match(/^- files/gm).length,40);
+  assert.equal(comments[0].body.match(/^- [*][*]削除を検討/gm).length,40);
   comments.unshift({...comments[0],id:10,user:{id:123,login:"github-actions[bot]"}});
   assert.equal(await send(raw(1,"src/file.js")),"updated");
   assert.equal(await send(raw(1,"src/file.js")),"unchanged");
-  for(const bad of ["{","x".repeat(262145),raw(1).replace('"warnings":1','"warnings":0'),raw(1).replace('"files"','"@team"')]){
+  assert.match(comments[1].body,/外部利用/);
+  run.conclusion="failure";
+  const failed=JSON.parse(raw(1,"src/file.js"));
+  failed.errors=1;
+  failed.findings=[{category:"files",confidence:"review",severity:"error",file:"x",line:null,detail:hostile}];
+  assert.equal(await send(JSON.stringify(failed)),"unchanged");
+  run.conclusion="success";
+  for(const bad of ["{","x".repeat(262145),raw(1).replace('"review":true','"review":false'),raw(1).replace('"files"','"@team"')]){
     assert.equal(await send(bad),"summary");
   }
   assert.match(comments[1].body,/src\/file.js/);
   assert.equal(await send(raw(0)),"resolved");
   assert.equal(comments.length,2);
-  assert.match(comments[1].body,/No outstanding warnings/);
+  assert.match(comments[1].body,/現在の除外はありません/);
   const before=reads;
   run.head_repository.id=999;
   assert.equal(await send(raw(1)),"summary");
@@ -822,8 +830,106 @@ test("CI admits a checker-only workflow and direct Node entries but rejects wide
   put(file,workflow);
   assert.deepEqual(check(1,"--ci").findings.map(x=>x.file),["src/dead.js"]);
   put(file,workflow+"\n      - run: some-plugin");
-  assert.equal(check(0,"--ci").errors,0);
+  assert.ok(check(1,"--ci").findings.every(x=>x.confidence==="review"));
   put(file,workflow);
   put("src/main.ts",'const key: import("./dead.js").Type = 1');
-  assert.equal(check(0,"--ci").errors,0);
+  assert.ok(check(1,"--ci").findings.every(x=>x.confidence==="review"));
+});
+
+function viteClient(t){
+  const p=project(t);
+  const pkg={private:true,type:"module",scripts:{dev:"vite",build:"vite build"},
+    dependencies:{react:"^19","react-dom":"^19",extra:"1"},
+    devDependencies:{vite:"^8","@vitejs/plugin-react":"^6"}};
+  p.put("package.json",JSON.stringify(pkg));
+  p.put("pnpm-lock.yaml","lockfileVersion: '9.0'");
+  p.put("vite.config.ts",`import { defineConfig } from "vite";
+    import react from "@vitejs/plugin-react";
+    export default defineConfig({ plugins: [react()] });`);
+  p.put("index.html",'<div id="root"></div><script type="module" src="/src/main.tsx"></script>');
+  const main=`import {createRoot} from "react-dom/client";
+    import App from "./App";
+    createRoot(document.getElementById("root")!).render(<App/>);`;
+  p.put("src/main.tsx",main);
+  p.put("src/App.tsx",'import logo from "./assets/logo.png"; export default function App(){return <img src={logo}/>;}');
+  p.put("src/assets/logo.png");
+  p.put("public/favicon.ico");
+  p.put("src/assets/spare.png");
+  p.put("src/Old.tsx","export default function Old(){return <div/>}");
+  return {...p,pkg,main};
+}
+
+test("CI uses the Vite HTML entry and static JSX imports for private source and image evidence",t=>{
+  const {put,check,main}=viteClient(t);
+  const report=check(1,"--ci");
+  assert.deepEqual(report.findings.filter(x=>x.confidence==="high").map(x=>x.file).sort(),
+    ["src/Old.tsx","src/assets/spare.png"]);
+  assert.ok(report.findings.some(x=>x.category==="dependencies"&&x.detail==="extra"&&x.confidence==="review"));
+  assert.ok(report.findings.some(x=>x.file==="public/favicon.ico"&&x.confidence==="review"));
+  put("src/main.tsx",main+'\nimport "./Old"; import "./assets/spare.png";');
+  assert.equal(check(1,"--ci").findings.some(x=>x.category==="files"&&x.file.startsWith("src/")),false);
+  put("src/main.tsx",main);
+  put("src/Old.tsx","// unused-check:ignore-file external\nexport const x=0");
+  put(".unused-check-ignore","src/assets/spare.png # external");
+  assert.ok(check(1,"--ci").findings.every(x=>x.confidence==="review"));
+});
+
+test("CI flags uncertain Vite boundaries for review, including suppressed uncertainty",t=>{
+  const {put,check,main,pkg}=viteClient(t);
+  for(const code of ['import(path)','import.meta.glob(pattern)','new URL(path,import.meta.url)',
+    'import "./missing"','// unused-check:ignore-file\nimport(path)']){
+    put("src/main.tsx",main+"\n"+code);
+    assert.ok(check(1,"--ci").findings.some(x=>x.file==="src/Old.tsx"&&x.confidence==="review"));
+  }
+  put("src/main.tsx",main);
+  for(const change of [{private:false},{exports:"./src/Old.tsx"},{scripts:{...pkg.scripts,prebuild:"node generate"}}]){
+    put("package.json",JSON.stringify({...pkg,...change}));
+    assert.ok(check(1,"--ci").findings.every(x=>x.confidence==="review"));
+  }
+  put("package.json",JSON.stringify(pkg));
+  put("vite.config.ts","export default {plugins:[custom()]}");
+  assert.ok(check(1,"--ci").findings.some(x=>x.detail.includes("vite.config.ts")));
+});
+
+test("CI filters only the named detection and reports obsolete exceptions without changing reachability",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true,"main":"src/main.ts"}');
+  put("src/main.ts","import(first);\nimport(second);");
+  put("src/old.ts",'// unused-check:ignore-file external client\nimport "./other";');
+  put("src/other.ts","export const x=1;");
+  put(".unused-check-ignore","uncertain:1 src/main.ts # 実行時に選択\n");
+  const r=check(1,"--ci");
+  assert.deepEqual(r.findings.map(x=>[x.file,x.line]).sort(),[["src/main.ts",2],["src/other.ts",null]]);
+  assert.deepEqual(r.ignores.map(x=>[x.reason,x.matches]),[["実行時に選択",1],["external client",1]]);
+  put(".unused-check-ignore","uncertain:1 src/main.ts # runtime\nuncertain:2 src/main.ts # remote\nsrc/other.ts # external");
+  assert.equal(check(0,"--ci").ignores.length,4);
+  put("src/main.ts",'import "./old";');
+  const obsolete=check(1,"--ci");
+  assert.equal(obsolete.ignores.filter(x=>x.review).length,4);
+  assert.deepEqual(obsolete.findings.map(x=>x.detail),["x"]);
+  put("src/old.ts","// unused-check:ignore-file");
+  put(".unused-check-ignore","** # all\nuncertain **/*.ts # all\nsrc/other.ts\nignore .unused-check-ignore # bypass");
+  assert.equal(check(1,"--ci").findings.filter(x=>x.category==="ignore").length,5);
+});
+
+test("CI distinguishes local-only and unused exports and scopes dependency exceptions by name",t=>{
+  const {put,check,main}=viteClient(t);
+  put("src/main.tsx",main+'\nimport "./values";');
+  put("src/values.ts","export const local=1; const use=local;\nexport const spare=3;\nexport type Old=string;");
+  put(".unused-check-ignore","dependencies=extra package.json # runtime dependency\nexports=spare src/values.ts # external consumer");
+  const r=check(1,"--ci");
+  assert.deepEqual(r.ignores.map(x=>x.matches),[1,1]);
+  assert.ok(r.findings.some(x=>x.detail==="local"&&x.confidence==="review"));
+  assert.ok(r.findings.some(x=>x.detail==="Old"&&x.confidence==="high"&&x.line===3));
+  assert.ok(r.findings.some(x=>x.file==="src/Old.tsx"));
+});
+
+test("CI follows the JSX binding and keeps a shadowing parameter uncertain",t=>{
+  const {put,check}=viteClient(t);
+  const r=check(1,"--ci");
+  assert.ok(!r.findings.some(x=>x.category==="uncertain"||x.detail==="react"));
+  put("src/App.tsx",'import logo from "./assets/logo.png";\nexport default function App(logo){return <img src={logo}/>;}');
+  assert.ok(check(1,"--ci").findings.some(x=>x.category==="uncertain"&&x.line===2));
+  put("src/App.tsx",'import "./absent";');
+  assert.ok(check(1,"--ci").findings.some(x=>x.category==="unresolved"&&x.line===1));
 });

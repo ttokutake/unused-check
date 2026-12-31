@@ -2,6 +2,7 @@ mod ci;
 mod workspace;
 use super::{EXT, tracked::Resolver};
 use oxc_allocator::Allocator;
+use oxc_ast::ast::{JSXAttributeValue, JSXExpression};
 use oxc_ast::{
     AstKind,
     ast::{Argument, Expression},
@@ -267,6 +268,11 @@ fn workflow_runs(text: &str) -> Vec<Run> {
 }
 
 struct Graph {
+    ci_lines: BTreeMap<String, Vec<usize>>,
+    missing_lines: BTreeMap<(String, String), usize>,
+    directives: Vec<(String, usize, String)>,
+    vite_simple: BTreeSet<String>,
+    vite_leaves: BTreeMap<(String, String), usize>,
     opaque: BTreeSet<String>,
     check_only: BTreeSet<String>,
     writes: BTreeSet<(String, String, usize)>,
@@ -679,8 +685,15 @@ impl Graph {
         }
         Ok(())
     }
-    fn directive(&mut self, f: &str, text: &str) {
+    fn directive(&mut self, f: &str, text: &str, source: &str, start: usize) {
         if text.split_whitespace().next() == Some("unused-check:ignore-file") {
+            self.directives.push((
+                f.into(),
+                1 + source[..start].bytes().filter(|b| *b == b'\n').count(),
+                text.trim()["unused-check:ignore-file".len()..]
+                    .trim()
+                    .to_string(),
+            ));
             self.ignored.insert(f.into());
         }
     }
@@ -700,7 +713,7 @@ impl Graph {
                 r"(?s)/\*(.*?)\*/"
             })?;
             for c in comments.captures_iter(s) {
-                self.directive(f, &c[1])
+                self.directive(f, &c[1], s, c.get(0).unwrap().start())
             }
             let clean = comments.replace_all(s, " ");
             let pattern = if html {
@@ -714,7 +727,7 @@ impl Graph {
         }
         Ok(())
     }
-    fn module(&mut self, f: &str, s: &str) -> Result<()> {
+    fn module(&mut self, f: &str, s: &str, ci_mode: bool) -> Result<()> {
         let alloc = Allocator::default();
         let parsed = Parser::new(&alloc, s, SourceType::from_path(f)?)
             .with_options(ParseOptions {
@@ -726,7 +739,12 @@ impl Graph {
             return Err(format!("parse failed: {f}").into());
         }
         for comment in &parsed.program.comments {
-            self.directive(f, comment.content_span().source_text(s))
+            self.directive(
+                f,
+                comment.content_span().source_text(s),
+                s,
+                comment.content_span().start as usize,
+            )
         }
         let record = parsed.module_record.ok_or("missing module record")?;
         if !ci::static_only(&parsed.program, s)
@@ -737,6 +755,12 @@ impl Graph {
         {
             self.opaque.insert(f.into());
         }
+        if ci_mode {
+            self.ci_lines.insert(
+                f.into(),
+                s.match_indices('\n').map(|(pos, _)| pos).collect(),
+            );
+        }
         let mut targets = BTreeMap::new();
         for (spec, requests) in &record.requested_modules {
             let mode = if requests.iter().all(|r| r.is_type) {
@@ -746,14 +770,46 @@ impl Graph {
             };
             if let Some(dest) = self.request(f, spec.as_str(), mode, "module") {
                 targets.insert(spec.to_string(), dest);
+            } else if ci_mode
+                && let Some(first) = requests.first()
+                && self.missing.contains(&(f.into(), spec.to_string()))
+            {
+                self.missing_lines.insert(
+                    (f.into(), spec.to_string()),
+                    self.ci_lines[f].partition_point(|n| *n < first.span.start as usize) + 1,
+                );
             }
         }
         let semantic = SemanticBuilder::new()
             .with_build_nodes(true)
             .build(&parsed.program)
             .semantic;
+        if ci_mode
+            && f.starts_with("src/")
+            && record.requested_modules.keys().all(|spec| {
+                let path = spec.as_str();
+                matches!(path, "react" | "react-dom/client")
+                    || (path.starts_with("./")
+                        && !path.contains(['?', '#', '%', '\\'])
+                        && targets.contains_key(path))
+            })
+            && ci::vite::simple(&semantic, s)
+        {
+            self.vite_simple.insert(f.into());
+            ci::vite::leaf_symbols(self, f, &semantic, s);
+        }
         if is_vite(f) {
             self.vite_aliases(f, &semantic);
+            if ci_mode
+                && ci::vite::react_config(f)
+                && self
+                    .files
+                    .iter()
+                    .any(|p| p.ends_with(".tsx") || p.ends_with(".jsx"))
+            {
+                self.evidence
+                    .insert((f.into(), "react".into(), "Vite React JSX runtime"));
+            }
         }
         let mut facts = super::modules::Facts::collect(f, &record, &semantic, &targets);
         let constant = |id: &oxc_ast::ast::IdentifierReference| {
@@ -1050,6 +1106,29 @@ impl Graph {
                     {
                         let text = v.span().source_text(s);
                         if text.starts_with('{') {
+                            // 同名の引数と混同しないよう、画像の既定インポートに束縛された識別子だけを認める。
+                            let scope = semantic.scoping();
+                            if let JSXAttributeValue::ExpressionContainer(c) = v
+                                && let JSXExpression::Identifier(id) = &c.expression
+                                && let Some(sym) = id
+                                    .reference_id
+                                    .get()
+                                    .and_then(|r| scope.get_reference(r).symbol_id())
+                                && let decl = scope.symbol_declaration(sym)
+                                && matches!(
+                                    semantic.nodes().kind(decl),
+                                    AstKind::ImportDefaultSpecifier(_)
+                                )
+                                && let AstKind::ImportDeclaration(import) =
+                                    semantic.nodes().parent_kind(decl)
+                                && !import.import_kind.is_type()
+                                && let Some(spec) = import.source.value.as_str()
+                                && !spec.contains(['?', '#'])
+                                && let Some(path) = targets.get(spec)
+                                && ci::vite::image(path)
+                            {
+                                continue;
+                            }
                             warn(self, &format!("JSX {attr}"))
                         } else {
                             self.link(f, "index.html", text.trim_matches(['"', '\'']), "JSX")
@@ -1102,6 +1181,11 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         return Err("unknown project option".into());
     }
     let mut g = Graph {
+        ci_lines: BTreeMap::new(),
+        missing_lines: BTreeMap::new(),
+        directives: Vec::new(),
+        vite_simple: BTreeSet::new(),
+        vite_leaves: BTreeMap::new(),
         opaque: BTreeSet::new(),
         check_only: BTreeSet::new(),
         writes: BTreeSet::new(),
@@ -1137,19 +1221,24 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
             g.root(&format!("{dir}/{file}"), "Cloudflare static asset metadata");
         }
     }
-    g.ignores()?;
+    if !ci_mode {
+        g.ignores()?;
+    }
     let mut candidates = BTreeSet::new();
     let mut paths: Vec<_> = g.files.iter().cloned().collect();
     paths.sort_by(|a, b| is_vite(b).cmp(&is_vite(a)).then_with(|| a.cmp(b)));
     for f in paths {
         let asset = f.ends_with(".css") || f.ends_with(".html") || f.ends_with(".webmanifest");
         if script(&f) {
-            g.module(&f, &read(&f)?)?
+            g.module(&f, &read(&f)?, ci_mode)?
         }
         if asset {
             g.asset(&f, &read(&f)?)?
         }
         candidates.insert(f);
+    }
+    if ci_mode {
+        g.ignored.clear();
     }
     for f in &g.ignored {
         g.roots.insert(f.clone(), "explicit ignore".into());
@@ -1228,7 +1317,7 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
     let (root_imports, workspaces) = g.import_reports(&used);
     let report = json!({"untrackedReads":reads,"possibleOutputs":possible_outputs,"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics});
     if ci_mode {
-        return Ok(ci::report(&g, &used, &report, markdown));
+        return ci::report(&g, &used, &report, markdown);
     }
     println!("{report}");
     Ok(!candidates.is_empty()

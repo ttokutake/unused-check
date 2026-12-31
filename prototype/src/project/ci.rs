@@ -1,4 +1,6 @@
+mod ignores;
 // The CI contract is intentionally narrower than project discovery.
+pub(super) mod vite;
 use super::*;
 use oxc_ast::ast::{Declaration, Program, Statement, VariableDeclaration};
 
@@ -188,31 +190,51 @@ fn boundary<'a>(
 
 type Finding = (bool, String, String, usize, String);
 
-pub(super) fn report(g: &Graph, used: &BTreeSet<&String>, data: &Value, markdown: bool) -> bool {
-    let scope = boundary(g, used);
+pub(super) fn report(
+    g: &Graph,
+    used: &BTreeSet<&String>,
+    data: &Value,
+    markdown: bool,
+) -> Result<bool> {
+    let pkg = &g.manifests["package.json"];
+    let vite = pkg["private"] == true
+        && g.files.contains("index.html")
+        && pkg["scripts"]["build"] == "vite build";
+    let scope = if vite {
+        vite::boundary(g, pkg)
+    } else {
+        boundary(g, used).map(String::from).map_err(String::from)
+    };
     let mut rows = BTreeSet::<Finding>::new();
     let incoming: BTreeSet<_> = g.edges.iter().map(|(_, to, _)| to.as_str()).collect();
     for file in data["unused"].as_array().unwrap() {
         let f = file.as_str().unwrap();
-        let proof = if !private_source(f) {
+        let proof = if !(if vite {
+            vite::candidate(f)
+        } else {
+            private_source(f)
+        }) {
             Err("asset, implicit entry or external consumer possible")
-        } else if g.opaque.contains(f) || incoming.contains(f) {
+        } else if (!vite && g.opaque.contains(f)) || incoming.contains(f) {
             Err("unsupported syntax or incoming reference")
         } else {
-            scope
+            scope.as_deref().map_err(String::as_str)
         };
         let reason = match proof {
             Ok(entry) => {
-                format!("private package main {entry}, no incoming edge or reachable path")
+                let root = if vite {
+                    "private Vite index.html module"
+                } else {
+                    "private package main"
+                };
+                format!("{root} {entry}, no incoming edge or reachable path")
             }
             Err(reason) => reason.to_string(),
         };
         rows.insert((proof.is_ok(), "files".into(), f.into(), 0, reason));
     }
-    let mut warn = |kind: &str, file: &str, line: usize, detail: String| {
-        if !g.ignored.contains(file) {
-            rows.insert((false, kind.into(), file.into(), line, detail));
-        }
+    let mut detect = |kind: &str, file: &str, line: usize, detail: String| {
+        rows.insert((false, kind.into(), file.into(), line, detail));
     };
     for (file, line, reason) in &g.warnings {
         if used.contains(file) {
@@ -222,41 +244,26 @@ pub(super) fn report(g: &Graph, used: &BTreeSet<&String>, data: &Value, markdown
                     .iter()
                     .filter(|(f, n, _)| f == file && n == line)
                 {
-                    warn("uncertain", file, *line, format!("{reason} {path}"));
+                    detect("uncertain", file, *line, format!("{reason} {path}"));
                 }
             } else {
-                warn("uncertain", file, *line, reason.clone());
+                detect("uncertain", file, *line, reason.clone());
             }
         }
     }
-    for message in &g.diagnostics {
-        warn("ignore", ".unused-check-ignore", 0, message.clone());
-    }
-    for item in data["possibleOutputs"].as_array().unwrap() {
-        let stale = if item["writerModifiedAfterOutput"] == true {
-            " (writer newer)"
-        } else {
-            ""
-        };
-        warn(
-            "generated",
-            item["file"].as_str().unwrap(),
-            0,
-            format!(
-                "{} via {} line {} {}{stale}",
-                item["output"],
-                item["writer"],
-                item["line"],
-                item["status"].as_str().unwrap_or("unchecked")
-            ),
-        );
-    }
     for (category, items) in data["modules"]["issues"].as_object().unwrap() {
         for item in items.as_array().unwrap() {
-            warn(
+            let file = item["file"].as_str().unwrap();
+            let line = item["byte"]
+                .as_u64()
+                .zip(g.ci_lines.get(file))
+                .map_or(0, |(pos, lines)| {
+                    1 + lines.partition_point(|n| *n < pos as usize)
+                });
+            detect(
                 category,
-                item["file"].as_str().unwrap(),
-                0,
+                file,
+                line,
                 match item.get("name").and_then(Value::as_str) {
                     Some(name) => match item.get("owner").and_then(Value::as_str) {
                         Some(owner) => format!("{owner}.{name}"),
@@ -273,14 +280,22 @@ pub(super) fn report(g: &Graph, used: &BTreeSet<&String>, data: &Value, markdown
             .unwrap()
             .iter()
             .filter_map(Value::as_str)
-            .find(|f| !g.ignored.contains(*f))
+            .next()
         {
-            warn("cycles", f, 0, cycle.to_string());
+            detect("cycles", f, 0, cycle.to_string());
         }
     }
     for (file, spec) in &g.missing {
         if used.contains(file) {
-            warn("unresolved", file, 0, spec.clone());
+            detect(
+                "unresolved",
+                file,
+                g.missing_lines
+                    .get(&(file.clone(), spec.clone()))
+                    .copied()
+                    .unwrap_or_default(),
+                spec.clone(),
+            );
         }
     }
     let root = std::iter::once(("package.json", &data["staticImports"]));
@@ -304,13 +319,13 @@ pub(super) fn report(g: &Graph, used: &BTreeSet<&String>, data: &Value, markdown
                 &imports[kind]
             };
             for value in values.as_array().into_iter().flatten() {
-                warn(kind, file, 0, value.as_str().unwrap().into());
+                detect(kind, file, 0, value.as_str().unwrap().into());
             }
         }
     }
     for kind in ["catalog", "catalogReferences"] {
         for item in data["catalogs"][kind].as_array().into_iter().flatten() {
-            warn(
+            detect(
                 kind,
                 "pnpm-workspace.yaml",
                 0,
@@ -319,21 +334,37 @@ pub(super) fn report(g: &Graph, used: &BTreeSet<&String>, data: &Value, markdown
         }
     }
     if data["catalogs"].is_null() && g.files.contains("pnpm-workspace.yaml") {
-        warn(
+        detect(
             "uncertain",
             "pnpm-workspace.yaml",
             0,
             "unsupported catalog syntax".into(),
         );
     }
-    let errors = rows.iter().filter(|r| r.0).count();
-    let warnings = rows.len() - errors;
+    if vite && scope.is_ok() {
+        rows = rows
+            .into_iter()
+            .map(|(high, kind, file, line, detail)| {
+                if matches!(kind.as_str(), "types" | "exports")
+                    && let Some(&at) = g.vite_leaves.get(&(file.clone(), detail.clone()))
+                {
+                    return (true, kind, file, at, detail);
+                }
+                (high, kind, file, line, detail)
+            })
+            .collect();
+    }
+    let ignores = ignores::apply(g, &mut rows)?;
+    let errors = rows.len();
     let mut findings = Vec::new();
     if markdown {
-        println!("## unused-check\n\nErrors {errors} · Warnings {warnings}\n");
+        println!(
+            "## unused-check\n\nErrors {errors} · Ignores {}\n",
+            ignores.len()
+        );
     }
-    for (index, (error, kind, file, line, detail)) in rows.into_iter().rev().enumerate() {
-        let level = if error { "error" } else { "warning" };
+    for (index, (high, kind, file, line, detail)) in rows.into_iter().rev().enumerate() {
+        let confidence = if high { "high" } else { "review" };
         if markdown {
             if index < 60 {
                 let location = if line == 0 {
@@ -341,36 +372,58 @@ pub(super) fn report(g: &Graph, used: &BTreeSet<&String>, data: &Value, markdown
                 } else {
                     format!("{} L{line}", safe(&file))
                 };
-                println!("- **{level}** {kind} `{location}` — `{}`", safe(&detail));
+                println!(
+                    "- **error** {kind} ({confidence}) `{location}` — `{}`",
+                    safe(&detail)
+                );
             }
         } else {
-            findings.push(json!({"severity":level,"category":kind,"file":file,"line":if line==0{None}else{Some(line)},"detail":detail}));
+            findings.push(json!({"severity":"error","confidence":confidence,"category":kind,"file":file,"line":if line==0{None}else{Some(line)},"detail":detail}));
         }
     }
     if markdown {
-        if errors + warnings > 60 {
-            println!("\n{} more findings in JSON.", errors + warnings - 60);
+        if errors > 60 {
+            println!("\n{} more findings in JSON.", errors - 60);
+        }
+        println!("\n### 除外の見直し\n");
+        for item in ignores.iter().take(40) {
+            let state = if item["review"] == true {
+                "recheck"
+            } else {
+                "active"
+            };
+            println!(
+                "- {state} `{} L{}` `{} {}` — `{}`",
+                safe(item["file"].as_str().unwrap()),
+                item["line"],
+                item["category"].as_str().unwrap(),
+                safe(item["target"].as_str().unwrap()),
+                safe(item["reason"].as_str().unwrap())
+            );
+        }
+        if ignores.len() > 40 {
+            println!("See JSON for the complete list.");
         }
     } else {
         println!(
             "{}",
-            json!({"schemaVersion":1,"errors":errors,"warnings":warnings,"findings":findings})
+            json!({"schemaVersion":2,"errors":errors,"findings":findings,"ignores":ignores,"possibleOutputs":data["possibleOutputs"]})
         );
     }
-    errors > 0
+    Ok(errors > 0)
 }
 
 fn safe(text: &str) -> String {
     let mut out = String::new();
-    for b in text.bytes() {
+    for b in text.chars() {
         if out.len() >= 180 {
             out.push_str("...");
             break;
         }
-        if b.is_ascii_alphanumeric() || b" _-./".contains(&b) {
-            out.push(b as char);
+        if b.is_ascii_alphanumeric() || " _-./".contains(b) || b.is_alphanumeric() {
+            out.push(b);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push('?');
         }
     }
     out
