@@ -211,3 +211,32 @@ impl Hint {
             .is_some_and(|s| s.ends_with(&self.suffix))
     }
 }
+
+// 生成コード全体を推測せず、固定の宣言と JSON の挿入が一つだけの形に限定する。
+pub(super) fn map_export(sem: &Semantic, value: &Argument) -> Option<String> {
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*export\s+const\s+([a-zA-Z_$][\w$]*)\s*=\s*new\s+Map\s*\(\s*$").unwrap()
+    });
+    let Argument::TemplateLiteral(body) = value else {
+        return None;
+    };
+    let [head, tail] = body.quasis.as_slice() else {
+        return None;
+    };
+    let [Expression::CallExpression(call)] = body.expressions.as_slice() else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(member) = &call.callee else {
+        return None;
+    };
+    if call.optional
+        || member.optional
+        || member.property.name != "stringify"
+        || !matches!(&member.object,Expression::Identifier(id) if id.name=="JSON" && sem.is_reference_to_global_variable(id))
+        || !matches!(call.arguments.as_slice(), [Argument::Identifier(_)])
+        || tail.value.cooked.as_ref()?.as_str()?.trim() != ");"
+    {
+        return None;
+    }
+    Some(PREFIX.captures(head.value.cooked.as_ref()?.as_str()?)?[1].to_string())
+}
