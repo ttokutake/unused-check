@@ -1210,3 +1210,49 @@ test("export fix refuses symlinks",{skip:process.platform==="win32"},t=>{
   assert.equal(spawnSync(native,["--project","--fix-exports=src/link.js"],{cwd}).status,2);
   assert.equal(readFileSync(join(cwd,"src/real.js"),"utf8"),original);
 });
+
+test("生成予定の名前と実ファイルの状態を区別し、未解決 import は残す",t=>{
+  const {put,check,inspect,cwd}=project(t);
+  put("package.json",JSON.stringify({private:true,main:"server/worker.ts",scripts:{build:"node scripts/build.mjs"}}));
+  put("server/worker.ts",'import {assets as files} from "../.worker/assets";console.log(files);');
+  const writer=[
+    'import {mkdirSync,writeFileSync as write} from "node:fs";',
+    'mkdirSync(".worker",{recursive:true});const entries=[["icon","data"]];',
+    'write(".worker/assets.js",`export const assets=new Map(${JSON.stringify(entries)});\\n`);'
+  ].join("\n");
+  put("scripts/build.mjs",writer);
+  const args=["--ci","--verify-outputs"];
+  const before=check(1,...args);
+  const output=before.possibleOutputs[0];
+  assert.deepEqual(output,{file:"server/worker.ts",specifier:"../.worker/assets",output:".worker/assets.js",
+    writer:"scripts/build.mjs",line:3,writerEntry:"package.json script",buildStep:1,importLine:1,
+    requestedNames:["assets"],templateExport:"assets",namedImportsMatch:true,status:"missing"});
+  assert.ok(before.findings.some(x=>x.category==="unresolved"));
+  execFileSync(process.execPath,["scripts/build.mjs"],{cwd});
+  const path=join(cwd,output.output);
+  assert.equal(readFileSync(path,"utf8"),'export const assets=new Map([["icon","data"]]);\n');
+  utimesSync(path,10000,10000);
+  const after=inspect(1,...args);
+  assert.deepEqual(after.findings,before.findings);
+  assert.deepEqual(after.possibleOutputs,[{...output,status:"present",writerModifiedAfterOutput:true}]);
+  put("server/worker.ts",'import {assets,other} from "../.worker/assets";');
+  assert.equal(inspect(1,...args).possibleOutputs[0].namedImportsMatch,false);
+  for(const code of ["const JSON={stringify(){return 0}};"+writer,
+    writer.replace("JSON.stringify(entries)","entries"),writer.replace("new Map","new Set"),writer+writer.split("\n")[2]]){
+    put("scripts/build.mjs",code);
+    const item=inspect(1,...args).possibleOutputs[0];
+    assert.equal(item.templateExport,undefined);
+    assert.equal(item.namedImportsMatch,undefined);
+  }
+});
+
+test("内部利用の行は同じ束縛だけを集計し、同名の引数や公開指定を含めない",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true,"main":"main.ts"}');
+  put("main.ts",'import "./lib";');
+  put("lib.ts",["export type T=string;","export function reply(){}","const a:T='';",
+    "function f(reply:()=>void){reply()}","reply();reply();","reply();"].join("\r\n"));
+  const {findings}=check(1,"--ci");
+  assert.deepEqual(findings.find(x=>x.detail==="T").localUseLines,[3]);
+  assert.deepEqual(findings.find(x=>x.detail==="reply").localUseLines,[5,6]);
+});

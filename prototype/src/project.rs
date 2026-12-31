@@ -274,7 +274,7 @@ struct Graph {
     references: BTreeSet<(String, usize, &'static str, String)>,
     web_exports: BTreeSet<(String, String)>,
     pending_web: Vec<(String, usize, String, (String, String))>,
-    local_use: BTreeSet<(String, String)>,
+    local_use: BTreeMap<(String, String), BTreeSet<usize>>,
     ci_lines: BTreeMap<String, Vec<usize>>,
     missing_lines: BTreeMap<(String, String), usize>,
     directives: Vec<(String, usize, String)>,
@@ -282,7 +282,8 @@ struct Graph {
     vite_leaves: BTreeMap<(String, String), usize>,
     opaque: BTreeSet<String>,
     check_only: BTreeSet<String>,
-    writes: BTreeSet<(String, String, usize)>,
+    writes: BTreeMap<(String, String, usize), Option<String>>,
+    requested_names: BTreeMap<(String, String), BTreeSet<String>>,
     untracked_reads: BTreeSet<(String, usize, String)>,
     evidence: BTreeSet<(String, String, &'static str)>,
     cloudflare: bool,
@@ -864,17 +865,37 @@ impl Graph {
                     .insert((f.into(), "react".into(), "Vite React JSX runtime"));
             }
         }
-        for e in &record.local_export_entries {
-            if let Some(local) = e.local_name.name()
-                && let Some(sym) = semantic.scoping().get_root_binding(local.as_str().into())
-                && semantic.symbol_references(sym).any(|r| {
-                    !matches!(
-                        semantic.nodes().parent_kind(r.node_id()),
-                        AstKind::ExportSpecifier(_)
-                    )
-                })
-            {
-                self.local_use.insert((f.into(), local.to_string()));
+        if ci_mode {
+            for entry in &record.import_entries {
+                let key = (f.to_string(), entry.module_request.name.to_string());
+                if self.missing.contains(&key)
+                    && !entry.is_type
+                    && let oxc_syntax::module_record::ImportImportName::Name(n) = &entry.import_name
+                {
+                    self.requested_names
+                        .entry(key)
+                        .or_default()
+                        .insert(n.name.to_string());
+                }
+            }
+            for e in &record.local_export_entries {
+                if let Some(local) = e.local_name.name()
+                    && let Some(sym) = semantic.scoping().get_root_binding(local.as_str().into())
+                {
+                    for r in semantic.symbol_references(sym) {
+                        if !matches!(
+                            semantic.nodes().parent_kind(r.node_id()),
+                            AstKind::ExportSpecifier(_)
+                        ) {
+                            let pos = semantic.nodes().kind(r.node_id()).span().start as usize;
+                            let line = self.ci_lines[f].partition_point(|n| *n < pos) + 1;
+                            self.local_use
+                                .entry((f.into(), local.to_string()))
+                                .or_default()
+                                .insert(line);
+                        }
+                    }
+                }
             }
         }
         let mut facts = super::modules::Facts::collect(f, &record, &semantic, &targets);
@@ -1181,7 +1202,19 @@ impl Graph {
                         && let Some(target) =
                             relative_output(self.owner(f).trim_end_matches("package.json"), path)
                     {
-                        self.writes.insert((target, f.into(), line()));
+                        // 同一行に複数回書き込む場合、どの宣言が残るかは推定しない。
+                        let name = if ci_mode
+                            && c.arguments.len() == 2
+                            && matches!(import.source.value.as_str(), Some("fs" | "node:fs"))
+                        {
+                            proof::map_export(&semantic, &c.arguments[1])
+                        } else {
+                            None
+                        };
+                        self.writes
+                            .entry((target, f.into(), line()))
+                            .and_modify(|x| *x = None)
+                            .or_insert(name);
                     }
                     if op == "writeFileSync"
                         && let Some(Argument::StringLiteral(out)) = arg
@@ -1406,7 +1439,7 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         references: BTreeSet::new(),
         web_exports: BTreeSet::new(),
         pending_web: vec![],
-        local_use: BTreeSet::new(),
+        local_use: BTreeMap::new(),
         ci_lines: BTreeMap::new(),
         missing_lines: BTreeMap::new(),
         directives: Vec::new(),
@@ -1414,7 +1447,8 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         vite_leaves: BTreeMap::new(),
         opaque: BTreeSet::new(),
         check_only: BTreeSet::new(),
-        writes: BTreeSet::new(),
+        writes: BTreeMap::new(),
+        requested_names: BTreeMap::new(),
         untracked_reads: BTreeSet::new(),
         evidence: BTreeSet::new(),
         cloudflare: !args.iter().any(|s| s == "--no-cloudflare"),
@@ -1521,7 +1555,7 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         let Some(path) = relative_output(dir, spec) else {
             continue;
         };
-        for (output, writer, line) in &g.writes {
+        for ((output, writer, line), name) in &g.writes {
             if used.contains(writer)
                 && (output == &path
                     || output
@@ -1530,6 +1564,13 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
             {
                 let mut item = json!({"file":from,"specifier":spec,"output":output,"writer":writer,"line":line});
                 if ci_mode {
+                    if let Some(requested) = g.requested_names.get(&(from.clone(), spec.clone())) {
+                        item["requestedNames"] = json!(requested);
+                        if let Some(name) = name {
+                            item["templateExport"] = json!(name);
+                            item["namedImportsMatch"] = json!(requested.iter().all(|n| n == name));
+                        }
+                    }
                     item["writerEntry"] = json!(g.roots.get(writer));
                     // ルートの単純な直列コマンドだけ。呼び出し予定と実行済みを区別する。
                     if let Some(build) = g.manifests["package.json"]["scripts"]["build"].as_str()
