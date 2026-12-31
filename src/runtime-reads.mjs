@@ -63,18 +63,18 @@ function returnedField(id,paths) {
   if (matches.length===1) return matches[0].name;
 }
 
-function directoryOrigin(node,paths,depth=0) {
+function directoryOrigin(node,paths,githubActions,depth=0) {
   if (!node || depth>6) return;
   const n=paths.unwrap(node);
   if (!n) return;
-  if (ts.isIdentifier(n)) return directoryOrigin(returnedField(n,paths),paths,depth+1);
-  if (ts.isPropertyAccessExpression(n) && n.name.text==="RUNNER_TEMP" &&
+  if (ts.isIdentifier(n)) return directoryOrigin(returnedField(n,paths),paths,githubActions,depth+1);
+  if (githubActions && ts.isPropertyAccessExpression(n) && n.name.text==="RUNNER_TEMP" &&
       ts.isPropertyAccessExpression(n.expression) && n.expression.name.text==="env" &&
       ts.isIdentifier(n.expression.expression) && n.expression.expression.text==="process" &&
       !paths.declaration(n.expression.expression)) return {kind:"RUNNER_TEMP",node:n};
   if (!ts.isCallExpression(n)) return;
   if (imported(n.expression,paths,"mkdtempSync",["fs","node:fs"])) return {kind:"mkdtempSync",node:n};
-  if (imported(n.expression,paths,"join",["path","node:path"])) return directoryOrigin(n.arguments[0],paths,depth+1);
+  if (imported(n.expression,paths,"join",["path","node:path"])) return directoryOrigin(n.arguments[0],paths,githubActions,depth+1);
 }
 
 function playwrightOrigin(value,paths) {
@@ -102,7 +102,59 @@ function playwrightOrigin(value,paths) {
     return {kind:name.text==="path"?"Playwright download":"Playwright outputPath",node:fn};
 }
 
-export function runtimeReads() {
+// Match only a known environment field. Never look up its runtime value.
+function environmentField(node,paths) {
+  let n=paths.unwrap(node);
+  if (!n) return;
+  let key,base;
+  if (ts.isPropertyAccessExpression(n)) {
+    key=n.name.text;
+    base=n.expression;
+  } else if (ts.isIdentifier(n)) {
+    const d=paths.declaration(n);
+    if (!d || !ts.isBindingElement(d) || d.initializer || d.dotDotDotToken ||
+        !ts.isObjectBindingPattern(d.parent) || !ts.isVariableDeclaration(d.parent.parent) ||
+        !(d.parent.parent.parent.flags & ts.NodeFlags.Const)) return;
+    base=d.parent.parent.initializer;
+    key=(d.propertyName??d.name).text;
+    n=d;
+  }
+  if (!base || !["GITHUB_EVENT_PATH","RUNNER_TEMP"].includes(key)) return;
+  if (ts.isPropertyAccessExpression(base) && base.name.text==="env" &&
+      ts.isIdentifier(base.expression) && base.expression.text==="process" && !paths.declaration(base.expression))
+    return {kind:key,node:n};
+  if (key==="RUNNER_TEMP" && ts.isIdentifier(base)){
+    const param=paths.declaration(base);
+    if (param && ts.isParameter(param)) return {kind:"RUNNER_TEMP parameter",node:n};
+  }
+}
+
+function joinBase(value,paths) {
+  if (value && ts.isCallExpression(value) && imported(value.expression,paths,"join",["path","node:path"]))
+    return paths.unwrap(value.arguments[0]);
+}
+
+function callerOrigins(value,paths,lineOf) {
+  const base=joinBase(value,paths);
+  if (!base || !ts.isIdentifier(base)) return [];
+  const param=paths.declaration(base);
+  if (!param || !ts.isParameter(param) || param.dotDotDotToken || !ts.isFunctionDeclaration(param.parent)) return [];
+  const fn=param.parent, index=fn.parameters.indexOf(param), results=[];
+  function visit(n) {
+    if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text===fn.name?.text &&
+        paths.declaration(n.expression)===fn && !n.arguments.some(ts.isSpreadElement)) {
+      const dir=joinBase(paths.unwrap(n.arguments[index]),paths);
+      const source=dir && environmentField(dir,paths);
+      if (source?.kind.startsWith("RUNNER_TEMP"))
+        results.push({kind:source.kind,line:lineOf(source.node),callLine:lineOf(n)});
+    }
+    ts.forEachChild(n,visit);
+  }
+  visit(fn.getSourceFile());
+  return results;
+}
+
+export function runtimeReads(githubActions) {
   const writers=[], readers=[];
   function record(call,paths,file,lineOf,detail) {
     const name=call.expression.text;
@@ -117,7 +169,11 @@ export function runtimeReads() {
     if (check) detail.existsSyncLine=lineOf(check);
     const value=paths.unwrap(arg);
     if (!value) return;
-    const origin=directoryOrigin(value,paths)??playwrightOrigin(value,paths);
+    const origin=directoryOrigin(value,paths,githubActions)??playwrightOrigin(value,paths)??(githubActions?environmentField(value,paths):undefined);
+    if (!origin && githubActions) {
+      const callers=callerOrigins(value,paths,lineOf);
+      if (callers.length) detail.possibleCallers=callers;
+    }
     if (origin) detail.runtimeOrigin={kind:origin.kind,line:lineOf(origin.node)};
   }
   function connect(used) {

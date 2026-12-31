@@ -58,3 +58,30 @@ The package is private (not published to npm) while the initial compatibility ch
 - `usedDependencies[].refs` distinguishes imports, package resolution, script binaries and literal child-process calls. The module specifier can point to a package subpath used only during a build.
 - `externalBinaries` records recognized platform commands and tools run from the runner's temporary directory. It does not verify that a command is installed. Explicit package invocations such as `pnpm exec` are checked against dependency declarations.
 - Shell analysis handles common quotes, comments, pipelines, command substitutions and control flow without executing scripts. Arithmetic expansions skip operands and retain nested command substitutions. Simple here-document bodies are treated as data. Expansions inside those bodies, computed commands, complex wrappers and shell-specific syntax may need manual review. Compare the configured entry and project paths before interpreting differences with Knip.
+
+## Knip issue coverage
+
+The [official issue types](https://knip.dev/reference/issue-types) below are compared by finding, including separate dependency groups. **Verified** means the named [parity fixture](test/parity.test.mjs) asserts the same finding in both tools. **Partial** means a related result has a [local test](test/graph.test.mjs) only. **Missing** means the separate category is unavailable. These checks do not establish complete compatibility. Run `pnpm test` and `pnpm test:parity` from a frozen install. Fixture names below are searchable prefixes.
+
+| Issue | Status | Fixture | CLI evidence and limits |
+| --- | --- | --- | --- |
+| files | Verified | independent checker agrees | `assets.unusedSuspects` includes non-code assets beyond Knip's project scope |
+| subpaths | Verified | exact package imports | `assets.unusedSubpaths` covers exact local `imports` keys. Wildcards, conditional maps and external redirects remain unsupported |
+| dependencies | Verified | independent checker agrees | `dependencies.unusedDependencyCandidates` by group |
+| devDependencies | Verified | Knip comparison includes local-only | Same field, default mode only |
+| optionalPeerDependencies | Verified | pnpm catalogs | `dependencies.referencedOptionalPeers` reports imported optional peers. Unreferenced optional peers are allowed |
+| unlisted | Verified | pnpm catalogs | `dependencies.unlistedDependencies` for direct package imports |
+| binaries | Verified | Knip comparison includes local-only | `dependencies.unlistedBinaryCandidates` for literal commands. Platform tool policies can differ |
+| catalog | Verified | pnpm catalogs | `dependencies.unusedCatalogEntries` checks pnpm default and named catalog declarations against workspace package dependency groups |
+| catalogReferences | Verified | pnpm catalogs | `dependencies.catalogIssues` includes missing entries with namespace. Non-manifest references such as overrides need review |
+| unresolved | Verified | pnpm catalogs | `modules.unresolvedImportCandidates` covers a missing relative module |
+| exports | Verified | SVG components | `exports.unusedExports` on reachable modules |
+| types | Verified | named types | `exports.unusedTypes` for a named interface |
+| nsExports | Missing | namespace property and type member | Static properties contribute to ordinary unused exports. No separate namespace-import issue |
+| nsTypes | Missing | namespace property and type member | Static types contribute to ordinary unused types. No separate namespace-import issue |
+| enumMembers | Verified | Knip comparison covers enum | `members.enumMembers` for a workspace import |
+| namespaceMembers | Verified | named types | `members.namespaceMembers` for an exported TypeScript namespace |
+| duplicates | Partial | unknown namespace consumption | `exports.sameSymbolAliases` groups local aliases. Equivalence across re-exports is unverified |
+| cycles | Partial | independent source import analysis | `modules.runtimeCycles` reports runtime strongly connected components. Knip cycle paths and severity are unverified |
+
+When GitHub Actions analysis is enabled, a direct local call passing a path joined under a `RUNNER_TEMP` field can add `possibleCallers` to a dynamic read. The field may belong to a function parameter. A direct or destructured `process.env.GITHUB_EVENT_PATH` can supply a `runtimeOrigin`. Neither hint reads the environment or suppresses warnings.
