@@ -83,13 +83,17 @@ export function analyzeImports(root, graph) {
       }
       if(ts.isImportDeclaration(n)||ts.isExportDeclaration(n)){
         const spec=str(n.moduleSpecifier);
-        if(spec!==null)add(spec,n,Boolean(n.isTypeOnly||n.importClause?.isTypeOnly));
+        const clause=n.importClause;
+        const list=clause?.namedBindings??n.exportClause;
+        const inlineTypes=!clause?.name && list?.elements?.length && list.elements.every(e=>e.isTypeOnly);
+        if(spec!==null)add(spec,n,Boolean(n.isTypeOnly||clause?.isTypeOnly||inlineTypes));
       }else if(ts.isCallExpression(n)&&(n.expression.kind===ts.SyntaxKind.ImportKeyword||["require","import.meta.resolve"].includes(n.expression.getText(sf))||
         (ts.isPropertyAccessExpression(n.expression)&&n.expression.name.text==="resolve"&&
           (n.expression.expression.getText(sf)==="require"||
           (ts.isCallExpression(n.expression.expression)&&n.expression.expression.expression.getText(sf)==="createRequire"))))){
         const spec=str(paths.unwrap(n.arguments[0]));
-        if(spec!==null)add(spec,n,false,ts.isPropertyAccessExpression(n.expression)?"module resolution":undefined);
+        const resolutionOnly=ts.isPropertyAccessExpression(n.expression);
+        if(spec!==null)add(spec,n,resolutionOnly,resolutionOnly?"module resolution":undefined);
         else unknown.push({file,reason:"dynamic module specifier"});
       }
       ts.forEachChild(n,visit);

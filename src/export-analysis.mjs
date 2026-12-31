@@ -13,6 +13,7 @@ const key = (path, name) => JSON.stringify([path, name]);
 export function analyzeExports(root, graph) {
   root = realpathSync(root);
   const known = new Set(Object.keys(graph.used).filter(p => script.test(p)));
+  const opaqueNamespaces=new Map(), duplicateAliases=[];
   const tables = new Map(), stars = [], uses = [], duplicates = [], unknown = [], runtimeClassNames=new Map();
   const pathName = p => relative(root,p).split(sep).join("/");
   const options = {module:ts.ModuleKind.ESNext,moduleResolution:ts.ModuleResolutionKind.Bundler,allowJs:true};
@@ -34,6 +35,7 @@ export function analyzeExports(root, graph) {
   }
   for(const file of [...known].sort()){
     const sf=ts.createSourceFile(file,readFileSync(resolve(root,file),"utf8"),ts.ScriptTarget.Latest,true);
+    const directNames=new Set(), opaque=[];
     const table=new Map();tables.set(file,table);
     const bindingsInFile=staticPaths(sf);
     for(const binding of graph.runtimeBindings??[]){
@@ -44,6 +46,7 @@ export function analyzeExports(root, graph) {
     }
     const loc=n=>sf.getLineAndCharacterOfPosition(n.getStart(sf)).line+1;
     function add(name,n,{typeOnly=false,link=null,local=null}={}){
+      if(local===name && !ts.isExportSpecifier(n))directNames.add(name);
       const value={file,name,line:loc(n),typeOnly,link,local};
       if(table.has(name)){const previous=table.get(name);duplicates.push({file,name,lines:[previous.line,value.line]});}
       else table.set(name,value);
@@ -86,9 +89,15 @@ export function analyzeExports(root, graph) {
       if(!flag(n,ts.SyntaxKind.ExportKeyword))continue;
       const typeOnly=ts.isTypeAliasDeclaration(n)||ts.isInterfaceDeclaration(n);
       if(flag(n,ts.SyntaxKind.DefaultKeyword)){add("default",n,{local:n.name?.text??null,typeOnly});continue;}
+      if(ts.isFunctionDeclaration(n) && !n.body && sf.statements.some(x=>ts.isFunctionDeclaration(x) && x.body && x.name?.text===n.name?.text))continue;
       if(ts.isVariableStatement(n)){
         for(const d of n.declarationList.declarations)bindings(d.name,(name,node)=>add(name,node,{local:name}));
       } else if(n.name&&ts.isIdentifier(n.name)) add(n.name.text,n,{local:n.name.text,typeOnly});
+    }
+    const defaultExport=sf.statements.find(n=>ts.isExportAssignment(n) && !n.isExportEquals);
+    if(defaultExport && ts.isIdentifier(defaultExport.expression)){
+      const name=defaultExport.expression.text;
+      if(directNames.has(name))duplicateAliases.push({file,names:[name,"default"],lines:[table.get(name).line,loc(defaultExport)]});
     }
     function visit(n){
       // A local caller needs the function, even if no importer needs its export.
@@ -100,13 +109,16 @@ export function analyzeExports(root, graph) {
           (item.localCallLines??=[]).push(loc(n));
         }
       }
-      if(ts.isIdentifier(n)&&namespaces.has(n.text)&&!ts.isNamespaceImport(n.parent)){
+      if(ts.isIdentifier(n)&&namespaces.has(n.text)&&!ts.isNamespaceImport(n.parent) &&
+          bindingsInFile.declaration(n)?.kind===ts.SyntaxKind.NamespaceImport){
         const parent=n.parent;
         const set=namespaceUses.get(n.text);
         if(ts.isPropertyAccessExpression(parent)&&parent.expression===n)set.add(parent.name.text);
         else if(ts.isElementAccessExpression(parent)&&parent.expression===n&&str(parent.argumentExpression)!==null)set.add(str(parent.argumentExpression));
         else if(ts.isQualifiedName(parent)&&parent.left===n)set.add(parent.right.text);
-        else set.add("*");
+        else if(ts.isCallExpression(parent) && parent.arguments.includes(n)){
+          opaque.push({file,line:loc(n),namespace:n.text});
+        }else set.add("*");
       }
       if(ts.isPropertyAssignment(n)&&n.name.getText(sf).replace(/^["']|["']$/g,"")==="className"&&str(n.initializer)){
         const name=str(n.initializer),refs=runtimeClassNames.get(name)??[];
@@ -123,6 +135,12 @@ export function analyzeExports(root, graph) {
       ts.forEachChild(n,visit);
     }
     visit(sf);
+    for(const ref of opaque){
+      if(namespaceUses.get(ref.namespace).size)continue;
+      const to=namespaces.get(ref.namespace), refs=opaqueNamespaces.get(to)??[];
+      refs.push(ref);
+      opaqueNamespaces.set(to,refs);
+    }
     for(const [name,to] of namespaces)for(const member of namespaceUses.get(name))uses.push([to,member]);
     // Vite, Wrangler, published entry APIs, and explicitly ignored/manual
     // entries may have consumers outside the static ESM graph.
@@ -150,17 +168,24 @@ export function analyzeExports(root, graph) {
     const record=tables.get(file)?.get(name);
     if(record?.link)uses.push(record.link);
   }
-  const unusedExports=[],unusedTypes=[],sameSymbolAliases=[];
+  const unusedExports=[],unusedTypes=[],nsExports=[],nsTypes=[],sameSymbolAliases=[];
   for(const [file,table] of tables){
     const group=new Map();
     for(const record of table.values()){
       if(record.local){const list=group.get(record.local)??[];list.push(record.name);group.set(record.local,list);}
       if(seen.has(key(file,record.name)))continue;
       const {name,line,typeOnly}=record;
+      // A whole-object argument may be inspected by the callee. Keep these
+      // candidates separate from ordinary unused exports and unknown key reads.
+      const refs=opaqueNamespaces.get(file);
+      if(refs){
+        (typeOnly?nsTypes:nsExports).push({file,name,line,refs});
+        continue;
+      }
       const possibleRuntimeConsumers=runtimeClassNames.get(name);
       (typeOnly?unusedTypes:unusedExports).push({file,name,line,...(record.localCallLines?{localCallLines:record.localCallLines}:{}),...(possibleRuntimeConsumers?{possibleRuntimeConsumers}:{})});
     }
     for(const [symbol,names] of group)if(names.length>1)sameSymbolAliases.push({file,symbol,names});
   }
-  return {unusedExports,unusedTypes,duplicateExports:duplicates,sameSymbolAliases,unknown,coverage:"ESM declarations, named/default imports, re-export propagation, static namespace members and conservative namespace escape/dynamic import consumption; member-level and external package entry analysis pending"};
+  return {unusedExports,unusedTypes,nsExports,nsTypes,duplicateAliases,duplicateExports:duplicates,sameSymbolAliases,unknown,coverage:"ESM declarations, named/default imports, re-export propagation, static namespace members and conservative namespace escape/dynamic import consumption; member-level and external package entry analysis pending"};
 }
