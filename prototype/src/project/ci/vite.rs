@@ -12,31 +12,44 @@ fn source(f: &str) -> bool {
 pub(crate) fn image(f: &str) -> bool {
     f.starts_with("src/assets/")
         && f.rsplit_once('.').is_some_and(|(stem, ext)| {
-            matches!(ext, "png" | "jpg" | "jpeg" | "webp") && private_source(&format!("{stem}.js"))
+            matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "svg")
+                && private_source(&format!("{stem}.js"))
         })
 }
 
-// CSS の高確度判定は単純な宣言と、実際に解決できた同階層の PNG 参照に絞る。
-// エスケープ・コメント・関数・@規則などが残る場合は通常の要確認判定に戻す。
+// 同階層の静的な @import と url() を、実際に解決した辺で照合する。
+// 認識できない関数、エスケープ、コメント、メディア規則は要確認のままにする。
 fn simple_style(g: &Graph, file: &str) -> bool {
-    static URL: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"url\("\./([A-Za-z0-9_-]+\.png)"\)"#).unwrap());
+    static IMPORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"@import\s+(?:"\./([\w-]+\.css)"|'\./([\w-]+\.css)')\s*;"#).unwrap()
+    });
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"url\(\s*(?:"\./([\w-]+\.(?:png|svg|webp))(?:#[\w-]+)?"|'\./([\w-]+\.(?:png|svg|webp))(?:#[\w-]+)?'|\./([\w-]+\.(?:png|svg|webp))(?:#[\w-]+)?)\s*\)"#
+    ).unwrap()
+    });
     static SIMPLE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"\A(?:\s*\.[A-Za-z_-][\w-]*\s*\{(?:\s*[a-z-]+\s*:\s*[a-zA-Z0-9# .%_-]+;)+\s*\})+\s*\z",
-        )
-        .unwrap()
+            r"\A(?:\s*\.[A-Za-z_-][\w-]*(?::hover)?(?:\s*,\s*\.[A-Za-z_-][\w-]*(?::hover)?)*\s*\{(?:\s*[a-z-]+\s*:\s*[a-zA-Z0-9# .%_-]+;)+\s*\})+\s*\z",
+        ).unwrap()
     });
     let Ok(text) = read(file) else {
         return false;
     };
-    URL.captures_iter(&text).all(|c| {
-        g.edges.contains(&(
-            file.to_string(),
-            format!("src/assets/{}", &c[1]),
-            "CSS".into(),
-        ))
-    }) && SIMPLE.is_match(&URL.replace_all(&text, "image"))
+    let resolved = |c: regex::Captures<'_>| {
+        c.iter().skip(1).flatten().next().is_some_and(|m| {
+            g.edges.contains(&(
+                file.to_string(),
+                format!("src/assets/{}", m.as_str()),
+                "CSS".into(),
+            ))
+        })
+    };
+    let rules = IMPORT.replace_all(&text, "");
+    IMPORT.captures_iter(&text).all(resolved)
+        && URL.captures_iter(&rules).all(resolved)
+        && ((!text.trim().is_empty() && rules.trim().is_empty())
+            || SIMPLE.is_match(&URL.replace_all(&rules, "image")))
 }
 
 fn style(file: &str) -> bool {
@@ -143,6 +156,17 @@ pub(crate) fn react_config(file: &str) -> bool {
     read(file).is_ok_and(|s| CONFIG.is_match(&s))
 }
 
+// 公開先を無効にするだけの設定。独自のルートやプラグインは受け付けない。
+pub(in crate::project) fn disabled_public(file: &str) -> bool {
+    static CONFIG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"(?x)\A\s*(?:export\s+default\s*\{\s*publicDir\s*:\s*false\s*,?\s*\}|import\s*\{\s*defineConfig\s*\}\s*from\s*(?:"vite"|'vite')\s*;?\s*export\s+default\s+defineConfig\(\s*\{\s*publicDir\s*:\s*false\s*,?\s*\}\s*\))\s*;?\s*\z"#
+    ).unwrap()
+    });
+    matches!(file, "vite.config.ts" | "vite.config.js")
+        && read(file).is_ok_and(|s| CONFIG.is_match(&s))
+}
+
 pub(super) fn boundary(g: &Graph, pkg: &Value) -> std::result::Result<String, String> {
     if !manifest(pkg) {
         return Err("unsupported Vite scripts or package settings".into());
@@ -155,6 +179,10 @@ pub(super) fn boundary(g: &Graph, pkg: &Value) -> std::result::Result<String, St
             if !g.vite_simple.contains(f) || !stems.insert(f.rsplit_once('.').unwrap().0) {
                 return Err(format!("unsupported syntax or ambiguous module in {f}"));
             }
+        } else if f.ends_with(".svg") && image(f) {
+            if !g.vite_simple.contains(f) {
+                return Err(format!("unverified SVG {f}"));
+            }
         } else if style(f) {
             if !simple_style(g, f) {
                 return Err(format!("unverified stylesheet {f}"));
@@ -162,7 +190,7 @@ pub(super) fn boundary(g: &Graph, pkg: &Value) -> std::result::Result<String, St
         } else if is_vite(f)
             && !config
             && matches!(f.as_str(), "vite.config.ts" | "vite.config.js")
-            && react_config(f)
+            && (react_config(f) || disabled_public(f))
         {
             config = true;
         } else if !image(f)

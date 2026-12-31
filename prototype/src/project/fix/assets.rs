@@ -1,4 +1,4 @@
-// 独自設定のない Vite 専用。公開ディレクトリとソース側の資材を区別する。
+// 公開先が既定または無効な Vite 専用。公開ディレクトリとソース側の資材を区別する。
 use super::*;
 use std::io::Read;
 
@@ -6,7 +6,7 @@ pub(in crate::project) fn asset(path: &str) -> bool {
     path.strip_prefix("src/assets/")
         .and_then(|p| p.rsplit_once('.'))
         .is_some_and(|(stem, ext)| {
-            matches!(ext, "png" | "css")
+            matches!(ext, "png" | "css" | "svg" | "webp")
                 && !stem.is_empty()
                 && stem
                     .bytes()
@@ -22,7 +22,9 @@ pub(super) fn profile(files: &HashSet<String>) -> bool {
 }
 
 pub(super) fn allowed(path: &str) -> bool {
-    asset(path) || matches!(path, "public/favicon.ico" | "public/apple-touch-icon.png")
+    asset(path)
+        || ci::vite::disabled_public(path)
+        || matches!(path, "public/favicon.ico" | "public/apple-touch-icon.png")
 }
 
 pub(super) fn run(
@@ -46,7 +48,9 @@ pub(super) fn run(
         || !g.diagnostics.is_empty()
         || !g.writes.is_empty()
         || !g.untracked_reads.is_empty()
-        || !g.imports.is_empty()
+        || g.imports
+            .iter()
+            .any(|(file, name)| name != "vite" || !ci::vite::disabled_public(file))
         || g.files
             .iter()
             .any(|f| source(f) && !g.vite_simple.contains(f))
@@ -76,7 +80,15 @@ pub(super) fn run(
         let mut original = pin(file)?;
         let mut bytes = Vec::new();
         original.read_to_end(&mut bytes)?;
-        if file.ends_with(".png") && !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if file.ends_with(".png") && !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            || file.ends_with(".webp")
+                && !(bytes.starts_with(b"RIFF")
+                    && matches!(
+                        bytes.get(8..16),
+                        Some(b"WEBPVP8 " | b"WEBPVP8L" | b"WEBPVP8X")
+                    )
+                    && u32::from_le_bytes(bytes[4..8].try_into()?) as usize == bytes.len() - 8)
+        {
             return Err("unknown image format".into());
         }
         pinned.push((file, bytes, original));

@@ -15,6 +15,7 @@ oxc_syntax = "0.165.1"
 nodejs-built-in-modules = "1"
 oxc_resolver = "11.25.1"
 regex = "1"
+roxmltree = "0.21"
 json-strip-comments = "3"
 serde_json = "1"
 

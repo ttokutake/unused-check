@@ -935,3 +935,33 @@ test("Vite の独自ルート以外の暗黙アイコンは使用済みにしな
   assert.deepEqual(r.unusedSuspects,["public/favicon.ico","web/static/favicon.ico","web/static/spare.png"]);
   assert.match(r.used["web/static/apple-touch-icon.png"].at(-1).why,/browser fallback/);
 });
+
+test("CSS から参照する SVG 内の画像と別 SVG の断片を追跡し、SVG を HTML 入口にしない",()=>{
+  const f=fixture({
+    "package.json":'{"scripts":{"build":"vite build"}}',
+    "index.html":'<script type="module" src="/src/start.ts"></script>',
+    "src/start.ts":'import "./style.css";',
+    "src/style.css":'.hero { background:url(./sprite.svg#mark); }',
+    "src/sprite.svg":'<svg xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="./used.svg#dot"/><image href="./live.png"/><path fill="url(./paint.svg#blue)"/></svg>',
+    "src/used.svg":"<svg/>","src/live.png":"png","src/paint.svg":"<svg/>",
+    "src/spare.svg":'<svg><image href="./spare.png"/></svg>',"src/spare.png":"png"
+  });
+  const r=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(r.candidates,["src/spare.png","src/spare.svg"]);
+  for(const name of ["used.svg","live.png","paint.svg"])
+    assert.deepEqual(r.used["src/"+name].map(x=>x.file),["index.html","src/start.ts","src/style.css","src/sprite.svg","src/"+name]);
+});
+
+test("SVG の style 内の @import は表示方法に依存する参照として扱う",()=>{
+  for(const spec of ['"./palette.css"','url("./palette.css")']){
+    const f=fixture({
+      "index.html":'<script type="module" src="/src/main.ts"></script>',
+      "src/main.ts":'import "./assets/theme.svg";',
+      "src/assets/theme.svg":'<svg xmlns="http://www.w3.org/2000/svg"><style>/* @import "./spare.css"; */ @import '+spec+';</style></svg>',
+      "src/assets/palette.css":".palette { color: red; }","src/assets/spare.css":".spare { color: blue; }"
+    });
+    const r=analyze(f.root,{tracked:f.tracked});
+    assert.deepEqual(r.candidates,["src/assets/spare.css"]);
+    assert.match(r.used["src/assets/palette.css"].at(-1).why,/SVG display-dependent/);
+  }
+});

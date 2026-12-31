@@ -92,6 +92,7 @@ export function analyze(root, {
   const manifests=new Set(), writes=[];
   function ref(from, to, reason) {
     if(!files.has(to)) return;
+    if(/\.svg$/i.test(from))reason+=" (SVG display-dependent)";
     if(reason.startsWith("HTML manifest") && /\.json$/i.test(to))manifests.add(to);
     const m=edges.get(from)??new Map(); if(!m.has(to)) m.set(to,reason); edges.set(from,m);
   }
@@ -154,6 +155,7 @@ export function analyze(root, {
     tree.walkAtRules("import",a=>{const nodes=valueParser(a.params).nodes;const n=nodes[0];if(n?.type==="string")resolveRef(from,n.value,"CSS @import");else urls(a.params,"CSS @import");});
   }
   function html(from, source) {
+    const svg=/\.svg$/i.test(from);
     const links=new Set();
     function visit(n,inert=false) {
       if(!inert && n.tagName==="link" && n.attrs.some(a=>a.name==="href" && a.value.trim())){
@@ -163,9 +165,11 @@ export function analyze(root, {
       for(const a of n.attrs??[]) {
         if(n.tagName==="link" && a.name==="href" && n.attrs.some(x=>x.name==="rel" && /(?:^|\s)manifest(?:\s|$)/i.test(x.value)))
           resolveRef(from,a.value,"HTML manifest");
-        else if(["src","href","poster","data","xlink:href"].includes(a.name))resolveRef(from,a.value,"HTML "+a.name);
+        else if(["src","href","poster","data","xlink:href"].includes(a.name))resolveRef(from,a.value,(svg?"SVG ":"HTML ")+a.name);
         if(a.name==="srcset") for(const part of a.value.split(","))resolveRef(from,part.trim().split(/\s+/)[0],"HTML srcset");
         if(a.name==="style")css(from,"x{"+a.value+"}");
+        if(svg && ["fill","stroke","mask","filter","clip-path"].includes(a.name))
+          css(from,"x{"+a.name+":"+a.value+"}");
       }
       if(n.tagName==="style")css(from,n.childNodes?.map(x=>x.value??"").join("")??"");
       for(const child of n.childNodes??[])visit(child,inert);
@@ -179,7 +183,7 @@ export function analyze(root, {
     }
     visit(doc);
     if((model.containingPackage(from)?.dir??".")!==".")return;
-    pages.set(from,links);
+    if(!svg)pages.set(from,links);
   }
   function js(from, source) {
     const sf=ts.createSourceFile(from,source,ts.ScriptTarget.Latest,true);
@@ -440,7 +444,7 @@ export function analyze(root, {
     try {
       if(code.test(f))js(f,text(f));
       else if(/\.css$/i.test(f))css(f,text(f));
-      else if(/\.html?$/i.test(f))html(f,text(f));
+      else if(/\.(?:html?|svg)$/i.test(f))html(f,text(f));
       else if(model.packages.has(posix.dirname(f))&&posix.basename(f)==="package.json"){const scripts=JSON.parse(text(f)).scripts;for(const s of Object.values(scripts??{}))command(f,s,posix.dirname(f));conventionalTests(f,scripts);}
       else if(/(?:^|\/)tsconfig(?:\.[\w-]+)?\.json$/.test(f)){
         const parsed=ts.parseConfigFileTextToJson(f,text(f));

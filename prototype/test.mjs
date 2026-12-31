@@ -1870,3 +1870,85 @@ test("Vite の未コミット変更やリンクを資材削除で失わない",t
   assert.equal(run("--autofix").status,2);
   assert.equal(git("diff","--name-only"),"");
 });
+
+const dotSvg='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><circle id="dot" cx="6" cy="6" r="4" fill="#123"/></svg>';
+const webp=Buffer.from("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA","base64");
+const sprites={
+  "package.json":JSON.stringify(vitePackage),"index.html":viteFiles["index.html"],
+  "vite.config.ts":'import { defineConfig } from "vite"; export default defineConfig({ publicDir: false });',
+  "src/main.ts":'import "./assets/live.css";',
+  "src/assets/live.css":'@import "./palette.css"; .hero, .detail:hover { background: url(./sprite.svg#mark) center no-repeat; }',
+  "src/assets/palette.css":".title { background: url('./used.webp'); }",
+  "src/assets/sprite.svg":'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><image href="./live.png"/><use xlink:href="./used.svg#dot"/></svg>',
+  "src/assets/live.png":pixel,"src/assets/used.svg":dotSvg,"src/assets/used.webp":webp,
+  "src/assets/old.svg":dotSvg,"src/assets/old.webp":webp
+};
+
+test("SVG の href と xlink:href、CSS の間接利用は残し、孤立した SVG と WebP だけを外す",t=>{
+  const {inspect,git,unchanged}=committed(t,sprites,false);
+  const old=["src/assets/old.svg","src/assets/old.webp"];
+  const before=inspect(1);
+  assert.deepEqual(before.unused,old);
+  assert.deepEqual(before.edges.filter(e=>e[2]==="SVG href").map(e=>e[1]).sort(),["src/assets/live.png","src/assets/used.svg"]);
+  assert.equal(inspect(1,"--ci").errors,2);
+  const plan=inspect(0,"--preview");
+  unchanged();
+  assert.deepEqual(plan.changes.map(x=>x.file).sort(),old);
+  assert.deepEqual(inspect(0,"--autofix"),{...plan,applied:true});
+  assert.deepEqual(git("diff","--name-only").trim().split(/\r?\n/),old);
+  assert.deepEqual(inspect(0).edges,before.edges);
+  assert.equal(inspect(0,"--ci").errors,0);
+  assert.deepEqual(inspect(0,"--autofix").changes,[]);
+  const linked=committed(t,{...sprites,"vite.config.ts":"export default {publicDir:false};",
+    "src/main.ts":sprites["src/main.ts"]+'import "./assets/old.svg";import "./assets/old.webp";'
+  },false);
+  assert.deepEqual(linked.inspect(0,"--autofix").changes,[]);
+  linked.unchanged();
+});
+
+test("複雑な SVG でも参照の根拠を残し、未知の参照・外部公開・除外では削除しない",t=>{
+  const file="src/assets/old.svg",css="src/assets/live.css",config="vite.config.ts";
+  for(const change of [
+    {"src/assets/sprite.svg":sprites["src/assets/sprite.svg"].replace("</svg>",'<path fill="url(./paint.svg#ink)"/></svg>'),"src/assets/paint.svg":dotSvg},
+    {[file]:'<svg><script>fetch(name)</script></svg>'},
+    {[file]:'<svg><use href="./missing.svg#id"/></svg>'},
+    {[file]:'<svg><image href="https://example.invalid/icon.png"/></svg>'},
+    {[file]:'<svg onload="run()"/>'},
+    {[file]:'<svg><path></svg>'},
+    {[file]:'<!DOCTYPE svg SYSTEM "https://example.invalid/test.dtd"><svg/>'},
+    {[file]:'<!-- unused-check:ignore-file 別経路 -->'+dotSvg},
+    {"src/assets/old.webp":pixel},
+    {"src/main.ts":sprites["src/main.ts"]+'import.meta.glob("./assets/*.svg");'},
+    {[css]:sprites[css]+'.old { background: var(--icon); }'},
+    {[css]:sprites[css]+'@import "./missing.css";'},
+    {[config]:'export default {publicDir:"src/assets"};'},
+    {[config]:'export default {publicDir:false,plugins:[custom()]};'},
+    {"package.json":JSON.stringify({...vitePackage,exports:"./src/assets/old.svg"})},
+    {".unused-check-ignore":file+" # 外部参照"}
+  ]){
+    const {inspect,run,unchanged}=committed(t,{...sprites,...change},false);
+    if(change["src/assets/paint.svg"])assert.ok(inspect(1).edges.some(([a,b])=>a==="src/assets/sprite.svg" && b==="src/assets/paint.svg"));
+    assert.equal(run("--autofix").status,2,JSON.stringify(change));
+    unchanged();
+  }
+});
+
+test("SVG の style からだけ参照される CSS は両方の @import 形式で保護する",t=>{
+  for(const spec of ['"./palette.css"','url("./palette.css")']){
+    const from="src/assets/theme.svg",to="src/assets/palette.css",spare="src/assets/spare.css";
+    const {inspect,unchanged,run}=committed(t,{
+      "package.json":JSON.stringify(vitePackage),"index.html":viteFiles["index.html"],
+      "src/main.ts":'import "./assets/theme.svg";',
+      [from]:'<svg xmlns="http://www.w3.org/2000/svg">\n<style>/* @import "./spare.css"; */ @import '+spec+';</style></svg>',
+      [to]:".palette { color: red; }",[spare]:".spare { color: blue; }"
+    },false);
+    const graph=inspect(1);
+    assert.deepEqual(graph.unused,[spare]);
+    assert.ok(graph.edges.some(([a,b])=>a===from && b===to));
+    const report=inspect(1,"--ci");
+    assert.deepEqual(report.findings.map(x=>[x.file,x.confidence]),[[spare,"review"]]);
+    assert.deepEqual(report.referenceEvidence,[{file:from,line:2,kind:"svg-display-dependent",detail:"./palette.css"}]);
+    assert.equal(run("--autofix").status,2);
+    unchanged();
+  }
+});

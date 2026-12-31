@@ -588,6 +588,7 @@ impl Graph {
             .collect();
         let layout = match configs.as_slice() {
             [] if build == Some("vite build") => Some((String::new(), Some("public".into()))),
+            [f] if ci::vite::disabled_public(f) => Some((String::new(), None)),
             [f] if ci::vite::react_config(f) => Some((String::new(), Some("public".into()))),
             [f] => proof::vite_layout(&read(f)?),
             _ => None,
@@ -734,6 +735,133 @@ impl Graph {
             self.ignored.insert(f.into());
         }
     }
+    // CSS のコメントや文字列内の見かけの参照は除く。@import url(...) も通常の URL として拾う。
+    fn css_refs(text: &str) -> impl Iterator<Item = &str> {
+        static REF: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(
+            r#"(?is)/\*.*?\*/|(?:url\(\s*["']?|@import\s+["'])([^"'\s)]+)|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'"#
+        ).unwrap()
+        });
+        REF.captures_iter(text)
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+    }
+
+    // SVG を画像として表示する場合、外部ファイルの取得は制限され得る。
+    // ソース上の参照として保護し、実際に通信したとは判定しない。
+    fn svg_link(&mut self, f: &str, node: roxmltree::Node<'_, '_>, url: &str, kind: &str) -> bool {
+        if self.connect(f, f, url, kind) {
+            let line = node.document().text_pos_at(node.range().start).row as usize;
+            self.references
+                .insert((f.into(), line, "svg-display-dependent", url.into()));
+            return true;
+        }
+        false
+    }
+
+    // XML を実行せずに直接参照を記録する。未知の要素があっても既知の辺は残す。
+    fn svg(&mut self, f: &str, text: &str) {
+        use std::sync::LazyLock;
+        static LOCAL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^(?:\./)?[a-zA-Z0-9_-]+\.(?:svg|png|webp)(?:#[\w-]+)?$").unwrap()
+        });
+        let options = roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 50_000,
+            ..Default::default()
+        };
+        let Ok(doc) = roxmltree::Document::parse_with_options(text, options) else {
+            return;
+        };
+        let mut simple = doc.root_element().tag_name().name() == "svg" && !text.contains("<!");
+        for node in doc.descendants() {
+            if node.is_comment() {
+                self.directive(f, node.text().unwrap_or_default(), text, node.range().start);
+            }
+            if node.is_pi() || node.is_text() && !node.text().unwrap_or_default().trim().is_empty()
+            {
+                simple = false;
+            }
+            if !node.is_element() {
+                continue;
+            }
+            let tag = node.tag_name();
+            simple &= matches!(tag.namespace(), None | Some("http://www.w3.org/2000/svg"))
+                && matches!(
+                    tag.name(),
+                    "svg"
+                        | "g"
+                        | "path"
+                        | "circle"
+                        | "rect"
+                        | "ellipse"
+                        | "line"
+                        | "polygon"
+                        | "polyline"
+                        | "use"
+                        | "image"
+                );
+            if tag.name() == "style" {
+                let css: String = node
+                    .children()
+                    .filter(|n| n.is_text())
+                    .filter_map(|n| n.text())
+                    .collect();
+                for url in Self::css_refs(&css) {
+                    self.svg_link(f, node, url, "SVG style");
+                }
+            }
+            for attr in node.attributes() {
+                let value = attr.value().trim();
+                if attr.name() == "href" {
+                    if !value.starts_with('#') {
+                        let found = self.svg_link(f, node, value, "SVG href");
+                        simple &= found && LOCAL.is_match(value);
+                    }
+                    simple &= matches!(tag.name(), "use" | "image")
+                        && matches!(
+                            attr.namespace(),
+                            None | Some("http://www.w3.org/1999/xlink")
+                        );
+                    continue;
+                }
+                for url in Self::css_refs(value) {
+                    self.svg_link(f, node, url, "SVG url()");
+                }
+                simple &= attr.namespace().is_none()
+                    && matches!(
+                        attr.name(),
+                        "id" | "viewBox"
+                            | "width"
+                            | "height"
+                            | "x"
+                            | "y"
+                            | "x1"
+                            | "x2"
+                            | "y1"
+                            | "y2"
+                            | "cx"
+                            | "cy"
+                            | "rx"
+                            | "ry"
+                            | "r"
+                            | "d"
+                            | "points"
+                            | "fill"
+                            | "stroke"
+                            | "stroke-width"
+                            | "fill-rule"
+                            | "opacity"
+                    )
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b" ,.#%+-_".contains(&b));
+            }
+        }
+        if simple {
+            self.vite_simple.insert(f.into());
+        }
+    }
+
     fn asset(&mut self, f: &str, s: &str) -> Result<()> {
         if f.ends_with(".webmanifest") {
             let data: Value = serde_json::from_str(s)?;
@@ -776,9 +904,8 @@ impl Graph {
                     self.link(f, f, url, "HTML");
                 }
             } else {
-                let css = Regex::new(r#"(?i)(?:url\(\s*["']?|@import\s+["'])([^"'\s)]+)"#)?;
-                for c in css.captures_iter(&clean) {
-                    self.link(f, f, &c[1], "CSS");
+                for url in Self::css_refs(&clean) {
+                    self.link(f, f, url, "CSS");
                 }
             }
         }
@@ -1525,6 +1652,9 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
                 }
                 _ => g.module(&f, &read(&f)?, ci_mode)?,
             }
+        }
+        if f.ends_with(".svg") {
+            g.svg(&f, &read(&f)?);
         }
         if asset {
             g.asset(&f, &read(&f)?)?
