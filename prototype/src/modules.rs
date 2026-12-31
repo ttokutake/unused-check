@@ -33,6 +33,51 @@ fn access(sem: &Semantic, symbol: SymbolId, record: &ModuleRecord) -> Set<String
         for r in sem.symbol_references(symbol) {
             let span = sem.reference_span(r);
             let field = match sem.nodes().parent_kind(r.node_id()) {
+                // Destructuring reads source keys, regardless of local names or defaults.
+                AstKind::VariableDeclarator(v)
+                    if v.init.as_ref().is_some_and(|init| init.span() == span)
+                        && let BindingPattern::ObjectPattern(pattern) = &v.id =>
+                {
+                    if pattern.rest.is_some() {
+                        fields.insert("*".to_string());
+                    }
+                    for prop in &pattern.properties {
+                        fields.insert(
+                            prop.key
+                                .static_name()
+                                .and_then(|s| s.as_str().map(str::to_owned))
+                                .unwrap_or_else(|| "*".into()),
+                        );
+                    }
+                    continue;
+                }
+                AstKind::AssignmentExpression(a)
+                    if a.right.span() == span
+                        && let AssignmentTarget::ObjectAssignmentTarget(pattern) = &a.left
+                        && matches!(
+                            sem.nodes()
+                                .ancestor_kinds(a.node_id.get())
+                                .find(|k| !matches!(k, AstKind::ParenthesizedExpression(_))),
+                            Some(AstKind::ExpressionStatement(_))
+                        ) =>
+                {
+                    if pattern.rest.is_some() {
+                        fields.insert("*".to_string());
+                    }
+                    for prop in &pattern.properties {
+                        fields.insert(match prop {
+                            AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                                p.binding.name.to_string()
+                            }
+                            AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => p
+                                .name
+                                .static_name()
+                                .and_then(|s| s.as_str().map(str::to_owned))
+                                .unwrap_or_else(|| "*".into()),
+                        });
+                    }
+                    continue;
+                }
                 AstKind::VariableDeclarator(v)
                     if v.init.as_ref().is_some_and(|init| init.span() == span)
                         && let BindingPattern::BindingIdentifier(id) = &v.id

@@ -1,7 +1,7 @@
 // unused-check:keep Native probe test entry in CI
 import assert from "node:assert/strict";
 import {execFileSync,spawnSync} from "node:child_process";
-import {mkdirSync,mkdtempSync,writeFileSync,renameSync,rmSync,readFileSync} from "node:fs";
+import {mkdirSync,mkdtempSync,writeFileSync,renameSync,rmSync,symlinkSync,readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {delimiter,dirname,join,resolve} from "node:path";
 import {fileURLToPath} from "node:url";
@@ -60,11 +60,14 @@ function project(t){
   }
   function check(expected,...args){
     execFileSync("git",["add","."],{cwd});
+    return inspect(expected,...args);
+  }
+  function inspect(expected,...args){
     const result=spawnSync(native,["--project",...args],{cwd,encoding:"utf8"});
     assert.equal(result.status,expected,result.stderr||result.stdout);
     return JSON.parse(result.stdout);
   }
-  return {put,check,cwd};
+  return {put,check,cwd,inspect};
 }
 
 test("project roots require a command or config and trace generated Worker imports",t=>{
@@ -472,4 +475,83 @@ test("local const chains narrow enum usage while mutable, exported and dynamic a
     use(code);
     assert.deepEqual(check(0).modules.issues.enumMembers??[],[],code);
   }
+});
+
+test("object patterns consume original keys across const aliases and namespace imports",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"main":"app.ts"}');
+  put("colors.ts","export enum Color {Green,Red,Blue}");
+  put("tools.ts","export const used=1,spare=2;");
+  const run=code=>{
+    put("app.ts",'import {Color} from "./colors"; import * as tools from "./tools"; const c=Color; const {used:spare}=tools; '+code);
+    const issues=check(0).modules.issues;
+    assert.deepEqual(issues.exports.map(x=>x.name),["spare"]);
+    return (issues.enumMembers??[]).map(x=>x.name);
+  };
+  assert.deepEqual(run('const {Green:Red=1,["Blue"]:b}=c;'),["Red"]);
+  assert.deepEqual(run("let Green,b; ({Green,Blue:b}=c);"),["Red"]);
+  assert.deepEqual(run("const {Green,...rest}=c; consume(rest);"),[]);
+  assert.deepEqual(run("const {[key]:selected}=c;"),[]);
+  assert.deepEqual(run("let Green; consume(({Green}=c));"),[]);
+});
+
+test("verify outputs inspects only metadata and never changes graph reachability",t=>{
+  const {put,check,cwd,inspect:readIndex}=project(t);
+  put("package.json",'{"main":"app.js","scripts":{"build":"node build.mjs"}}');
+  put("app.js",'import "./out/data";');
+
+  put("build.mjs",'import {mkdirSync,writeFileSync} from "node:fs";mkdirSync("out");writeFileSync("out/data.js","export default 1");');
+  const base=check(0);
+  const inspect=status=>{
+    const report=readIndex(0,"--verify-outputs");
+    assert.deepEqual(report.possibleOutputs,[{...base.possibleOutputs[0],status}]);
+    assert.deepEqual({...report,possibleOutputs:base.possibleOutputs},base);
+  };
+  inspect("missing");
+  // Execute only this synthetic fixture. The analyzer never starts the writer.
+  execFileSync(process.execPath,["build.mjs"],{cwd});
+  inspect("present");
+  assert.deepEqual(readIndex(0),base);
+  const out=join(cwd,"out");
+  renameSync(out,join(cwd,"out-copy"));
+  if(process.platform!=="win32"){
+    symlinkSync("out-copy",out,"dir");
+    inspect("unknown");
+  }else{
+    mkdirSync(join(out,"data.js"),{recursive:true});
+    inspect("unknown");
+  }
+});
+
+test("workflow run scalars keep command boundaries and skip other YAML values",t=>{
+  const {put,check}=project(t);
+  const workflow=".github/workflows/test.yml";
+  put("package.json","{}");
+  put(workflow,[
+    "env:","  EXAMPLE: |","    node decoy.js","    run: node decoy.js",
+    "jobs:","  ci:","    steps:","      - run: >-","          node","          folded.js",
+    "      - name: Checks","        run: |","          DIR=scripts",'          node "$DIR/check.js"',
+    "          node plain.js","        env:","          X: node decoy.js",
+    "      - run: 'node quoted.js'"
+  ].join("\n"));
+  for(const f of ["decoy.js","folded.js","scripts/check.js","plain.js","quoted.js"])put(f);
+  const result=check(1);
+  assert.deepEqual(result.unused,["decoy.js"]);
+  assert.deepEqual(result.unresolved,[]);
+  assert.equal(check(1,"--no-actions").unused.length,6);
+});
+
+test("only literal shell assignments resolve and other expansions remain warnings",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({scripts:{
+    run:'DIR=src && node "${DIR}/entry.js"',
+    example:"node '$DIR/decoy.js'",
+    external:'node "$HOME/private.js"',
+    changed:"DIR=src; DIR=$OTHER; node $DIR/decoy.js"
+  }}));
+  put("src/entry.js");
+  put("src/decoy.js");
+  const result=check(1);
+  assert.deepEqual(result.unused,["src/decoy.js"]);
+  assert.deepEqual(result.unresolved.map(x=>x[2]),["dynamic script target in scripts.changed","dynamic script target in scripts.external"]);
 });
