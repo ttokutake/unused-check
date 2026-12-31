@@ -131,6 +131,21 @@ fn settings(g: &Graph, helper: bool) -> Result<()> {
     {
         return Err("unsupported private React package or scripts".into());
     }
+    typescript(helper, false)?;
+    if g.files.contains("pnpm-workspace.yaml") {
+        let simple =
+            Regex::new(r"^minimumReleaseAge(?:Strict|IgnoreMissingTime)?: (?:\d+|true|false)$")?;
+        if !read("pnpm-workspace.yaml")?
+            .lines()
+            .all(|s| simple.is_match(s))
+        {
+            return Err("unsupported workspace".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn typescript(helper: bool, worker: bool) -> Result<()> {
     let ts: Value = serde_json::from_str(&read("tsconfig.json")?)?;
     let o = &ts["compilerOptions"];
     if helper
@@ -145,8 +160,10 @@ fn settings(g: &Graph, helper: bool) -> Result<()> {
     if !ts.as_object().is_some_and(|m| m.len() == 2)
         || !ts["include"].as_array().is_some_and(|a| {
             a.contains(&json!("src"))
-                && a.iter()
-                    .all(|s| matches!(s.as_str(), Some("src" | "server" | "e2e" | "*.config.ts")))
+                && a.iter().all(|s| {
+                    (worker && s == "tests")
+                        || matches!(s.as_str(), Some("src" | "server" | "e2e" | "*.config.ts"))
+                })
         })
         || o["strict"] != true
         || o["noEmit"] != true
@@ -177,20 +194,10 @@ fn settings(g: &Graph, helper: bool) -> Result<()> {
     {
         return Err("unsupported TypeScript boundary".into());
     }
-    if g.files.contains("pnpm-workspace.yaml") {
-        let simple =
-            Regex::new(r"^minimumReleaseAge(?:Strict|IgnoreMissingTime)?: (?:\d+|true|false)$")?;
-        if !read("pnpm-workspace.yaml")?
-            .lines()
-            .all(|s| simple.is_match(s))
-        {
-            return Err("unsupported workspace".into());
-        }
-    }
     Ok(())
 }
 
-fn keys(object: &oxc_ast::ast::ObjectExpression, allowed: &[&str]) -> bool {
+pub(super) fn keys(object: &oxc_ast::ast::ObjectExpression, allowed: &[&str]) -> bool {
     use oxc_ast::ast::ObjectPropertyKind;
     let mut seen = BTreeSet::new();
     object.properties.iter().all(|p| {
