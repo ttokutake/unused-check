@@ -1632,3 +1632,80 @@ test("外部ツールのパス解決と動的なモジュール利用を区別�
     unchanged();
   }
 });
+
+const workerPackage={...reactManifest,scripts:{build:"vite build && node scripts/pack.mjs",test:"vitest run tests",typecheck:"tsc --noEmit"},
+  devDependencies:{...reactManifest.devDependencies,vitest:"1.0.0"}};
+const workerApp={
+  ...reactApp,
+  "src/state.ts":reactApp["src/state.ts"].slice(7),
+  "package.json":JSON.stringify(workerPackage),
+  "tsconfig.json":JSON.stringify({...JSON.parse(reactApp["tsconfig.json"]),include:["src","server","tests","*.config.ts"]}),
+  ".github/workflows/test.yml":"on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm typecheck\n      - run: pnpm test\n      - run: pnpm build\n",
+  "wrangler.jsonc":JSON.stringify({main:".output/entry.mjs"}),
+  "vite.config.ts":[
+    'import react from "@vitejs/plugin-react";',
+    'import { build, defineConfig } from "vite";',
+    'export default defineConfig({build:{manifest:true},plugins:[react(),{name:"local",configureServer(){return build({configFile:false,build:{ssr:"server/worker.ts",write:false}})}}]});'
+  ].join("\n"),
+  "scripts/pack.mjs":[
+    'import { mkdirSync, writeFileSync } from "node:fs";',
+    'mkdirSync(".output",{recursive:true});',
+    'const files={};',
+    'writeFileSync(".output/entry.mjs",`import worker from "../server/worker.ts";const files=${JSON.stringify(files)};export default {fetch(req,env){return worker.fetch(req,env,files)}};`);'
+  ].join("\n"),
+  "server/worker.ts":'import { Router } from "./routes.ts"; export default {fetch(){return new Router().run(true)}};',
+  "server/routes.ts":'// 応答\r\nexport function respond(code:number){return new Response(null,{status:code})}\r\nexport class Router {run(ok:boolean){\r\nif(ok)return respond(200);\r\nreturn respond(404)}}',
+  "tests/routes.test.ts":'import entry from "../server/worker.ts";void entry;import {test} from "vitest"; import { Router } from "../server/routes.ts"; test("example",()=>{new Router().run(false)});'
+};
+
+test("Worker とテストが生成するクラスの内部呼び出しと公開を維持する",t=>{
+  const {inspect,cwd,unchanged,git}=committed(t,workerApp,false);
+  const before=inspect(1,"--ci");
+  assert.equal(before.findings[0].detail,"respond");
+  const plan=inspect(0,"--preview");
+  unchanged();
+  const [item]=plan.changes;
+  assert.equal(plan.changes.length,1);
+  assert.equal(item.class,"Router");
+  assert.equal(item.entry,"server/worker.ts");
+  assert.deepEqual(item.localUseLines,[4,5]);
+  assert.deepEqual(item.edits,[{name:"respond",line:2,byte:Buffer.byteLength("// 応答\r\n"),remove:"export "}]);
+  assert.deepEqual(inspect(0,"--autofix"),{...plan,applied:true});
+  assert.equal(git("diff","--name-only").trim(),"server/routes.ts");
+  assert.equal(readFileSync(join(cwd,item.file),"utf8"),workerApp[item.file].replace("export function","function"));
+  assert.equal(inspect(0,"--ci").errors,0);
+  assert.deepEqual(inspect(0,"--autofix").changes,[]);
+});
+
+test("Worker の生成契約、クラス外の利用、公開範囲、動的参照が不確かなら変更しない",t=>{
+  const file="server/routes.ts",code=workerApp[file],pack=workerApp["scripts/pack.mjs"],vite=workerApp["vite.config.ts"];
+  for(const change of [
+    {"package.json":JSON.stringify({...workerPackage,exports:"./server/routes.ts"})},
+    {"wrangler.jsonc":JSON.stringify({main:".output/other.mjs"})},
+    {"scripts/pack.mjs":pack.replace("writeFileSync(\"","if(flag) writeFileSync(\"")},
+    {"scripts/pack.mjs":pack.replace("JSON.stringify(files)","generate()")},
+    {"scripts/pack.mjs":pack.replace("worker.fetch","other.fetch")},
+    {"wrangler.jsonc":JSON.stringify({main:".output/entry.mjs",env:{staging:{main:"other.ts"}}})},
+    {"scripts/pack.mjs":pack.replace("../server/worker.ts","../server/routes.ts")},
+    {"vite.config.ts":vite.replace("server/worker.ts","server/routes.ts")},
+    {"vite.config.ts":vite.replace("configureServer","transform")},
+    {"vite.config.ts":vite.replace("return build","return true}}]});function unused(){return build").replace("}})}}]});","}})}")},
+    {"tests/routes.test.ts":workerApp["tests/routes.test.ts"]+'import {createRequire} from "node:module";createRequire(import.meta.url)(path);'},
+    {"src/start.tsx":workerApp["src/start.tsx"]+'const load=import.meta.glob;load("../server/*");'},
+    {"tests/routes.test.ts":workerApp["tests/routes.test.ts"].replace("new Router().run(false)","void Router")},
+    {[file]:code+"\nrespond(400);"},
+    {[file]:code.replace("if(ok)","{const respond=()=>1;respond()}if(ok)")},
+    {[file]:code.replace("return respond(404)","return respond")},
+    {[file]:code.replace("export class","class")},
+    {"server/worker.ts":workerApp["server/worker.ts"]+'export * from "./routes.ts";'},
+    {"src/start.tsx":workerApp["src/start.tsx"]+"import(name);"},
+    {"src/start.tsx":workerApp["src/start.tsx"]+'import.meta.glob("../server/*.ts");'},
+    {".unused-check-ignore":file+" # 外部利用"}
+  ]){
+    const {run,unchanged}=committed(t,{...workerApp,...change},false);
+    const result=run("--autofix");
+    if(result.status===0)assert.deepEqual(JSON.parse(result.stdout).changes,[]);
+    else assert.equal(result.status,2,result.stderr);
+    unchanged();
+  }
+});

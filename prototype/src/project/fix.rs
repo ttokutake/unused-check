@@ -1,5 +1,6 @@
-// 修正対象は入口が1つの非公開 ESM アプリに限定する。引数のパスからファイルを探索しない。
+// 修正対象は入口と利用先を確認できる非公開 ESM アプリに限定する。引数のパスからファイルを探索しない。
 mod typed;
+mod worker;
 mod workflow;
 use super::*;
 use oxc_ast::ast::Statement;
@@ -392,6 +393,8 @@ fn clean_after(files: &HashSet<String>, written: &BTreeMap<String, String>) -> R
     }
     if jobs {
         workflow::inputs(files)?;
+    } else if worker::profile(files) {
+        worker::inputs(files)?;
     } else if react {
         typed::inputs(files)?;
     }
@@ -529,6 +532,9 @@ pub(super) fn automatic(
     mode: Mode,
 ) -> Result<bool> {
     if let Mode::Trial(file, _) = mode {
+        if worker::profile(&g.files) {
+            return worker::verify(g, used, findings);
+        }
         return typed::verify(g, used, findings, &file);
     }
     if let Mode::TrialBatch(_) = mode {
@@ -542,6 +548,9 @@ pub(super) fn automatic(
     }
     if workflow::profile(&g.files) {
         return workflow::run(g, used, findings, ignores, matches!(mode, Mode::Apply));
+    }
+    if worker::profile(&g.files) {
+        return worker::run(g, used, findings, ignores, matches!(mode, Mode::Apply));
     }
     if typed::profile(&g.files) {
         return typed::run(g, used, findings, ignores, matches!(mode, Mode::Apply));
