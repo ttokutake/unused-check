@@ -837,17 +837,17 @@ test("CI admits a checker-only workflow and direct Node entries but rejects wide
   assert.ok(check(1,"--ci").findings.every(x=>x.confidence==="review"));
 });
 
-function committed(t,changes={}){
+function committed(t,changes={},defaults=true){
   const p=project(t),{cwd,put}=p;
   const git=(...args)=>execFileSync("git",args,{cwd,encoding:"utf8"});
   git("config","core.autocrlf","false");
-  const files={
+  const files=defaults?{
     "package.json":JSON.stringify({private:true,type:"module",main:"src/main.ts"}),
     "src/main.ts":'import {live} from "./lib.ts";',
     "src/lib.ts":"export const spare=1;export const live=2;",
     "src/old.ts":"export const old=1;",
     ...changes
-  };
+  }:changes;
   for(const [f,v] of Object.entries(files))put(f,v);
   git("add",".");
   git("-c","user.name=Fixture","-c","user.email=test@example.invalid","commit","-qm","fixture");
@@ -1415,6 +1415,84 @@ test("内部で使われる応答・判定・検証・実行環境の関数は V
     assert.ok(inspect(1,"--ci").findings.some(v=>v.file===file && v.detail===name && v.usedLocally));
     if(js)assert.equal(run("--autofix").status,2);
     else assert.deepEqual(inspect(0,"--autofix").changes,[]);
+    unchanged();
+  }
+});
+
+const reactManifest={
+  private:true,type:"module",scripts:{build:"vite build",typecheck:"tsc --noEmit",dev:"vite"},
+  dependencies:{react:"1.0.0","react-dom":"1.0.0"},
+  devDependencies:{vite:"1.0.0",typescript:"1.0.0","@vitejs/plugin-react":"1.0.0"}
+};
+const reactApp={
+  "package.json":JSON.stringify(reactManifest),
+  "index.html":'<div id="root"></div><script type="module" src="/src/start.tsx"></script>',
+  "tsconfig.json":JSON.stringify({compilerOptions:{strict:true,noEmit:true,module:"ESNext",moduleResolution:"Bundler",jsx:"react-jsx"},include:["src"]}),
+  "vite.config.ts":'import { defineConfig } from "vite"; import react from "@vitejs/plugin-react"; export default defineConfig({plugins:[react()]});',
+  "src/start.tsx":'import { createRoot } from "react-dom/client"; import React from "react"; import { read } from "./state"; createRoot(document.body).render(React.createElement("span",null,read().size));',
+  "src/state.ts":"export type Progress = { offset: number; complete: boolean };\r\nexport function read() { return new Map<string, Progress>(); }\r\n"
+};
+
+test("React の静的入口から使う型別名だけを変更し、実行時の関数と改行を残す",t=>{
+  const {inspect,unchanged,cwd,git}=committed(t,reactApp,false);
+  const plan=inspect(0,"--preview");
+  unchanged();
+  assert.equal(plan.changes.length,1);
+  assert.deepEqual(plan.changes[0].edits,[{name:"Progress",line:1,byte:0,remove:"export"}]);
+  assert.deepEqual(inspect(0,"--autofix"),{...plan,applied:true});
+  assert.equal(readFileSync(join(cwd,"src/state.ts"),"utf8"),reactApp["src/state.ts"].slice(6));
+  assert.equal(git("diff","--name-only").trim(),"src/state.ts");
+  assert.deepEqual(inspect(0,"--ci").findings,[]);
+  assert.deepEqual(inspect(0,"--autofix").changes,[]);
+});
+
+test("React でも外部公開・未知の入力・除外・最後の識別子を保護する",t=>{
+  const manifest=changes=>({"package.json":JSON.stringify({...reactManifest,...changes})});
+  const entry=reactApp["src/start.tsx"];
+  for(const change of [
+    manifest({private:false}),manifest({exports:"./src/state.ts"}),
+    manifest({scripts:{...reactManifest.scripts,prebuild:"node generator.js"}}),
+    manifest({devDependencies:{...reactManifest.devDependencies,transform:"1.0.0"}}),
+    {"vite.config.ts":reactApp["vite.config.ts"].replace("react()","react(),{name:'extra',transform(){}}")},
+    {"src/start.tsx":entry+"import(name);"},
+    {"src/start.tsx":entry+'export * from "./state";'},
+    {"src/start.tsx":entry+'import type { Progress } from "./state";'},
+    {"src/start.tsx":entry.replace("createRoot(document.body).render","console.log")},
+    {"src/state.ts":reactApp["src/state.ts"].replace("export function","function"),"src/start.tsx":entry.replace('import { read }','import').replace("read().size","0")},
+    {".unused-check-ignore":"src/state.ts # 外部の型利用"},
+    {"src/state.ts":reactApp["src/state.ts"]+"// unused-check:ignore-file 外部の型利用"}
+  ]){
+    const {run,unchanged}=committed(t,{...reactApp,...change},false);
+    const result=run("--autofix");
+    if(result.status===0)assert.deepEqual(JSON.parse(result.stdout).changes,[]);
+    else assert.equal(result.status,2,result.stderr);
+    unchanged();
+  }
+  const {run,unchanged,put}=committed(t,reactApp,false);
+  put("src/untracked.ts","import type { Progress } from './state';");
+  assert.equal(run("--autofix").status,2);
+  unchanged();
+});
+
+test("Vite の開発サーバー・出力フックと入力変換を区別する",t=>{
+  const config=[
+    'import { defineConfig } from "vite";',
+    'import react from "@vitejs/plugin-react";',
+    'import { local } from "./server/local.ts";',
+    'export default defineConfig({plugins:[react(),local(),{name:"meta",apply:"build",enforce:"post",generateBundle(){this.emitFile({type:"asset",fileName:"meta.txt",source:"ok"});}}]});'
+  ].join("\n");
+  const server='export function local(){return {name:"serve",configureServer(){}}}';
+  for(const [vite,plugin,allowed] of [
+    [config,server,true],
+    [config,server.replace("configureServer","transform"),false],
+    [config.replace("generateBundle","resolveId"),server,false],
+    [config.replace('type:"asset"','type:"chunk"'),server,false],
+    [config.replace("plugins:",'build:{lib:{}},plugins:'),server,false],
+  ]){
+    const {run,unchanged}=committed(t,{...reactApp,"vite.config.ts":vite,"server/local.ts":plugin},false);
+    const preview=run("--preview");
+    assert.equal(preview.status,allowed?0:2,preview.stderr||preview.stdout);
+    if(allowed)assert.equal(JSON.parse(preview.stdout).changes.length,1);
     unchanged();
   }
 });

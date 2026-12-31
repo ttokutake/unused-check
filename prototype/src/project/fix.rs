@@ -1,4 +1,5 @@
 // 修正対象は入口が1つの非公開 ESM アプリに限定する。引数のパスからファイルを探索しない。
+mod typed;
 use super::*;
 use oxc_ast::ast::Statement;
 use std::{io::Write, process::Command};
@@ -342,6 +343,7 @@ fn plan(
 pub(super) enum Mode {
     Preview,
     Apply,
+    Trial(String, String),
     Verify(Vec<Value>),
 }
 
@@ -353,27 +355,32 @@ fn git(args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-// ルート直下の許可した入力だけを検証し、フィルターやフックを実行しない。
+// 許可した追跡入力を検証し、フィルターやフックを実行しない。
 pub(super) fn clean(files: &HashSet<String>) -> Result<bool> {
+    let react = typed::profile(files);
     if !fs::symlink_metadata(".git")?.is_dir()
         || !git(&["rev-parse", "--show-prefix"])?
             .iter()
             .all(u8::is_ascii_whitespace)
-        || files.iter().any(|p| {
-            !source(p)
-                && !(p == "pnpm-lock.yaml" && files.contains("index.html"))
-                && !matches!(
-                    p.as_str(),
-                    "package.json"
-                        | "index.html"
-                        | ".unused-check-ignore"
-                        | ".gitignore"
-                        | "LICENSE"
-                        | ".node-version"
-                )
-        })
+        || !react
+            && files.iter().any(|p| {
+                !source(p)
+                    && !(p == "pnpm-lock.yaml" && files.contains("index.html"))
+                    && !matches!(
+                        p.as_str(),
+                        "package.json"
+                            | "index.html"
+                            | ".unused-check-ignore"
+                            | ".gitignore"
+                            | "LICENSE"
+                            | ".node-version"
+                    )
+            })
     {
         return Err("unsupported autofix project".into());
+    }
+    if react {
+        typed::inputs(files)?;
     }
     if !fs::symlink_metadata("src")?.is_dir()
         || git(&["ls-files", "--stage", "-z"])?
@@ -499,11 +506,17 @@ pub(super) fn automatic(
     ignores: &[Value],
     mode: Mode,
 ) -> Result<bool> {
+    if matches!(mode, Mode::Trial(..)) {
+        return typed::verify(g, used, findings);
+    }
     if let Mode::Verify(expected) = mode {
         if expected != findings {
             return Err("unexpected diagnostics after autofix".into());
         }
         return Ok(false);
+    }
+    if typed::profile(&g.files) {
+        return typed::run(g, used, findings, ignores, matches!(mode, Mode::Apply));
     }
     let vite = scope(g, None)?;
     if findings.iter().any(|v| v["category"] == "ignore") || !g.diagnostics.is_empty() {
