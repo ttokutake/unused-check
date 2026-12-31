@@ -136,6 +136,28 @@ For each of those seven snapshots, pass the tracked TSX script in index.html to 
 
 On Linux x64 the first sequential pass took 4168.3 ms for the TypeScript control and 61.1 ms for Rust. Five subsequent passes alternating order gave median totals of 4348.2 ms and 49.5 ms, with peak per-process RSS of 115.4 MiB and 4.5 MiB. Each invocation used a fresh process, including startup and Git. Filesystem caches were not cleared. This compares only static relative imports and re-exports under src, excluding project mode, plugins and full diagnostics.
 
+## Confidence-based CI preview
+
+Run `unused-check-probe --project --ci` in a trusted Git checkout. JSON is the default. Use `--format=markdown` for a bounded job summary or add `--verify-outputs` for metadata evidence. These options do not change the production JS command. Never execute report content.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Analysis succeeded, with either no findings or only warnings |
+| 1 | At least one high-confidence unused source file |
+| 2 | Analysis failed, for example because input or syntax was invalid. Do not treat this as a clean report. |
+
+The [classification rules](src/project/ci.rs) deliberately start narrow. A blocking candidate must be a simple JS, MJS, TS or MTS module under src in a private package with an explicit tracked main. The analyzer needs a complete reachable graph within its static subset and no incoming edge to the candidate, even from unreachable code. That subset supports relative imports with explicit extensions, re-exports and simple literal constants. Calls, dynamic references, other entry conventions, workspaces and plugin configuration prevent escalation. The only scripts admitted are direct Node commands targeting verified roots. Workflow files also prevent escalation except for a narrow allowlist of read-only checkout and checker-only steps. Other workflow shapes stay advisory. Some static public images and fonts can coexist with this graph but never block CI. This is a statement about tracked references under these assumptions, not proof against arbitrary external use.
+
+Other file candidates, public exports, types, members, dependencies, cycles, unresolved references, possible outputs and ignore diagnostics are warnings. Explicit file ignores retain reachability and suppress findings on excluded paths. Suppressed uncertainty does not strengthen the proof. Legacy project mode keeps its existing exits. Use `--strict-dynamic` separately from `--ci`.
+
+The versioned JSON object has `schemaVersion` 1, integer `errors` and `warnings`, and a deterministic `findings` array. Each finding has severity, category, file, a one-based line or null and a human-readable detail. Match severity and category rather than parsing text. Repeated identical findings collapse to one row. Markdown shows at most 60 rows with bounded escaped fields. Keep raw JSON in a file, separate from workflow commands.
+
+### Optional GitHub reporting
+
+The [report adapter](actions.mjs) is inert until called. No posting workflow or write permission is installed. `publishWarnings(raw, { context, github, core, sourceWorkflowId })` takes a JSON string and trusted Actions toolkit objects. Without the configured numeric source workflow ID it writes a summary only. A completed same-repository PR run can create or update one marked GitHub Actions bot comment. A clean report updates an existing comment to resolved. Invalid, oversized, stale and fork reports or API errors fall back to a job summary or a fixed annotation. Only validated warning categories and sanitized locations are shown. Details stay local.
+
+Follow [GitHub's security guidance](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target). Keep the analysis job read-only without secrets or persisted credentials. For optional posting, use a separate trusted default-branch workflow_run job with an immutable reviewed adapter and actions pinned to commit SHAs. Never run or check out PR code in the writer, including from artifacts. Never use pull_request_target to run a PR. Only pass the bounded JSON data from the exact triggering run through a fixed file or API, never through shell or expression interpolation. Reject unexpected paths, links and oversized data before extraction. Serialize writers per PR. Use pull-requests write for commenting and actions read only if fetching artifacts. The caller must supply trusted event metadata and bind the artifact to the source run. The helper does not download artifacts, authenticate or grant permissions.
+
 ## Security checks
 
 The crate forbids unsafe code in its own sources. CI runs locked builds, Clippy with warnings denied and integration tests. These do not audit dependencies. GitHub [supports Rust with CodeQL build mode none](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/manage-your-configuration/codeql-for-compiled-languages). Check for an actual Rust analysis job before counting that coverage. Preserve the Actions and JavaScript/TypeScript analyses.

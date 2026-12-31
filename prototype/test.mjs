@@ -264,6 +264,8 @@ test("packed private platform and launcher install offline without scripts "+pro
   const env={...process.env,PATH:join(root,"node_modules",".bin")+delimiter+process.env.PATH};
   const stdout=execFileSync("unused-check-probe",["--project"],{cwd,env,shell:process.platform==="win32"});
   assert.deepEqual(JSON.parse(stdout).unused,[]);
+  const report=execFileSync("unused-check-probe",["--project","--ci"],{cwd,env,shell:process.platform==="win32"});
+  assert.deepEqual(JSON.parse(report),{schemaVersion:1,errors:0,warnings:0,findings:[]});
 });
 
 test("native module evidence follows named re-exports and ignores shadowed member uses",t=>{
@@ -680,4 +682,148 @@ test("workspace npm scripts use the member directory for bare file paths",async 
   put("check.mjs");
   assert.deepEqual(check(1).unused,["check.mjs"]);
   assert.deepEqual(analyze(cwd).unusedSuspects,["check.mjs"]);
+});
+
+test("CI blocks a proven private orphan, never an implicit asset or uncertain reference",t=>{
+  const {put,check,cwd}=project(t);
+  put("package.json",'{"private":true,"type":"module","main":"./src/main.js"}');
+  put("src/main.js",'import "./live.js";');
+  put("src/live.js","export const value=1;");
+  put("src/orphan.js","export const unused=2;");
+  put("public/favicon.ico");
+  const r=check(1,"--ci");
+  assert.equal(r.schemaVersion,1);
+  assert.deepEqual([r.errors,r.warnings],[1,2]);
+  assert.deepEqual(r.findings.filter(f=>f.severity==="error"),[{
+    category:"files",severity:"error",file:"src/orphan.js",line:null,
+    detail:"private package main src/main.js, no incoming edge or reachable path"
+  }]);
+  assert.deepEqual(r,check(1,"--ci","--format=json"));
+  const md=spawnSync(native,["--project","--ci","--format=markdown"],{cwd,encoding:"utf8"});
+  assert.equal(md.status,1);
+  assert.match(md.stdout,/Errors 1 · Warnings 2/);
+  assert.match(md.stdout,/error\*\* files .src\/orphan.js/);
+  put("src/main.js",'import "./live.js";import "./orphan.js";');
+  assert.equal(check(0,"--ci").findings.some(x=>x.category==="files"&&x.file==="src/orphan.js"),false);
+  for(const code of ["import(target);","eval(source);",'import "./missing.js";','require(user);']){
+    put("src/main.js",code);
+    const out=check(0,"--ci");
+    assert.ok(out.findings.some(x=>x.file==="src/orphan.js"&&x.severity==="warning"));
+  }
+  put("src/main.js","import(target);");
+  assert.ok(check(0,"--ci").findings.some(x=>x.category==="uncertain"&&x.line===1));
+  check(1,"--strict-dynamic");
+});
+
+test("CI treats public entry conventions, generated paths and ignore diagnostics as warnings",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true,"main":"src/main.js","exports":{"./api":"./src/api.js"}}');
+  put("src/main.js","");
+  put("src/api.js","export const api=1;");
+  assert.ok(check(0,"--ci").findings.some(x=>x.file==="src/api.js"));
+  put("package.json",'{"main":"src/main.js"}');
+  assert.ok(check(0,"--ci").findings.some(x=>x.detail.includes("public")));
+  put("package.json",'{"private":true,"main":"src/main.js"}');
+  put("src/generated/output.js","");
+  assert.equal(check(0,"--ci").errors,0);
+  put(".unused-check-ignore","src/generated/*\nold.js\n");
+  put("src/api.js","// unused-check:ignore-file intentional\nimport(input);");
+  const r=check(0,"--ci");
+  assert.deepEqual(r.findings.map(x=>x.category),["ignore"]);
+  put(".unused-check-ignore","src/generated/*\n");
+  assert.deepEqual(check(0,"--ci").findings,[]);
+  put("src/main.js",'import "../dist/data.js";');
+  put("src/api.js",'import {writeFileSync} from "node:fs";writeFileSync("dist/data.js","");');
+  put("package.json",'{"private":true,"main":"src/main.js","scripts":{"build":"node src/api.js"}}');
+  assert.ok(check(0,"--ci","--verify-outputs").findings.some(x=>x.category==="generated"&&x.detail.includes("missing")));
+});
+
+test("CI analysis failures have a distinct exit and hostile Markdown is bounded",t=>{
+  const {put,check,cwd}=project(t);
+  put("package.json",'{"private":true,"main":"src/main.js"}');
+  put("src/main.js","const broken=;");
+  execFileSync("git",["add","."],{cwd});
+  for(const extra of [[],["--strict-dynamic"],["--format=xml"]]){
+    const r=spawnSync(native,["--project","--ci",...extra],{cwd,encoding:"utf8"});
+    assert.equal(r.status,2);
+    assert.equal(r.stdout,"");
+  }
+  put("src/main.js","");
+  put(".unused-check-ignore",Array.from({length:67},(_,i)=>"@team <a> ` [link](https://example.invalid) ${{ github.token }} "+i).join("\n"));
+  assert.equal(check(0,"--ci").warnings,67);
+  const md=execFileSync(native,["--project","--ci","--format=markdown"],{cwd,encoding:"utf8"});
+  assert.doesNotMatch(md,/@|<a>|https:|\$\{|::/);
+  assert.match(md,/7 more findings/);
+  assert.ok(md.length<26000);
+});
+
+test("trusted Actions adapter updates one bot comment and resolves without publishing raw input",async()=>{
+  const {publishWarnings}=await import("./actions.mjs");
+  const comments=[],summaries=[],annotations=[];
+  const bot={id:41898282,login:"github-actions[bot]"};
+  const sha="a".repeat(40);
+  const run={workflow_id:8,event:"pull_request",head_repository:{id:7},head_sha:sha,status:"completed",
+    conclusion:"success",pull_requests:[{number:42}]};
+  const context={repo:{owner:"example",repo:"demo"},eventName:"workflow_run",payload:{workflow_run:run,repository:{id:7}}};
+  const core={summary:{addRaw:text=>({write:async()=>summaries.push(text)})},warning:text=>annotations.push(text)};
+  let reads=0;
+  const issues={
+    listComments:async()=>{reads++;return {data:comments}},
+    createComment:async({issue_number,body})=>{assert.equal(issue_number,42);comments.push({id:9,user:bot,body})},
+    updateComment:async({comment_id,body})=>{assert.equal(comment_id,9);comments.find(c=>c.id===9).body=body}
+  };
+  const pulls={get:async()=>({data:{state:"open",head:{repo:{id:7},sha}}})};
+  const options={context,core,sourceWorkflowId:8,github:{rest:{issues,pulls}}};
+  const hostile="@org `\n::warning::\n${{ secrets.X }} [click](https://example.invalid) <img>";
+  const raw=(n,file=hostile)=>JSON.stringify({schemaVersion:1,errors:0,warnings:n,
+    findings:Array.from({length:n},()=>({category:"files",line:3,file,detail:hostile,severity:"warning"}))});
+  const send=data=>publishWarnings(data,options);
+  assert.equal(await send(raw(0)),"clean");
+  assert.equal(await send(raw(45)),"created");
+  assert.doesNotMatch(comments[0].body,/@|::|https:|\$\{|<img>|\[click\]/);
+  assert.equal(comments[0].body.match(/^- files/gm).length,40);
+  comments.unshift({...comments[0],id:10,user:{id:123,login:"github-actions[bot]"}});
+  assert.equal(await send(raw(1,"src/file.js")),"updated");
+  assert.equal(await send(raw(1,"src/file.js")),"unchanged");
+  for(const bad of ["{","x".repeat(262145),raw(1).replace('"warnings":1','"warnings":0'),raw(1).replace('"files"','"@team"')]){
+    assert.equal(await send(bad),"summary");
+  }
+  assert.match(comments[1].body,/src\/file.js/);
+  assert.equal(await send(raw(0)),"resolved");
+  assert.equal(comments.length,2);
+  assert.match(comments[1].body,/No outstanding warnings/);
+  const before=reads;
+  run.head_repository.id=999;
+  assert.equal(await send(raw(1)),"summary");
+  run.head_repository.id=7;
+  context.eventName="pull_request_target";
+  assert.equal(await send(raw(1)),"summary");
+  assert.equal(reads,before);
+  context.eventName="workflow_run";
+  run.head_sha="b".repeat(40);
+  assert.equal(await send(raw(1)),"summary");
+  run.head_sha=sha;
+  issues.updateComment=async()=>{throw Error("denied")};
+  assert.equal(await send(raw(1)),"summary");
+  assert.doesNotMatch(summaries.join(""),/@|::|https:|\$\{/);
+  core.summary.addRaw=()=>{throw Error("unavailable")};
+  assert.equal(await send(raw(1)),"summary");
+  assert.equal(annotations.length,1);
+});
+
+test("CI admits a checker-only workflow and direct Node entries but rejects wider assumptions",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({private:true,main:"src/main.ts",scripts:{start:"node ./src/other.js"}}));
+  put("src/main.ts","export const n=1;");
+  for(const f of ["other","dead"])put("src/"+f+".js","export const n=1;");
+  const file=".github/workflows/ci.yml";
+  const workflow=["on: pull_request","permissions:","  contents: read","jobs:","  check:",
+    "    runs-on: ubuntu-latest","    steps:","      - run: unused-check-probe --project --ci"].join("\n");
+  put(file,workflow);
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.file),["src/dead.js"]);
+  put(file,workflow+"\n      - run: some-plugin");
+  assert.equal(check(0,"--ci").errors,0);
+  put(file,workflow);
+  put("src/main.ts",'const key: import("./dead.js").Type = 1');
+  assert.equal(check(0,"--ci").errors,0);
 });

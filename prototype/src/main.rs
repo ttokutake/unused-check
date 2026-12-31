@@ -80,7 +80,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(has_unused) => ExitCode::from(has_unused as u8),
         Err(e) => {
-            eprintln!("{e}");
+            eprintln!("unused-check failed: {}", e.to_string().escape_default());
             ExitCode::from(2)
         }
     }

@@ -1,3 +1,4 @@
+mod ci;
 mod workspace;
 use super::{EXT, tracked::Resolver};
 use oxc_allocator::Allocator;
@@ -266,6 +267,8 @@ fn workflow_runs(text: &str) -> Vec<Run> {
 }
 
 struct Graph {
+    opaque: BTreeSet<String>,
+    check_only: BTreeSet<String>,
     writes: BTreeSet<(String, String, usize)>,
     untracked_reads: BTreeSet<(String, usize, String)>,
     evidence: BTreeSet<(String, String, &'static str)>,
@@ -406,12 +409,16 @@ impl Graph {
                 && (f.ends_with(".yml") || f.ends_with(".yaml"));
             if workflow {
                 self.root(&f, "GitHub Actions workflow");
+                let workflow_text = read(&f)?;
+                if ci::check_only_workflow(&workflow_text) {
+                    self.check_only.insert(f.clone());
+                }
                 for Run {
                     line: line_no,
                     anchor,
                     command: run,
                     directory,
-                } in workflow_runs(&read(&f)?)
+                } in workflow_runs(&workflow_text)
                 {
                     let Some(run) = run else {
                         self.warnings.push((
@@ -722,6 +729,14 @@ impl Graph {
             self.directive(f, comment.content_span().source_text(s))
         }
         let record = parsed.module_record.ok_or("missing module record")?;
+        if !ci::static_only(&parsed.program, s)
+            || record.requested_modules.keys().any(|spec| {
+                let s = spec.as_str();
+                !s.starts_with("./") || !script(s) || s.contains(['%', '?', '#', '\\'])
+            })
+        {
+            self.opaque.insert(f.into());
+        }
         let mut targets = BTreeMap::new();
         for (spec, requests) in &record.requested_modules {
             let mode = if requests.iter().all(|r| r.is_type) {
@@ -1050,6 +1065,15 @@ impl Graph {
 }
 
 pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
+    let ci_mode = args.iter().any(|a| a == "--ci");
+    let markdown = args.iter().any(|a| a == "--format=markdown");
+    if args.iter().filter(|a| a.starts_with("--format=")).count() > 1
+        || args
+            .iter()
+            .any(|a| a.starts_with("--format=") && !ci_mode || ci_mode && a == "--strict-dynamic")
+    {
+        return Err("use --project --ci [--format=json|markdown] without --strict-dynamic".into());
+    }
     let conditions: Vec<_> = args
         .iter()
         .filter_map(|arg| arg.strip_prefix("--condition="))
@@ -1066,12 +1090,20 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         }
         !matches!(
             a.as_str(),
-            "--strict-dynamic" | "--verify-outputs" | "--no-cloudflare" | "--no-actions"
+            "--ci"
+                | "--format=json"
+                | "--format=markdown"
+                | "--strict-dynamic"
+                | "--verify-outputs"
+                | "--no-cloudflare"
+                | "--no-actions"
         )
     }) {
         return Err("unknown project option".into());
     }
     let mut g = Graph {
+        opaque: BTreeSet::new(),
+        check_only: BTreeSet::new(),
         writes: BTreeSet::new(),
         untracked_reads: BTreeSet::new(),
         evidence: BTreeSet::new(),
@@ -1194,10 +1226,11 @@ pub fn run(files: HashSet<String>, args: &[String]) -> Result<bool> {
         .map(|(file, line, path)| json!({"file":file,"line":line,"target":path}))
         .collect();
     let (root_imports, workspaces) = g.import_reports(&used);
-    println!(
-        "{}",
-        json!({"untrackedReads":reads,"possibleOutputs":possible_outputs,"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics})
-    );
+    let report = json!({"untrackedReads":reads,"possibleOutputs":possible_outputs,"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics});
+    if ci_mode {
+        return Ok(ci::report(&g, &used, &report, markdown));
+    }
+    println!("{report}");
     Ok(!candidates.is_empty()
         || !g.diagnostics.is_empty()
         || (!warnings.is_empty() && args.iter().any(|a| a == "--strict-dynamic")))
