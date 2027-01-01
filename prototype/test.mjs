@@ -1298,7 +1298,7 @@ test("引用符の有無にかかわらず明示されたアイコンだけを J
 });
 
 test("Git の除外は追跡外の相対 import だけに適用し、未生成・実在で結果を変えない",t=>{
-  const {cwd,put,check,inspect}=project(t);
+  const {cwd,put,inspect}=project(t);
   put("package.json",'{"private":true,"main":"server/worker.ts"}');
   put("server/worker.ts",'import {assets} from "../.worker/assets";');
   put("server/old.ts","export const old=1;");
