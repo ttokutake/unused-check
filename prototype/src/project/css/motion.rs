@@ -99,17 +99,17 @@ impl Facts {
 
     fn js_motion(&mut self, prop: &str, value: &Expression, n: usize) {
         if matches!(prop, "animation" | "animation-name" | "animationName") {
-            for v in values(value, 8) {
+            for v in values(value, 8, None) {
                 self.motion(prop, &v, n)
             }
         }
     }
 
-    pub(super) fn style_object(&mut self, e: &Expression, n: usize, depth: u8) {
+    pub(super) fn style_object(&mut self, e: &Expression, n: usize, depth: u8, sem: &Semantic) {
         match e.without_parentheses() {
             Expression::ConditionalExpression(c) if depth > 0 => {
-                self.style_object(&c.consequent, n, depth - 1);
-                self.style_object(&c.alternate, n, depth - 1);
+                self.style_object(&c.consequent, n, depth - 1, sem);
+                self.style_object(&c.alternate, n, depth - 1, sem);
             }
             Expression::Identifier(i) if i.name == "undefined" => {}
             Expression::NullLiteral(_) => {}
@@ -119,7 +119,7 @@ impl Facts {
                         && let Some(name) = p.key.static_name()
                     {
                         self.js_motion(name.as_str().unwrap_or(""), &p.value, n);
-                        self.style_value(&p.value, n);
+                        self.style_value(&p.value, n, sem);
                     } else {
                         self.unknown.extend([("property", n), ("keyframes", n)])
                     }
