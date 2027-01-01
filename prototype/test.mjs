@@ -2394,3 +2394,78 @@ test("imports は完全一致と最も具体的なパターンを優先し、選
   assert.ok(analyze(cwd).unusedSuspects.includes("src/blocked.js"));
   assert.equal(blocked.staticImports.unresolved[0][1],"#lib/ui/blocked.js");
 });
+
+function usageFixture(){
+  return {
+    "package.json":JSON.stringify({private:true,type:"module",scripts:{test:"vitest run tests"},
+      dependencies:{live:"1",mock:"1",common:"1"},devDependencies:{builder:"1",vitest:"1"}}),
+    "index.html":'<script type="module" src="./app.ts"></script>',
+    "app.ts":'import {Gateway,prod} from "./server/api"; new Gateway();prod();import "live";import "common";',
+    "server/api.ts":"function reply(){return 1}\nexport function prod(){return reply()}\nexport class Gateway{}\nexport function memoryGateway(){}",
+    "tests/api.test.ts":'import "mock";import "common";\nimport {memoryGateway as stub,Gateway} from "../server/api";stub();new Gateway();',
+    "vite.config.ts":'import "builder";export default {}'
+  };
+}
+
+test("参照元を調べてもテスト利用は未使用にならず、内部専用の公開と未使用は区別する",t=>{
+  const files=usageFixture();
+  const {inspect,run,unchanged,put,check}=committed(t,files,false);
+  const {usage,...ordinary}=inspect(0,"--usage");
+  assert.deepEqual(ordinary,inspect(0));
+  const classes=items=>Object.fromEntries(items.map(x=>[x.name,x.classification]));
+  assert.deepEqual(classes(usage.exports),{prod:"production",Gateway:"shared",memoryGateway:"testOnly"});
+  const mock=usage.exports.find(x=>x.name==="memoryGateway");
+  assert.equal(mock.line,4);
+  assert.deepEqual(mock.sources,[{file:"tests/api.test.ts",line:2,roles:["test"]}]);
+  assert.deepEqual(classes(usage.dependencies),{live:"production",mock:"testOnly",common:"shared",builder:"development",vitest:"testOnly"});
+  assert.equal(usage.dependencies.find(x=>x.name==="mock").group,"dependencies");
+  assert.deepEqual(inspect(0,"--ci").findings,[]);
+  for(const mode of ["--ci","--files","--preview","--autofix"])assert.equal(run("--usage",mode).status,2);
+  for(const mode of ["--preview","--autofix"])assert.equal(run(mode).status,2);
+  unchanged();
+  put("server/api.ts",files["server/api.ts"]+"\nmemoryGateway();");
+  const internal=check(0,"--usage").usage.exports.find(x=>x.name==="memoryGateway");
+  assert.deepEqual(internal.importRoles,["test"]);
+  assert.deepEqual(internal.localUseLines,[5]);
+  assert.equal(internal.classification,"shared");
+  put("server/api.ts","export "+files["server/api.ts"]+"\nexport const dead=1;");
+  const {findings}=check(1,"--ci");
+  assert.deepEqual(findings.map(x=>x.detail).sort(),["dead","reply"]);
+  assert.deepEqual(findings.find(x=>x.detail==="reply").localUseLines,[2]);
+  put("app.ts",files["app.ts"]+'function f(memoryGateway){memoryGateway()}');
+  assert.equal(classes(check(0,"--usage").usage.exports).memoryGateway,"testOnly");
+});
+
+test("公開・間接参照や用途不明の入口からテスト専用と推定しない",t=>{
+  const files=usageFixture();
+  for(const changes of [
+    {"package.json":JSON.stringify({...JSON.parse(files["package.json"]),private:false})},
+    {"package.json":JSON.stringify({private:true,scripts:{start:"node tests/api.test.ts",test:"vitest run tests"}})},
+    {"app.ts":files["app.ts"]+'import * as api from "./server/api";api.memoryGateway()'},
+    {"app.ts":files["app.ts"]+'export * from "./server/api"'},
+    {"app.ts":files["app.ts"]+'void import("./server/api")'},
+    {"package.json":JSON.stringify({...JSON.parse(files["package.json"]),bin:"app.ts"})},
+    {"index.html":"", "package.json":JSON.stringify({...JSON.parse(files["package.json"]),main:"app.ts"})}
+  ]){
+    const {inspect}=committed(t,{...files,...changes},false);
+    assert.equal(inspect(0,"--usage").usage.exports.find(x=>x.name==="memoryGateway").classification,"unknown");
+  }
+});
+
+test("Worker の生成先とビルドが一致しても再公開の可能性を保持する",t=>{
+  const {put,check}=project(t);
+  const manifest={private:true,scripts:{build:"vite build && node build.mjs",test:"vitest run tests"}};
+  put("package.json",JSON.stringify(manifest));
+  put("wrangler.json",'{"main":".worker/index.mjs"}');
+  put("build.mjs",'import {writeFileSync} from "node:fs";writeFileSync(".worker/index.mjs",`import worker from "../worker.ts";export {Store} from "../worker.ts";export default worker`);');
+  put("worker.ts",'import {Gateway} from "./api";export class Store{};export default new Gateway()');
+  put("api.ts","export class Gateway{}");
+  put("tests/api.test.ts",'import {Gateway} from "../api";import {Store} from "../worker";new Store();new Gateway()');
+  const {usage}=check(0,"--usage");
+  assert.equal(usage.entries.find(x=>x.writer==="build.mjs").file,"worker.ts");
+  assert.equal(usage.exports.find(x=>x.name==="Gateway").classification,"shared");
+  assert.equal(usage.exports.find(x=>x.name==="Store").classification,"unknown");
+  manifest.scripts.build="node other.mjs";
+  put("package.json",JSON.stringify(manifest));
+  assert.ok(!check(1,"--usage").usage.entries.some(x=>x.writer));
+});

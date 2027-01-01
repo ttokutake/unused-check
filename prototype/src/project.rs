@@ -1,6 +1,7 @@
 mod ci;
 mod fix;
 mod proof;
+mod usage;
 mod workspace;
 use super::{EXT, tracked::Resolver};
 use oxc_allocator::Allocator;
@@ -349,6 +350,7 @@ fn workflow_steps(text: &str, action: bool) -> Workflow {
 }
 
 struct Graph {
+    usage: Option<usage::Evidence>,
     hints: BTreeSet<proof::Hint>,
     references: BTreeSet<(String, usize, &'static str, String)>,
     web_exports: BTreeSet<(String, String)>,
@@ -430,6 +432,9 @@ impl Graph {
     fn root(&mut self, f: &str, why: &str) {
         let f = f.trim_start_matches("./");
         if self.files.contains(f) {
+            if let Some(info) = &mut self.usage {
+                info.entries.insert((f.into(), why.into()));
+            }
             self.roots.insert(f.into(), why.into());
         }
     }
@@ -897,6 +902,9 @@ impl Graph {
                         relative == dir || relative.starts_with(&format!("{dir}/"))
                     }))
             {
+                if let Some(info) = &mut self.usage {
+                    info.entries.insert((f.clone(), why.into()));
+                }
                 self.roots.insert(f.clone(), why.into());
             }
         }
@@ -1163,7 +1171,7 @@ impl Graph {
         {
             self.opaque.insert(f.into());
         }
-        if ci_mode {
+        if ci_mode || self.usage.is_some() {
             self.ci_lines.insert(
                 f.into(),
                 s.match_indices('\n').map(|(pos, _)| pos).collect(),
@@ -1219,8 +1227,29 @@ impl Graph {
                     .insert((f.into(), "react".into(), "Vite React JSX runtime"));
             }
         }
-        if ci_mode {
+        if ci_mode || self.usage.is_some() {
             for entry in &record.import_entries {
+                if let Some(info) = &mut self.usage
+                    && let Some(dest) = targets.get(entry.module_request.name.as_str())
+                    && let oxc_syntax::module_record::ImportImportName::Name(n) = &entry.import_name
+                    && let Some(sym) = semantic
+                        .scoping()
+                        .get_root_binding(entry.local_name.name.as_str().into())
+                    && semantic.symbol_references(sym).any(|r| {
+                        !matches!(
+                            semantic.nodes().parent_kind(r.node_id()),
+                            AstKind::ExportSpecifier(_)
+                        )
+                    })
+                {
+                    let line = self.ci_lines[f]
+                        .partition_point(|p| *p < entry.statement_span.start as usize)
+                        + 1;
+                    info.named
+                        .entry((dest.clone(), n.name.to_string()))
+                        .or_default()
+                        .insert((f.to_string(), line));
+                }
                 let key = (f.to_string(), entry.module_request.name.to_string());
                 if self.missing.contains(&key)
                     && !entry.is_type
@@ -1236,6 +1265,12 @@ impl Graph {
                 if let Some(local) = e.local_name.name()
                     && let Some(sym) = semantic.scoping().get_root_binding(local.as_str().into())
                 {
+                    if let Some(info) = &mut self.usage
+                        && let oxc_syntax::module_record::ExportExportName::Name(n) = &e.export_name
+                        && n.name == local
+                    {
+                        info.direct.insert((f.into(), local.to_string()));
+                    }
                     for r in semantic.symbol_references(sym) {
                         if !matches!(
                             semantic.nodes().parent_kind(r.node_id()),
@@ -1556,6 +1591,26 @@ impl Graph {
                         && let Some(target) =
                             relative_output(self.owner(f).trim_end_matches("package.json"), path)
                     {
+                        if let Some(info) = &mut self.usage
+                            && self.worker.as_ref() == Some(&target)
+                            && matches!(
+                                semantic.nodes().parent_kind(c.node_id.get()),
+                                AstKind::ExpressionStatement(_)
+                            )
+                            && matches!(
+                                semantic.nodes().ancestor_kinds(c.node_id.get()).nth(1),
+                                Some(AstKind::Program(_))
+                            )
+                            && let Some(Argument::TemplateLiteral(body)) = c.arguments.get(1)
+                            && let Some(first) = body.quasis.first()
+                            && let Some(spec) = capture(
+                                &first.value.raw,
+                                r#"^\s*import\s+(?:[a-zA-Z_$][\w$]*|\{[^}]*\})\s+from\s*["'](\.[^"']+)["']"#,
+                            )
+                            && let Some(dest) = self.resolver.resolve(&target, spec)
+                        {
+                            info.workers.insert((f.into(), dest));
+                        }
                         // 同一行に複数回書き込む場合、どの宣言が残るかは推定しない。
                         let name = if ci_mode
                             && c.arguments.len() == 2
@@ -1804,6 +1859,7 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         !matches!(
             a.as_str(),
             "--ci"
+                | "--usage"
                 | "--files"
                 | "--format=json"
                 | "--format=markdown"
@@ -1815,7 +1871,14 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
     }) {
         return Err("unknown project option".into());
     }
+    let usage = args.iter().any(|a| a == "--usage");
+    if usage && ci_mode {
+        return Err(
+            "--usage is a read-only project report, incompatible with --ci or --files".into(),
+        );
+    }
     let mut g = Graph {
+        usage: usage.then(usage::Evidence::default),
         hints: BTreeSet::new(),
         references: BTreeSet::new(),
         web_exports: BTreeSet::new(),
@@ -2001,6 +2064,9 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
     g.git_ignored = workspace::ignored_imports(&g, &used);
     let (root_imports, workspaces) = g.import_reports(&used);
     let mut report = json!({"untrackedReads":reads,"possibleOutputs":possible_outputs,"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics});
+    if let Some(info) = &g.usage {
+        report["usage"] = info.report(&g, &used);
+    }
     if !ci_mode && !g.hints.is_empty() {
         let mut evidence = BTreeMap::<_, Vec<_>>::new();
         for h in g
