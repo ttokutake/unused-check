@@ -75,6 +75,9 @@ jobs:
         run: pnpm test
       - name: Build isolated Rust probe (release)
         run: cargo build --release --locked --manifest-path prototype/Cargo.toml
+      - name: Check the repository with the native analyzer
+        if: matrix.os == 'ubuntu-latest'
+        run: prototype/target/release/unused-check-probe --project --ci --format=markdown
       - name: Compare reference fixtures with Knip and the native probe
         env:
           UNUSED_CHECK_NATIVE_PARITY: "1"

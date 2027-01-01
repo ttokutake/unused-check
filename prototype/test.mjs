@@ -2995,3 +2995,50 @@ test("使用状況が入れ替わっても同じ行の別スコープへ除外�
     assert.equal(rule.review,true);
   }
 });
+
+test("Node の実行引数と import.meta.resolve の束縛を追い、同名の別関数や単なる文字列を除く",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({private:true,main:"tools/run.mjs",devDependencies:{"@demo/check":"*",spare:"*"}}));
+  const setup=[
+    'import {execFileSync as run} from "node:child_process";',
+    'import {dirname,join as path} from "node:path";',
+    'import {fileURLToPath as file} from "node:url";',
+    'const dir=dirname(file(import.meta.url));',
+  ];
+  const uses=[
+    'run(process.execPath,[path(dir,"direct.mjs")]);',
+    'for(const [cmd,...args] of [[process.execPath,path(dir,"control.mjs")]])run(cmd,[...args]);',
+    'import.meta.resolve("@demo/check/bin");',
+  ];
+  for(const name of ["direct","control","launcher","spare"])put("tools/"+name+".mjs",'throw Error("実行しない")');
+  put("tools/direct.mjs",'new URL("./launcher.mjs",import.meta.url)');
+  const other=[
+    'path(dir,"spare.mjs");',
+    'run(process.execPath,["--version",path(dir,"spare.mjs")]);',
+    'function shadow(run,path,process){run(process.execPath,[path(dir,"spare.mjs")])}',
+    'consume(shadow);other.resolve("spare");',
+    'for(const [cmd,...args] of [[process.execPath,path(dir,"spare.mjs")]])consume(cmd,args);',
+  ];
+  put("tools/run.mjs",[...setup,...uses,...other].join("\n"));
+  const r=check(1);
+  assert.deepEqual(r.unused,["tools/spare.mjs"]);
+  assert.deepEqual(r.staticImports.unusedDependencyCandidates.devDependencies,["spare"]);
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.category).sort(),["devDependencies","files"]);
+  put("tools/run.mjs",[...setup,...other].join("\n"));
+  assert.deepEqual(check(1).unused,["tools/control.mjs","tools/direct.mjs","tools/launcher.mjs","tools/spare.mjs"]);
+  assert.deepEqual(check(1,"--ci").findings.filter(x=>x.category==="devDependencies").map(x=>x.detail).sort(),["@demo/check","spare"]);
+});
+
+test("外部コマンドの除外は呼び出し元と実行名に限定し、消失後は見直す",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"main":"app.mjs"}');
+  const run='import {spawnSync} from "child_process";spawnSync("host-tool");';
+  put("app.mjs",run+'spawnSync("other");import "./second.mjs"');
+  put("second.mjs",run);
+  put(".unused-check-ignore","binaries=host-tool app.mjs # CI のホストに導入済み");
+  const result=check(1,"--ci");
+  assert.equal(result.ignores[0].matches,1);
+  assert.deepEqual(result.findings.map(x=>[x.file,x.detail]).sort(),[["app.mjs","other"],["second.mjs","host-tool"]]);
+  put("app.mjs",'import "./second.mjs"');
+  assert.equal(check(1,"--ci").ignores[0].review,true);
+});
