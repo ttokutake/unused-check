@@ -369,3 +369,97 @@ pub(super) fn map_export(sem: &Semantic, value: &Argument) -> Option<String> {
     }
     Some(PREFIX.captures(head.value.cooked.as_ref()?.as_str()?)?[1].to_string())
 }
+
+// 実際の子プロセス呼び出しで、Node の最初の引数になるスクリプトだけを追う。
+// パスを組み立てただけの値や、作業用ディレクトリにある同名ファイルは含めない。
+pub(super) fn node_scripts(sem: &Semantic, call: &CallExpression, source: &str) -> Vec<String> {
+    use oxc_span::GetSpan;
+    let Some(Argument::ArrayExpression(argv)) = call.arguments.get(1) else {
+        return vec![];
+    };
+    let Some(first) = argv.elements.first() else {
+        return vec![];
+    };
+    let Some(command) = call.arguments.first().and_then(Argument::as_expression) else {
+        return vec![];
+    };
+    let script = |cmd: &Expression, arg: &ArrayExpressionElement| -> Option<String> {
+        let Expression::StaticMemberExpression(m) = cmd else {
+            return None;
+        };
+        if m.property.name != "execPath"
+            || !matches!(&m.object,Expression::Identifier(id) if id.name=="process" && sem.is_reference_to_global_variable(id))
+        {
+            return None;
+        }
+        let ArrayExpressionElement::CallExpression(join) = arg else {
+            return None;
+        };
+        let [Argument::Identifier(base), Argument::StringLiteral(file)] = join.arguments.as_slice()
+        else {
+            return None;
+        };
+        let Expression::CallExpression(dir) = init(sem, base)? else {
+            return None;
+        };
+        let [Argument::CallExpression(url)] = dir.arguments.as_slice() else {
+            return None;
+        };
+        if !builtin(sem, join, "path", "join")
+            || !builtin(sem, dir, "path", "dirname")
+            || !builtin(sem, url, "url", "fileURLToPath")
+            || url.arguments.len() != 1
+            || url.arguments[0].span().source_text(source) != "import.meta.url"
+        {
+            return None;
+        }
+        let path = file.value.as_str()?;
+        (super::script(path)).then(|| path.to_owned())
+    };
+    if let Some(file) = script(command, first) {
+        return vec![file];
+    }
+    // for (const [cmd,...args] of [[process.execPath, ...]]) の両方の束縛が一致する場合。
+    let (Expression::Identifier(cmd), ArrayExpressionElement::SpreadElement(spread)) =
+        (command, first)
+    else {
+        return vec![];
+    };
+    let Expression::Identifier(args) = &spread.argument else {
+        return vec![];
+    };
+    let symbol = |id: &IdentifierReference| {
+        sem.scoping()
+            .get_reference(id.reference_id.get()?)
+            .symbol_id()
+    };
+    for node in sem.nodes().ancestor_kinds(call.node_id.get()) {
+        if let AstKind::ForOfStatement(loop_) = node
+            && let ForStatementLeft::VariableDeclaration(d) = &loop_.left
+            && d.kind.is_const()
+            && let [decl] = d.declarations.as_slice()
+            && let BindingPattern::ArrayPattern(p) = &decl.id
+            && let [ArrayPatternElement::BindingIdentifier(head)] = p.elements.as_slice()
+            && let Some(rest) = &p.rest
+            && let BindingPattern::BindingIdentifier(tail) = &rest.argument
+            && symbol(cmd) == head.symbol_id.get()
+            && symbol(args) == tail.symbol_id.get()
+            && let Expression::ArrayExpression(rows) = &loop_.right
+        {
+            return rows
+                .elements
+                .iter()
+                .filter_map(|row| {
+                    let ArrayExpressionElement::ArrayExpression(cells) = row else {
+                        return None;
+                    };
+                    script(
+                        cells.elements.first()?.as_expression()?,
+                        cells.elements.get(1)?,
+                    )
+                })
+                .collect();
+        }
+    }
+    vec![]
+}

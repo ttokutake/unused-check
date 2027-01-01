@@ -1493,6 +1493,15 @@ impl Graph {
                             );
                         }
                     }
+                    if let Expression::StaticMemberExpression(member) = &c.callee
+                        && member.property.name == "resolve"
+                        && matches!(&member.object, Expression::ImportMeta(_))
+                        && c.arguments.len() == 1
+                        && let Some(Argument::StringLiteral(l)) = arg
+                        && let Some(spec) = l.value.as_str()
+                    {
+                        self.request(f, spec, "import", "import.meta.resolve");
+                    }
                     if callee == "import.meta.glob" {
                         if let Some(Argument::StringLiteral(l)) = arg
                             && let Some(pattern) = l.value.as_str()
@@ -1549,18 +1558,39 @@ impl Graph {
                     ) && matches!(
                         binding.imported.name().as_str(),
                         "execFileSync" | "execFile" | "spawn" | "spawnSync"
-                    ) && let Some(Argument::StringLiteral(l)) = arg
-                        && let Some(name) = l.value.as_str()
-                        && !name.contains(['/', '\\'])
-                        && !matches!(
-                            name,
-                            "node" | "git" | "sha256sum" | "npm" | "pnpm" | "npx" | "sh" | "bash"
-                        )
-                        && !["dependencies", "devDependencies", "optionalDependencies"]
-                            .iter()
-                            .any(|group| self.manifests[self.owner(f)][group].get(name).is_some())
-                    {
-                        facts.binaries.insert(name.to_string());
+                    ) {
+                        for path in proof::node_scripts(&semantic, c, s) {
+                            // Node の明示パスには TS の拡張子補完や Vite alias を適用しない。
+                            let base = f.rsplit_once('/').map_or("", |(dir, _)| dir);
+                            if let Some(target) = relative_output(base, &path)
+                                && self.files.contains(&target)
+                            {
+                                self.edges
+                                    .insert((f.into(), target, "Node child process".into()));
+                            }
+                        }
+                        if let Some(Argument::StringLiteral(l)) = arg
+                            && let Some(name) = l.value.as_str()
+                            && !name.contains(['/', '\\'])
+                            && !matches!(
+                                name,
+                                "node"
+                                    | "git"
+                                    | "sha256sum"
+                                    | "npm"
+                                    | "pnpm"
+                                    | "npx"
+                                    | "sh"
+                                    | "bash"
+                            )
+                            && !["dependencies", "devDependencies", "optionalDependencies"]
+                                .iter()
+                                .any(|group| {
+                                    self.manifests[self.owner(f)][group].get(name).is_some()
+                                })
+                        {
+                            facts.binaries.insert(name.to_string());
+                        }
                     }
                     if !matches!(
                         import.source.value.as_str().unwrap_or_default(),

@@ -113,4 +113,5 @@ GitHub Actions 解析が有効な場合、`RUNNER_TEMP` フィールド配下に
 [CI](.github/workflows/ci.yml) の必須検査 `verify` は次の両方の成功を要求します。CodeQL は別途実行します。
 
 - Linux の `quality` で `pnpm --silent check --strict-assets` による読み取り専用の自己検査と `cargo fmt --check`、[cargo-shear](https://github.com/Boshen/cargo-shear) の `--locked --deny-warnings` を実行します。自己検査の対象は JS 版の未使用ファイル候補と除外の不備です。動的参照だけでは失敗しません。PR では GitHub Dependency Review で開発依存を含む変更を確認し、深刻度が high 以上の脆弱性を新しく持ち込む場合に失敗します。
+- Linux x64 のテストでビルド済みの Rust 版を使い、`prototype/target/release/unused-check-probe --project --ci --format=markdown` を1回実行します。JS 版のファイル検査に加えて依存・宣言・CSS 定義などを確認し、理由付きの除外と見直し対象もログに残します。自動修正は行いません。
 - 6 環境の `test` で JS と Rust の CLI、Knip との比較、リリースビルド、全ターゲットの Clippy、ローカル導入を検証します。Linux では musl も検証します。Cargo の `unused_dependencies` はビルド構成ごとに判定し、cargo-shear は開発依存と未接続の Rust ファイルも静的に調べます。依存解決は行いますが、cargo-shear のマクロ展開や修正は使いません。

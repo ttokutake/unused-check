@@ -6,3 +6,5 @@ prototype/src/project.rs # Rust のモジュール接続は cargo-shear で検�
 prototype/src/finite.rs # Rust のモジュール接続は cargo-shear で検査
 prototype/src/modules.rs # Rust のモジュール接続は cargo-shear で検査
 prototype/src/project/workspace.rs # Rust のモジュール接続は cargo-shear で検査
+binaries=rustc prototype/test.mjs # CI の Rust ツールチェーンからホスト CPU を確認する外部コマンド
+binaries=unused-check prototype/test.mjs # 一時プロジェクトの node_modules/.bin から梱包済み CLI を起動する導入試験

@@ -335,6 +335,14 @@ CI では Windows、Linux glibc、macOS の x64 と arm64 で Node と Rust の�
 
 18分類の代表例での一致だけでは Knip の置換完了とはしません。未対応の構文とプラグイン、公開 API や生成物の扱い、実アプリの誤検出・見逃し、同じ入力での実行時間とメモリを確認します。実装言語は Rust のまま、Rust プロジェクト自体の解析は[既存ツールに任せます](../ROADMAP.md)。
 
+## Node のツールと自己検査
+
+引数が文字列リテラル1つの `import.meta.resolve("pkg/subpath")` は、呼び出し元の依存判定に使います。解決先のコードを実行したり、特定の export が読まれたと仮定したりしません。
+
+`node:child_process` の名前付き import（別名を含む）から `execFile`、`spawn` とその同期版を呼ぶ場合、`process.execPath` に渡す先頭のスクリプトを追います。対象は `const dir = dirname(fileURLToPath(import.meta.url))` を基点とする `join(dir, "tool.mjs")` です。直接の引数配列と、固定配列の `for (const [cmd, ...args] of ...)` で両方の束縛を使う呼び出しに対応します。任意のパス変数や実行時の PATH は推定しません。
+
+自己検査では、ホストの CPU を確認する `rustc -vV` と、一時環境に導入して試す `unused-check` はリポジトリの npm 依存から供給されません。`.unused-check-ignore` で試験ファイルと各実行名だけを除外しています。別の場所の呼び出しや、そのファイルの他の診断は残ります。
+
 <a id="local-bindings"></a>
 ## ローカル宣言と import の利用を調べる
 
