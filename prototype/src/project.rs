@@ -1,4 +1,5 @@
 mod ci;
+mod css;
 mod fix;
 mod proof;
 mod usage;
@@ -350,6 +351,7 @@ fn workflow_steps(text: &str, action: bool) -> Workflow {
 }
 
 struct Graph {
+    css: Option<BTreeMap<String, css::Facts>>,
     usage: Option<usage::Evidence>,
     hints: BTreeSet<proof::Hint>,
     references: BTreeSet<(String, usize, &'static str, String)>,
@@ -441,10 +443,10 @@ impl Graph {
     fn link(&mut self, from: &str, base: &str, spec: &str, why: &str) {
         self.connect(from, base, spec, why);
     }
-    fn connect(&mut self, from: &str, base: &str, spec: &str, why: &str) -> bool {
+    fn local_target(&self, base: &str, spec: &str) -> Option<String> {
         let path = spec.split(['?', '#']).next().unwrap();
         if path.is_empty() || path.starts_with("//") || path.contains(':') {
-            return false;
+            return None;
         }
         let mut dest = None;
         if (path.starts_with('/') || base == "index.html")
@@ -465,7 +467,10 @@ impl Graph {
                 self.resolver.resolve(base, &format!("./{path}"))
             }
         });
-        if let Some(target) = resolved.filter(|t| self.files.contains(t)) {
+        resolved.filter(|t| self.files.contains(t))
+    }
+    fn connect(&mut self, from: &str, base: &str, spec: &str, why: &str) -> bool {
+        if let Some(target) = self.local_target(base, spec) {
             self.edges.insert((from.into(), target, why.into()));
             true
         } else {
@@ -1104,6 +1109,14 @@ impl Graph {
             }
         } else {
             let html = f.ends_with(".html");
+            if let Some(css) = &mut self.css {
+                let facts = css.entry(f.into()).or_default();
+                if html {
+                    facts.html(s)
+                } else {
+                    facts.sheet(s, 1)
+                }
+            }
             let comments = Regex::new(if html {
                 r"(?s)<!--(.*?)-->"
             } else {
@@ -1307,6 +1320,8 @@ impl Graph {
                 None
             }
         };
+        let mut styles = css::Facts::default();
+        let style_line = self.css.as_ref().map(|_| css::lines(s, 1));
         for node in semantic.nodes().iter() {
             let span = node.kind().span();
             let line = || {
@@ -1315,6 +1330,14 @@ impl Graph {
                     .filter(|&&b| b == b'\n')
                     .count()
             };
+            if let Some(at) = &style_line
+                && matches!(
+                    node.kind(),
+                    AstKind::JSXAttribute(_) | AstKind::CallExpression(_)
+                )
+            {
+                styles.node(node.kind(), s, || at(span.start as usize));
+            }
             let warn = |graph: &mut Self, reason: &str| {
                 graph
                     .warnings
@@ -1764,6 +1787,9 @@ impl Graph {
                 _ => {}
             }
         }
+        if let Some(css) = &mut self.css {
+            css.insert(f.into(), styles);
+        }
         self.modules.insert(f.to_string(), facts);
         Ok(())
     }
@@ -1860,6 +1886,7 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
             a.as_str(),
             "--ci"
                 | "--usage"
+                | "--css"
                 | "--files"
                 | "--format=json"
                 | "--format=markdown"
@@ -1872,12 +1899,15 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         return Err("unknown project option".into());
     }
     let usage = args.iter().any(|a| a == "--usage");
-    if usage && ci_mode {
+    let css = args.iter().any(|a| a == "--css");
+    if (usage || css) && ci_mode {
         return Err(
-            "--usage is a read-only project report, incompatible with --ci or --files".into(),
+            "--usage or --css is a read-only project report, incompatible with --ci or --files"
+                .into(),
         );
     }
     let mut g = Graph {
+        css: css.then(BTreeMap::new),
         usage: usage.then(usage::Evidence::default),
         hints: BTreeSet::new(),
         references: BTreeSet::new(),
@@ -2064,6 +2094,9 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
     g.git_ignored = workspace::ignored_imports(&g, &used);
     let (root_imports, workspaces) = g.import_reports(&used);
     let mut report = json!({"untrackedReads":reads,"possibleOutputs":possible_outputs,"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics});
+    if let Some(facts) = &g.css {
+        report["css"] = css::report(&g, facts, &filters);
+    }
     if let Some(info) = &g.usage {
         report["usage"] = info.report(&g, &used);
     }

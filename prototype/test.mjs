@@ -2469,3 +2469,104 @@ test("Worker の生成先とビルドが一致しても再公開の可能性を�
   put("package.json",JSON.stringify(manifest));
   assert.ok(!check(1,"--usage").usage.entries.some(x=>x.writer));
 });
+
+test("CSS 調査は HTML と TSX を結び、コメントや UI 文字列にある名前を利用と数えない",t=>{
+  const files={
+    "package.json":'{"private":true}',
+    "index.html":`<link href=./page.css rel=stylesheet><script type=module src="./main.tsx"></script>
+<style>.embedded, #top {color:#fff}</style>
+<main class="embedded" id=top title="class='stale'"></main><!-- <i class="stale"> -->`,
+    "page.css":`@import url("./extra.css");
+/* .fake { } */
+@media screen {.methods.compact, .done,.soon,.news-notice,.empty,#panel {color:#fff}}
+.stale,#stale,[title=".fake"]{content:".fake { }";background:#bad}
+.added,.second,.removed,.checked,.base,.mode-a,.mode-b,.starter,.two-way{}`,
+    "extra.css":'@import "./palette.css";.direct{}',
+    "palette.css":"#later{}",
+    "main.tsx":`import "./app.css";
+document.documentElement.classList.toggle("compact", small);
+el.classList.add("added","second");el.classList.remove("removed");el.classList.contains("checked");
+const note="stale"; // el.classList.add("stale")
+const ui=<section className={panel ? "compact" : "methods"} id={"panel"}>
+<i className={done?"done":undefined}/><i className={urgent && "soon"}/>
+<i className={notice ? (empty ? "empty news-notice" : "news-notice") : undefined}/>
+<p className={\`base mode-\${flag?"a":"b"}\`}>stale</p>
+<b className={[starter && "starter", marked && "two-way"].filter(Boolean).join(" ")}/>
+<span className="direct app"/></section>`,
+    "app.css":".app{}"
+  };
+  const {inspect,run,unchanged,put,check}=committed(t,files,false);
+  const {css,...base}=inspect(0,"--css","--usage");
+  assert.deepEqual(base,inspect(0,"--usage"));
+  const rows=css.definitions;
+  assert.deepEqual(rows.filter(x=>x.status==="candidate").map(x=>[x.kind,x.name]),[["class","stale"],["id","later"],["id","stale"]]);
+  assert.deepEqual(rows.filter(x=>x.status==="referenced").map(x=>x.name).sort(),
+    "methods compact done soon news-notice empty panel added second removed checked base mode-a mode-b starter two-way embedded top direct app".split(" ").sort());
+  assert.deepEqual(rows.find(x=>x.name==="compact").sources[0],{file:"main.tsx",line:2,via:"classList"});
+  assert.equal(rows.find(x=>x.name==="embedded").line,2);
+  for(const mode of ["--autofix","--preview","--ci","--files"])assert.equal(run("--css",mode).status,2);
+  unchanged();
+  put("other.html",'<div class="stale" id="later"></div>');
+  put("unused.css",".other{}");
+  const other=check(1,"--css");
+  assert.deepEqual(other.css,css);
+  assert.ok(other.unused.includes("unused.css"));
+  put("main.tsx",files["main.tsx"]+';el.classList.add("stale");');
+  assert.equal(check(1,"--css").css.definitions.find(x=>x.name==="stale"&&x.kind==="class").status,"referenced");
+});
+
+test("CSS の動的な補間と外部参照は保留し、ファイル除外と CI は独立させる",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true}');
+  put("index.html",'<link rel=stylesheet href="main.css"><script type=module src="app.tsx"></script>');
+  put("main.css",'.known,.failed,#unmatched{}');
+  put("app.tsx",'const view=<i className={`known ${state}`}/>;');
+  assert.deepEqual(check(0,"--css").css.definitions.map(x=>[x.name,x.status]),[["failed","unknown"],["known","referenced"],["unmatched","candidate"]]);
+  assert.deepEqual(check(0,"--ci").findings,[]);
+  put("main.css",'.known{}');
+  assert.deepEqual(check(0,"--ci").findings,[]);
+  put("main.css",'@import "https://example.invalid/reset.css";.known,#external{}');
+  const external=check(0,"--css").css;
+  assert.deepEqual(external.incomplete,["main.css"]);
+  assert.equal(external.definitions.find(x=>x.name==="external").status,"unknown");
+  put("app.tsx",'import styles from "./panel.module.css";const ui=<p className={styles.title}/>;');
+  put("panel.module.css",".title{}");
+  put("main.css",".fallback{}");
+  const module=check(0,"--css").css;
+  assert.deepEqual(module.incomplete,["panel.module.css"]);
+  assert.deepEqual(module.definitions.map(x=>x.name),["fallback"]);
+  put(".unused-check-ignore","main.css # 外部ウィジェット用");
+  assert.deepEqual(check(0,"--css").css.definitions,[]);
+  put(".unused-check-ignore","");
+  put("main.css","/* unused-check:ignore-file 外部ウィジェット用 */.fallback{}");
+  assert.deepEqual(check(0,"--css").css.definitions,[]);
+});
+
+test("CSS カスタムプロパティはインライン SVG と setProperty の読み書きを区別する",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true}');
+  put("index.html",'<link rel=stylesheet href="./shop.css"><script type=module src="./app.tsx"></script>');
+  put("app.tsx",'import "./today.css";page.style.setProperty("--ratio",String(r));\nconst view=err && <svg><path fill="var(--accent)" /></svg>;');
+  put("shop.css",':root{--accent:red;--old:black}\n'+[1,2,3,4].map(i=>'[data-shop="'+i+'"]{--accent:blue}').join("\n"));
+  put("today.css",'div{zoom:var(--ratio);content:"var(--old)"} /* var(--old) */');
+  const {definitions}=check(0,"--css").css;
+  assert.deepEqual(definitions.filter(x=>x.name==="--accent"&&x.sources[0].file==="app.tsx").map(x=>x.line),[1,2,3,4,5]);
+  assert.equal(definitions.find(x=>x.name==="--old").status,"candidate");
+  assert.deepEqual(definitions.find(x=>x.name==="--ratio").sources,[{file:"today.css",line:1,via:"var"}]);
+});
+
+test("別の SVG 文書とテンプレート、テスト、文字列用の CSS は画面に混ぜない",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({private:true,scripts:{test:"vitest run tests"},devDependencies:{vitest:"1"}}));
+  put("index.html",`<script type=module src="app.tsx"></script><img src="icon.svg">
+<template><i class="unused"></i></template><textarea><i id="badge"></i></textarea>
+<style>.unused,#badge{color:red}</style>`);
+  put("icon.svg",'<svg xmlns="http://www.w3.org/2000/svg"><path id="badge" class="unused"/></svg>');
+  put("tests/demo.test.tsx",'const demo=<i className="unused"/>;');
+  put("app.tsx",'import text from "./raw.css?raw";console.log(text);');
+  put("raw.css",".raw{}");
+  const rows=check(0,"--css").css.definitions;
+  assert.deepEqual(rows.map(x=>[x.name,x.status]),[["unused","candidate"],["badge","candidate"]]);
+  put("app.tsx",'import text from "./raw.css?raw";const icon=<svg><path id="badge" className="unused" /></svg>;');
+  assert.deepEqual(check(0,"--css").css.definitions.map(x=>x.status),["referenced","referenced"]);
+});
