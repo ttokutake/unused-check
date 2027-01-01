@@ -2972,3 +2972,26 @@ test("同じ行の別スコープ、公開 API、暗黙の契約と副作用を�
   assert.equal(check(1).localCandidates[0].name,"dead");
   assert.equal(check(1,"--ci").findings[0].detail,"dead");
 });
+
+test("使用状況が入れ替わっても同じ行の別スコープへ除外を引き継がない",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true,"main":"app.ts"}');
+  const source=(a,b)=>`export function one(){const x=1;return ${a}} export function two(){const x=2;return ${b}}`;
+  const original=source("0","x");
+  put("app.ts",original);
+  const first="x@"+original.indexOf("x=1");
+  const second="x@"+original.indexOf("x=2");
+  assert.equal(check(1).localCandidates[0].detail,first);
+  assert.equal(check(1,"--ci").findings[0].detail,first);
+  put(".unused-check-ignore","local:1="+first+" app.ts # one だけ保持");
+  assert.equal(check(0).localIgnores[0].matches,1);
+  assert.equal(check(0,"--ci").ignores[0].matches,1);
+  put("app.ts",source("x","0"));
+  const normal=check(1),ci=check(1,"--ci");
+  assert.deepEqual(normal.localCandidates.map(x=>x.detail),[second]);
+  assert.deepEqual(ci.findings.map(x=>x.detail),[second]);
+  for(const rule of [normal.localIgnores[0],ci.ignores[0]]){
+    assert.equal(rule.matches,0);
+    assert.equal(rule.review,true);
+  }
+});

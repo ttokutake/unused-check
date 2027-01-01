@@ -103,6 +103,8 @@ impl Report {
             .iter()
             .map(|i| (i.local_name.name.as_str(), i.module_request.name.as_str()))
             .collect();
+        let mut counts = BTreeMap::new();
+        let mut rows = Vec::new();
         for id in scope.symbol_ids() {
             let flags = scope.symbol_flags(id);
             if exported.contains(&id) || flags.is_ambient() {
@@ -197,6 +199,9 @@ impl Report {
                     }
                     _ => continue,
                 };
+                // 使用状況だけが入れ替わっても、別スコープへ除外を引き継がない。
+                let pos = span.start as usize;
+                *counts.entry((line(pos), name)).or_insert(0usize) += 1;
                 let Some((writes, recursive)) = unread(sem, id, node, kind, split) else {
                     continue;
                 };
@@ -214,7 +219,6 @@ impl Report {
                 {
                     hold = Some("script-global")
                 }
-                let pos = span.start as usize;
                 let reason = hold.unwrap_or(if recursive > 0 {
                     "self-only"
                 } else if writes > 0 {
@@ -234,8 +238,17 @@ impl Report {
                 if flags.is_import() || flags.is_type_import() {
                     row["from"] = json!(imports.get(name))
                 }
-                self.0.entry(file.into()).or_default().push(row);
+                rows.push(row);
             }
+        }
+        if !rows.is_empty() {
+            for row in &mut rows {
+                let name = row["name"].as_str().unwrap();
+                if counts[&(row["line"].as_u64().unwrap() as usize, name)] > 1 {
+                    row["detail"] = json!(format!("{}@{}", name, row["offset"]));
+                }
+            }
+            self.0.insert(file.into(), rows);
         }
     }
     pub(super) fn findings(&self, used: &BTreeSet<&String>) -> BTreeMap<ci::Finding, &Value> {
@@ -244,21 +257,14 @@ impl Report {
             if !used.contains(file) {
                 continue;
             }
-            // 同じ行に同名の束縛がある場合は除外が別スコープに波及しないよう位置も含める。
-            let mut counts = BTreeMap::new();
-            for row in rows {
-                *counts
-                    .entry((row["line"].as_u64().unwrap(), row["name"].as_str().unwrap()))
-                    .or_insert(0usize) += 1;
-            }
             for row in rows.iter().filter(|r| r["status"] == "candidate") {
                 let line = row["line"].as_u64().unwrap();
-                let name = row["name"].as_str().unwrap();
-                let detail = if counts[&(line, name)] > 1 {
-                    format!("{}@{}", name, row["offset"])
-                } else {
-                    name.into()
-                };
+                let detail = row
+                    .get("detail")
+                    .unwrap_or(&row["name"])
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
                 let category = if row.get("from").is_some() {
                     "localImport"
                 } else {
