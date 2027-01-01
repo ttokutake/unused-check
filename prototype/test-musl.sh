@@ -15,7 +15,7 @@ RUN git --version && node -v && npm -v
 DOCKER
 dir=$(mktemp -d)
 cp "$1" "$dir/probe"
-tar -cf - LICENSE prototype/{stage.mjs,launcher.cjs,Cargo.toml} -C "$dir" probe |
+tar -cf - LICENSE prototype/{stage.mjs,install-fixture.mjs,launcher.cjs,Cargo.toml} -C "$dir" probe |
 docker run --rm -i --network none --user node --cap-drop ALL --security-opt no-new-privileges \
   -e HOME=/tmp -e ARCH="$arch" unused-check-test-musl sh -eu -c '
   mkdir /tmp/test && cd /tmp/test
@@ -23,22 +23,21 @@ docker run --rm -i --network none --user node --cap-drop ALL --security-opt no-n
   test "$(node -p process.arch)" = "$ARCH"
   mkdir stage consumer project
   node prototype/stage.mjs probe stage prototype/Cargo.toml
+  node prototype/install-fixture.mjs stage consumer
   cd consumer
-  echo "{\"private\":true}" > package.json
-  npm pack --offline --ignore-scripts ../stage/cli ../stage/native
-  npm install --offline --ignore-scripts --no-audit --no-fund ./*.tgz
-  test -x "node_modules/@unused-check-probe/linux-$ARCH-musl/probe"
+  test -x "node_modules/@ttokutake/unused-check-linux-$ARCH-musl/probe"
   # インストール後もライセンスと試験用の告知が完全に残ることを確認する。
-  platform=node_modules/@unused-check-probe/linux-$ARCH-musl
+  platform=node_modules/@ttokutake/unused-check-linux-$ARCH-musl
   cmp "$platform/THIRD_PARTY_NOTICES" ../prototype/Cargo.toml
+  cmp "$platform/probe" ../probe
   cmp "$platform/LICENSE" ../LICENSE
-  cmp node_modules/@unused-check-probe/cli/LICENSE ../LICENSE
+  cmp node_modules/unused-check/LICENSE ../LICENSE
   cd ../project
   git init -q
   echo "<html></html>" > index.html
   echo "console.log(1)" > check.js
   git add .
-  cli=../consumer/node_modules/.bin/unused-check-probe
+  cli=../consumer/node_modules/.bin/unused-check
   status=0
   "$cli" --project --ci > result.json || status=$?
   cat result.json

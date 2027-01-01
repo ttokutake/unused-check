@@ -4,7 +4,7 @@ const {spawnSync}=require("node:child_process");
 const {platform,arch}=process;
 if(platform==="linux")process.report.excludeEnv=true;
 const libc=platform==="linux" ? (process.report.getReport().header.glibcVersionRuntime?"-gnu":"-musl") : "";
-const name="@unused-check-probe/"+platform+"-"+arch+libc;
+const name="@ttokutake/unused-check-"+platform+"-"+arch+libc;
 try {
   const bin=require.resolve(name+"/probe"+(platform==="win32"?".exe":""));
   const result=spawnSync(bin,process.argv.slice(2),{stdio:"inherit",shell:false});

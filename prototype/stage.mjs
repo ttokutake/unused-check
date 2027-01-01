@@ -11,7 +11,7 @@ if(platform==="linux")process.report.excludeEnv=true;
 const libc=platform==="linux"?(process.report.getReport().header.glibcVersionRuntime?"glibc":"musl"):null;
 const target=[platform,arch,...(libc?[libc==="glibc"?"gnu":"musl"]:[])].join("-");
 if(!targets.includes(target))throw Error("unsupported host");
-const prefix="@unused-check-probe/", version="0.0.0";
+const prefix="@ttokutake/unused-check-", version="0.0.0";
 function stage(subdir,manifest,input,output){
   const dest=join(dir,subdir);
   mkdirSync(dest);
@@ -20,7 +20,7 @@ function stage(subdir,manifest,input,output){
   copyFileSync(new URL("../LICENSE",import.meta.url),join(dest,"LICENSE"));
   writeFileSync(join(dest,"package.json"),JSON.stringify({private:true,version,license:"MIT",...manifest},null,2));
 }
-stage("cli",{name:prefix+"cli",bin:{"unused-check-probe":"launcher.cjs"},
+stage("cli",{name:"unused-check",bin:{"unused-check":"launcher.cjs"},
   optionalDependencies:Object.fromEntries(targets.map(t=>[prefix+t,version]))},
   new URL("./launcher.cjs",import.meta.url),"launcher.cjs");
 stage("native",{name:prefix+target,os:[platform],cpu:[arch],...(libc?{libc:[libc]}:{})},
