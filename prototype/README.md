@@ -106,10 +106,16 @@ CI はデバッグ版をビルドした後で `UNUSED_CHECK_NATIVE_PARITY=1` を
 | 基本、Vite／Playwright、SVG | files, exports | 到達性と ESM の名前付き・既定 export。複雑な別名やプラグインの暗黙の利用は部分対応 |
 | 基本とツール | dependencies, devDependencies, binaries | ルートと選択したワークスペースのマニフェスト、import したパッケージ、一部のツール提供元、TypeScript の型、リテラルによる子プロセス呼び出し。実行コマンドは環境で異なる |
 | カタログと peer 依存 | catalog, catalogReferences, optionalPeerDependencies, unlisted, unresolved | 単純なブロック形式のカタログ、import した任意の peer 依存、ローカル参照先の欠落。複雑な YAML は部分対応 |
-| パッケージの imports | subpaths | 相対パスの完全一致。ワイルドカードと条件マップは要改善 |
+| パッケージの imports | subpaths | 固定キーと[ローカル条件マップ](#package-imports)。ワイルドカード・外部転送・配列は未対応 |
 | 直接の型とワークスペースの import | types, namespaceMembers, enumMembers | Oxc の束縛、直接のメンバー、基本的なワークスペース入口解決。動的キーの場合はメンバーを残す |
 | 名前空間全体を渡す引数 | nsExports, nsTypes | 利用方法が不明な名前空間を通常の export 検出から分離。他のデータ構造を経て渡される場合は保守的に判断 |
 | 既定の別名と実行時の連結成分 | duplicates, cycles | 名前付き宣言と既定の識別子の組。複数ファイルにまたがる静的な実行時成分から型専用の辺を除外 |
+
+<a id="package-imports"></a>
+
+`package.json` の [サブパスインポート](https://nodejs.org/api/packages.html#subpath-imports) はワークスペースごとに判定します。例えば `"#env": {"import":"./web.js","require":"./server.cjs","default":"./fallback.js"}` では、到達した `import "#env"` がキーと `web.js` を使います。別のキーが同じファイルを指していても、そのキーの利用にはなりません。選択されなかったファイルは別の条件で使う可能性があるので、削除の根拠にはしません。
+
+JS と Rust の比較範囲は `import`、`require`、型専用の `types` と `default` です。宣言順を尊重し、型専用では `import` も有効です。Rust は追加の `--condition` にも対応します。未使用キーの検査は全分岐が固定のローカルパスであるマップ（最大16段）に限定し、配列、外部転送、`null`、パターンを含むものは推定しません。これは未使用キーの判定範囲で、Oxc が解決できる構文の範囲とは異なります。複数の要求種別を同じファイルの同じキーに混在させる場合は要確認です。
 
 プロジェクトモードはパーサーのモジュール情報と束縛を再利用します。ファイル別に小さくまとめた情報を保持し、名前付きとスターによる再公開を通じて利用状況を伝えます。`modules.issues` には空でないグループが入ります。export の位置は0始まりの UTF-8 バイト位置です。`modules.cycles` は整列した強連結成分です。未対応と判別したカタログ構文では `catalogs` は null です。`staticImports.withoutStaticImport` は単純な import 比較で、`staticImports.unusedDependencyCandidates` はスクリプト、型提供元、パッケージ解決の `evidence` も考慮します。通常モードではこれらの追加診断は参考情報で、終了コードに影響しません。静的参照がないだけでは削除の根拠になりません。
 
