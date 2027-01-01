@@ -13,7 +13,7 @@ import {shellCommands} from "./shell.mjs";
 import {runtimeReads} from "./runtime-reads.mjs";
 import {finiteReads} from "./finite-reads.mjs";
 import {staticPaths} from "./static-paths.mjs";
-import {createProjectModel} from "./project-model.mjs";
+import {createProjectModel,localImportTarget} from "./project-model.mjs";
 
 const slash = p => p.replaceAll("\\", "/");
 const code = /\.(?:[cm]?[jt]sx?)$/i;
@@ -54,10 +54,10 @@ export function analyze(root, {
   const runtime=runtimeReads(githubActions!==false);
   const resolvedReads=[], optionalReads=[], runtimeBindings=[], runtimeUrls=[];
   const localModules=Object.create(null), subpathRefs=[];
-  function localImport(from,specifier,why) {
+  function localImport(from,specifier,why,mode="import") {
     const target=aliasTarget(vite.aliases,specifier.split(/[?#]/)[0]);
     if(!target && specifier.startsWith("#"))subpathRefs.push({from,specifier});
-    const resolved=target ? model.resolveModule("index.html","./"+target) : model.resolveModule(from,specifier);
+    const resolved=target ? model.resolveModule("index.html","./"+target) : model.resolveModule(from,specifier,mode);
     if(target) {
       why+=" via Vite alias "+specifier;
       if(!resolved.length){
@@ -65,7 +65,8 @@ export function analyze(root, {
         unknown.push({file:from,reason:"missing Vite alias target",expression:specifier,target});
       }
     }
-    if(!target && !resolved.length && model.workspacePackage(specifier)){
+    if(!target && !resolved.length && (model.workspacePackage(specifier)||
+      (specifier.startsWith("#")&&localImportTarget(model.containingPackage(from)?.data.imports?.[specifier])))){
       (localModules[from]??=Object.create(null))[specifier]=[];
       return;
     }
@@ -197,7 +198,7 @@ export function analyze(root, {
     function visit(n) {
       if(from===vite.file && vite.declarations.has(n.getStart(sf)))return;
       if((ts.isImportDeclaration(n)||ts.isExportDeclaration(n))&&n.moduleSpecifier) {
-        const v=literal(n.moduleSpecifier);if(v!==null)localImport(from,v,"module import");
+        const v=literal(n.moduleSpecifier);if(v!==null)localImport(from,v,"module import",(n.isTypeOnly||n.importClause?.isTypeOnly)?"types":"import");
       }
       if(ts.isForOfStatement(n) || (ts.isCallExpression(n) && n.expression.getText(sf).endsWith(".map"))){
         const counts=new Map(), loop=ts.isForOfStatement(n);
@@ -251,7 +252,7 @@ export function analyze(root, {
         if(url && args.length===1 && !ts.isSpreadElement(first)){
           if(val===null)runtimeUrls.push({...location(),reason:"URL without base"});
         }else if(moduleCall && val!==null){
-          localImport(from,val,name);
+          localImport(from,val,name,name);
           if(literal(first)===null && (val.startsWith(".")||val.startsWith("/")) &&
               !localModules[from]?.[val]?.length){
             unknown.push({...location(),reason:"untracked module target",target:val});
@@ -610,8 +611,7 @@ export function analyze(root, {
   const unusedSubpaths=[];
   for(const pkg of model.packages.values()){
     for(const [name,target] of Object.entries(pkg.data.imports??{})){
-      if(!name.startsWith("#") || name.includes("*") || typeof target!=="string" ||
-          !target.startsWith("./") || target.split("/").includes(".."))continue;
+      if(!name.startsWith("#") || name==="#" || name.startsWith("#/") || name.includes("*") || !localImportTarget(target))continue;
       if(!subpathRefs.some(r=>used.has(r.from) && r.specifier===name && model.containingPackage(r.from)===pkg))
         unusedSubpaths.push({file:pkg.file,name,target});
     }

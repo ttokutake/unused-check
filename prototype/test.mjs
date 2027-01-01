@@ -2316,3 +2316,52 @@ test("条件分岐の途中で移動先が不明なら同名ファイルを使�
     }
   }
 });
+
+test("条件付き imports は宣言順・要求種別・未使用キーを分けて判定する",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const {put,check,cwd}=project(t);
+  const imports={
+    "#a":{import:{development:"./dev.js",default:"./a.js"},default:"./other.js"},
+    "#b":{default:"./b.js",import:"./other.js"},
+    "#c":{import:"./other.js",require:"./c.cjs"},
+    "#d":{types:"./d.d.ts",default:"./other.js"},
+    "#unused":{import:{default:"./a.js"},default:"./b.js"},
+    "#forward":{import:"external",default:"./a.js"},"#blocked":{default:null},
+    "#":{default:"./a.js"},"#/bad":{default:"./a.js"},"#escape":{default:"./../a.js"},"#list":["./b.js"],"#pattern/*":{default:"./*.js"}
+  };
+  put("package.json",JSON.stringify({private:true,main:"index.ts",imports}));
+  put("index.ts",'import "#a"; import "#b"; require("#c"); import type { D } from "#d"; const d:D=1;');
+  for(const f of ["a.js","b.js","c.cjs","other.js","dev.js"])put(f);
+  put("d.d.ts","export type D=number;");
+  const expected=["dev.js","other.js"];
+  const r=check(1),js=analyze(cwd);
+  assert.deepEqual(r.unused,expected);
+  assert.deepEqual(js.unusedSuspects,expected);
+  assert.deepEqual(r.staticImports.subpaths,["#unused"]);
+  assert.deepEqual(js.unusedSubpaths.map(x=>x.name),["#unused"]);
+  assert.deepEqual(check(1,"--ci").findings.filter(x=>x.category==="subpaths").map(x=>x.detail),["#unused"]);
+  put(".unused-check-ignore","subpaths=#unused package.json # 外部ビルド用");
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.file).sort(),expected);
+});
+
+test("ワークスペースの条件付きキーをルートと混同せず別条件のファイルを変更しない",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const imports={"#env":{development:"./dev.js",default:"./prod.js"}};
+  const {cwd,inspect,run,unchanged}=committed(t,{
+    "package.json":JSON.stringify({private:true,type:"module",main:"index.js",imports,workspaces:["packages/*"]}),
+    "index.js":'import "#env";',"dev.js":"export const spare=1;","prod.js":"",
+    "packages/lib/package.json":JSON.stringify({name:"lib",imports,main:"main.js"}),
+    "packages/lib/main.js":'import "./prod.js";',"packages/lib/prod.js":"","packages/lib/dev.js":""
+  },false);
+  const report=inspect(1),js=analyze(cwd);
+  assert.deepEqual(report.staticImports.subpaths,[]);
+  assert.deepEqual(report.workspaceImports["packages/lib/package.json"].subpaths,["#env"]);
+  assert.deepEqual(js.unusedSubpaths.map(x=>x.file),["packages/lib/package.json"]);
+  assert.deepEqual(report.unused,["dev.js","packages/lib/dev.js"]);
+  assert.deepEqual(js.unusedSuspects,report.unused);
+  assert.deepEqual(inspect(1,"--condition=development").unused,["packages/lib/dev.js","prod.js"]);
+  for(const flag of ["--preview","--autofix"]){
+    assert.equal(run(flag).status,2);
+    unchanged();
+  }
+});

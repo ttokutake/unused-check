@@ -11,6 +11,23 @@ const prefixMatch=(pattern,value)=>{
   const head=pattern.slice(0,at),tail=pattern.slice(at+1);
   return value.startsWith(head)&&value.endsWith(tail)&&value.length>=head.length+tail.length?value.slice(head.length,value.length-tail.length):null;
 };
+// すべての経路がローカルの固定パスに限られる条件マップだけを診断する。
+export function localImportTarget(value,depth=0){
+  if(typeof value==="string")return value.startsWith("./")&&!value.includes("*")&&!value.split("/").includes("..");
+  if(depth>=16||!value||typeof value!=="object"||Array.isArray(value))return false;
+  const entries=Object.entries(value);
+  return entries.length>0&&entries.every(([key,target])=>key&&!key.startsWith(".")&&!/^\d+$/.test(key)&&localImportTarget(target,depth+1));
+}
+function selectImport(value,mode){
+  if(typeof value==="string")return value;
+  // 宣言順に探索し、内側の条件が一致しない場合だけ次の条件へ進む。
+  for(const [key,target] of Object.entries(value)){
+    if(key==="default"||key===mode||(mode==="types"&&key==="import")){
+      const selected=selectImport(target,mode);
+      if(selected!==undefined)return selected;
+    }
+  }
+}
 export function createProjectModel(files,read){
   const packages=new Map(),configs=new Map(),aliases=new Map();
   let rules=[];
@@ -91,7 +108,7 @@ export function createProjectModel(files,read){
     const name=spec.startsWith("@")?spec.split("/").slice(0,2).join("/"):spec.split("/")[0];
     return byName.get(name);
   }
-  function resolveModule(file,spec){
+  function resolveModule(file,spec,mode="import"){
     const pkg=containingPackage(file);
     if(spec.startsWith("."))return [matchPath(posix.join(posix.dirname(file),spec))].filter(Boolean);
     if(spec.startsWith("/"))return [matchPath(posix.join(pkg?.dir??".",spec.slice(1)))].filter(Boolean);
@@ -104,8 +121,10 @@ export function createProjectModel(files,read){
     }
     if(spec.startsWith("#") && pkg && Object.hasOwn(pkg.data.imports??{},spec)){
       const target=pkg.data.imports[spec];
-      if(typeof target==="string" && target.startsWith("./") && !target.split("/").includes(".."))
-        return [matchPath(posix.join(pkg.dir,target))].filter(Boolean);
+      if(localImportTarget(target)){
+        const selected=selectImport(target,mode);
+        return selected===undefined?[]:[matchPath(posix.join(pkg.dir,selected))].filter(Boolean);
+      }
     }
     const dep=workspacePackage(spec);
     if(dep){

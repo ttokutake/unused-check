@@ -269,3 +269,20 @@ test("duplicate default symbols and runtime cycles exclude inline type-only edge
     assert.deepEqual(native.modules.issues.duplicates,[{file:"dup.ts",names:["f","default"]}]);
   }
 });
+
+test("条件付き imports は参照したキーと同じファイルを指す未使用キーを区別する",()=>{
+  const {knip,ours,native}=compare({
+    "package.json":JSON.stringify({name:"probe",private:true,type:"module",scripts:{start:"node index.js"},
+      imports:{"#live":{import:"./live.js",default:"./fallback.js"},"#unused":{import:"./live.js",default:"./fallback.js"}}}),
+    "index.js":'import "#live";',"live.js":"export {};","fallback.js":"export {};"
+  });
+  assert.deepEqual(knip.issues.flatMap(i=>i.subpaths.map(x=>x.name)),["#unused"]);
+  assert.deepEqual(ours.assets.unusedSubpaths.map(x=>x.name),["#unused"]);
+  assert.deepEqual(ours.assets.unusedSuspects,["fallback.js"]);
+  assert.deepEqual(ours.modules.unresolvedImportCandidates,[]);
+  if(native){
+    assert.deepEqual(native.staticImports.subpaths,["#unused"]);
+    assert.deepEqual(native.unused,["fallback.js"]);
+    assert.deepEqual(native.staticImports.unresolved,[]);
+  }
+});

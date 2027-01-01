@@ -426,6 +426,20 @@ impl Graph {
                 .insert((file.into(), "@vitest/coverage-v8".into(), "Vitest coverage"));
         }
     }
+    // 外部転送・配列・無効な分岐を含むマップは未使用キーの候補にしない。
+    fn local_import_target(value: &Value, depth: usize) -> bool {
+        match value {
+            Value::String(path) => local_path(path),
+            Value::Object(map) if depth < 16 && !map.is_empty() => {
+                map.iter().all(|(key, target)| {
+                    !key.starts_with('.')
+                        && !key.bytes().all(|b| b.is_ascii_digit())
+                        && Self::local_import_target(target, depth + 1)
+                })
+            }
+            _ => false,
+        }
+    }
     fn static_imports(manifest: &Value, usage: Usage) -> Value {
         let Usage {
             referenced,
@@ -465,8 +479,10 @@ impl Graph {
             .flat_map(|o| o.iter())
             .filter(|(key, val)| {
                 key.starts_with('#')
+                    && key.len() > 1
+                    && !key.starts_with("#/")
                     && !key.contains('*')
-                    && val.as_str().is_some_and(local_path)
+                    && Self::local_import_target(val, 0)
                     && !requested.contains(*key)
             })
             .map(|(key, _)| key)
