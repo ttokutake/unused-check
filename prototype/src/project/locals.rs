@@ -1,4 +1,4 @@
-// 調査専用。到達済みファイルの束縛を調べ、既存の診断・除外・修正には渡さない。
+// 到達したファイルの名前の利用だけを検査する。初期化子や import の削除可否は判定しない。
 use super::*;
 use oxc_ast::ast::BindingPattern;
 use oxc_semantic::{Semantic, SymbolId};
@@ -147,7 +147,9 @@ impl Report {
                             continue;
                         }
                         initialized = v.init.is_some();
-                        if excluded_from_rest(&v.id, span) {
+                        if name.starts_with('_') && v.id.is_destructuring_pattern() {
+                            hold = Some("intentional-pattern")
+                        } else if excluded_from_rest(&v.id, span) {
                             hold = Some("object-rest")
                         }
                         "variable"
@@ -155,7 +157,19 @@ impl Report {
                     AstKind::Function(f) if f.is_function_declaration() && f.body.is_some() => {
                         "function"
                     }
-                    AstKind::Class(c) if c.is_declaration() => "class",
+                    AstKind::Class(c) if c.is_declaration() => {
+                        // デコレーターや静的初期化からクラス自体が登録される可能性がある。
+                        if !c.decorators.is_empty()
+                            || c.body.body.iter().any(|m| {
+                                m.has_decorator()
+                                    || m.is_static_block()
+                                    || (m.r#static() && m.is_property())
+                            })
+                        {
+                            hold = Some("class-initialization");
+                        }
+                        "class"
+                    }
                     AstKind::TSTypeAliasDeclaration(_) => "type",
                     AstKind::TSInterfaceDeclaration(_) => "interface",
                     AstKind::ImportSpecifier(_)
@@ -223,6 +237,40 @@ impl Report {
                 self.0.entry(file.into()).or_default().push(row);
             }
         }
+    }
+    pub(super) fn findings(&self, used: &BTreeSet<&String>) -> BTreeMap<ci::Finding, &Value> {
+        let mut result = BTreeMap::new();
+        for (file, rows) in &self.0 {
+            if !used.contains(file) {
+                continue;
+            }
+            // 同じ行に同名の束縛がある場合は除外が別スコープに波及しないよう位置も含める。
+            let mut counts = BTreeMap::new();
+            for row in rows {
+                *counts
+                    .entry((row["line"].as_u64().unwrap(), row["name"].as_str().unwrap()))
+                    .or_insert(0usize) += 1;
+            }
+            for row in rows.iter().filter(|r| r["status"] == "candidate") {
+                let line = row["line"].as_u64().unwrap();
+                let name = row["name"].as_str().unwrap();
+                let detail = if counts[&(line, name)] > 1 {
+                    format!("{}@{}", name, row["offset"])
+                } else {
+                    name.into()
+                };
+                let category = if row.get("from").is_some() {
+                    "localImport"
+                } else {
+                    "local"
+                };
+                result.insert(
+                    (false, category.into(), file.clone(), line as usize, detail),
+                    row,
+                );
+            }
+        }
+        result
     }
     pub(super) fn report(&self, used: &BTreeSet<&String>) -> Value {
         json!(

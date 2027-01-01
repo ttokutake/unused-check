@@ -3,7 +3,7 @@ const marker="<!-- unused-check:warnings:v1 -->";
 const categories=new Set(["files","uncertain","ignore","generated","unresolved","cycles",
   "dependencies","devDependencies","unlisted","optionalPeerDependencies","subpaths","catalog",
   "catalogReferences","exports","types","nsExports","nsTypes","enumMembers","namespaceMembers",
-  "duplicates","binaries","cssClass","cssId","cssProperty","cssKeyframes"]);
+  "duplicates","binaries","local","localImport","cssClass","cssId","cssProperty","cssKeyframes"]);
 const id=n=>Number.isSafeInteger(n)&&n>0;
 const validText=s=>typeof s==="string"&&s.length>0&&s.length<=4096;
 

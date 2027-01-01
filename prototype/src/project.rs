@@ -916,7 +916,7 @@ impl Graph {
             }
         }
     }
-    fn ignores(&mut self, css_rules: &mut Vec<ci::ignores::Rule>) -> Result<Vec<Regex>> {
+    fn ignores(&mut self, definition_rules: &mut Vec<ci::ignores::Rule>) -> Result<Vec<Regex>> {
         let mut filters = Vec::new();
         let name = ".unused-check-ignore";
         if self.files.contains(name) {
@@ -931,8 +931,10 @@ impl Graph {
                     if let Some(rule) = ci::ignores::parse(spec, reason, index + 1)? {
                         if rule.category == "files" {
                             filters.push(rule.matcher);
-                        } else if rule.category.starts_with("css") {
-                            css_rules.push(rule);
+                        } else if rule.category.starts_with("css")
+                            || rule.category.starts_with("local")
+                        {
+                            definition_rules.push(rule);
                         }
                     } else {
                         self.diagnostics
@@ -1942,7 +1944,7 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
             && (css || files.iter().any(|f| f.ends_with(".html"))))
         .then(BTreeMap::new),
         usage: usage.then(usage::Evidence::default),
-        locals: locals.then(locals::Report::default),
+        locals: (mode.is_none() && fix.is_none()).then(locals::Report::default),
         hints: BTreeSet::new(),
         references: BTreeSet::new(),
         web_exports: BTreeSet::new(),
@@ -1994,11 +1996,11 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
             g.root(&format!("{dir}/{file}"), "Cloudflare static asset metadata");
         }
     }
-    let mut css_rules = Vec::new();
+    let mut definition_rules = Vec::new();
     let filters = if ci_mode {
         Vec::new()
     } else {
-        g.ignores(&mut css_rules)?
+        g.ignores(&mut definition_rules)?
     };
     let mut candidates = BTreeSet::new();
     let mut paths: Vec<_> = g.files.iter().cloned().collect();
@@ -2050,15 +2052,27 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
     for (from, to, _) in &g.edges {
         outgoing.entry(from).or_default().push(to);
     }
-    let mut todo: Vec<_> = g.roots.keys().collect();
+    // ファイル除外だけで入口になった経路はローカル宣言の検査に使わない。
+    let (mut todo, ignored): (Vec<_>, Vec<_>) = g
+        .roots
+        .keys()
+        .partition(|file| g.roots[*file] != "explicit ignore");
     let mut used = BTreeSet::new();
-    while let Some(f) = todo.pop() {
-        if used.insert(f)
-            && let Some(next) = outgoing.get(f)
-        {
-            todo.extend(next)
+    let mut local_reach = None;
+    for pass in 0..2 {
+        while let Some(f) = todo.pop() {
+            if used.insert(f)
+                && let Some(next) = outgoing.get(f)
+            {
+                todo.extend(next)
+            }
+        }
+        if pass == 0 && !ignored.is_empty() {
+            local_reach = Some(used.clone());
+            todo.extend(ignored.iter().copied());
         }
     }
+    let local_used = local_reach.as_ref().unwrap_or(&used);
     // 理由付き除外は対象の診断だけを消す。依存先を新たに到達可能にしない。
     candidates.retain(|f| !used.contains(f) && !filters.iter().any(|r| r.is_match(f)));
     let edges: Vec<_> = g
@@ -2140,6 +2154,30 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         css::report(&g, facts, &used, css, &mut report, &mut css_rows);
     }
     if !ci_mode {
+        let (local_rules, css_rules) = definition_rules
+            .into_iter()
+            .partition(|rule| rule.category.starts_with("local"));
+        if let Some(info) = &g.locals {
+            let bindings = info.findings(local_used);
+            let mut active = bindings.keys().cloned().collect();
+            let ignores = ci::ignores::apply_rules(local_rules, &mut active);
+            if !ignores.is_empty() {
+                report["localIgnores"] = json!(ignores)
+            }
+            if !active.is_empty() {
+                report["localCandidates"] = Value::Array(
+                    active
+                        .iter()
+                        .map(|key| {
+                            let mut item = bindings[key].clone();
+                            item["category"] = json!(key.1);
+                            item["detail"] = json!(key.4);
+                            item
+                        })
+                        .collect(),
+                );
+            }
+        }
         let ignores = ci::ignores::apply_rules(css_rules, &mut css_rows);
         if !ignores.is_empty() {
             report["cssIgnores"] = json!(ignores);
@@ -2150,8 +2188,8 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
             }).collect());
         }
     }
-    if let Some(info) = &g.locals {
-        report["locals"] = info.report(&used);
+    if locals && let Some(info) = &g.locals {
+        report["locals"] = info.report(local_used);
     }
     if let Some(info) = &g.usage {
         report["usage"] = info.report(&g, &used);
@@ -2189,7 +2227,8 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         return ci::report(&g, &used, &report, markdown, files_only, mode, css_rows);
     }
     println!("{report}");
-    Ok(!css_rows.is_empty()
+    Ok(report.get("localCandidates").is_some()
+        || !css_rows.is_empty()
         || !candidates.is_empty()
         || !g.diagnostics.is_empty()
         || (!warnings.is_empty() && args.iter().any(|a| a == "--strict-dynamic")))
