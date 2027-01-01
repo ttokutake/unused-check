@@ -188,7 +188,7 @@ fn boundary<'a>(
     Ok(entry)
 }
 
-type Finding = (bool, String, String, usize, String);
+pub(super) type Finding = (bool, String, String, usize, String);
 
 pub(super) fn report(
     g: &Graph,
@@ -197,6 +197,7 @@ pub(super) fn report(
     markdown: bool,
     files_only: bool,
     mode: Option<fix::Mode>,
+    mut rows: BTreeSet<Finding>,
 ) -> Result<bool> {
     let pkg = &g.manifests["package.json"];
     let vite = pkg["private"] == true
@@ -207,7 +208,7 @@ pub(super) fn report(
     } else {
         boundary(g, used).map(String::from).map_err(String::from)
     };
-    let mut rows = BTreeSet::<Finding>::new();
+
     let incoming: BTreeSet<_> = g.edges.iter().map(|(_, to, _)| to.as_str()).collect();
     for file in data["unused"].as_array().unwrap() {
         let f = file.as_str().unwrap();
@@ -428,6 +429,30 @@ pub(super) fn report(
         if errors > 60 {
             println!("\n{} more findings in JSON.", errors - 60);
         }
+        if !files_only && let Some(items) = data["cssDeferred"].as_array() {
+            println!("\n### CSS 判定保留（エラー対象外）");
+            for item in items.iter().take(20) {
+                println!(
+                    "- {} `{} L{}` — `{}`",
+                    item["kind"].as_str().unwrap(),
+                    safe(item["file"].as_str().unwrap()),
+                    item["line"],
+                    safe(item["name"].as_str().unwrap())
+                );
+                if let Some(src) = item["sources"].get(0) {
+                    println!(
+                        "  - 動的な参照の可能性 `{} L{}`",
+                        safe(src["file"].as_str().unwrap()),
+                        src["line"]
+                    );
+                } else if let Some(path) = item["incomplete"].get(0) {
+                    println!("  - 調査範囲外の参照 `{}`", safe(path.as_str().unwrap()));
+                }
+            }
+            if items.len() > 20 {
+                println!("残りは JSON を参照してください。");
+            }
+        }
         println!("\n### 除外の見直し\n");
         for item in ignores.iter().take(40) {
             let state = if item["review"] == true {
@@ -439,7 +464,16 @@ pub(super) fn report(
                 "- {state} `{} L{}` `{} {}` — `{}`",
                 safe(item["file"].as_str().unwrap()),
                 item["line"],
-                item["category"].as_str().unwrap(),
+                format_args!(
+                    "{}{}{}",
+                    item["category"].as_str().unwrap(),
+                    item["at"]
+                        .as_u64()
+                        .map_or(String::new(), |n| format!(":{n}")),
+                    item["name"]
+                        .as_str()
+                        .map_or(String::new(), |s| format!("={}", safe(s)))
+                ),
                 safe(item["target"].as_str().unwrap()),
                 safe(item["reason"].as_str().unwrap())
             );
@@ -459,6 +493,9 @@ pub(super) fn report(
         }
         if let Some(ignored) = data.get("gitIgnoredImports") {
             report["gitIgnoredImports"] = ignored.clone();
+        }
+        if !files_only && let Some(deferred) = data.get("cssDeferred") {
+            report["cssDeferred"] = deferred.clone();
         }
         if files_only {
             report["scope"] = json!("files");

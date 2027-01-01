@@ -1,7 +1,8 @@
-// HTML 入口の調査専用。ファイルの到達判定、CI、修正計画には書き戻さない。
+// HTML 入口の到達グラフから定義の候補を抽出する。ファイルの到達判定は変えない。
 mod keys;
 mod motion;
 use super::*;
+use oxc_ast::ast::{AssignmentTarget, ObjectPropertyKind};
 use oxc_syntax::operator::LogicalOperator;
 use std::sync::LazyLock;
 
@@ -104,19 +105,104 @@ impl Facts {
             )
         }
     }
+    // 実行時に DOM や規則を組み立てる場合は、対応し得る定義だけを保留する。
+    fn generated(&mut self, n: usize) {
+        for kind in ["class", "id", "property", "keyframes"] {
+            self.unknown.insert((kind, n));
+        }
+    }
+
+    // 展開先のキーが固定で、DOM の名前やスタイルを渡さないリテラルは除く。
+    pub(super) fn spread(&mut self, e: &Expression, sem: &oxc_semantic::Semantic, n: usize) {
+        let mut expr = e;
+        if let Expression::CallExpression(call) = e
+            && let Expression::Identifier(id) = &call.callee
+            && let Some(Expression::ArrowFunctionExpression(arrow)) = proof::init(sem, id)
+            && let Some(body) = arrow.get_expression()
+        {
+            expr = body.without_parentheses();
+        }
+        if let Expression::ObjectExpression(obj) = expr
+            && obj.properties.iter().all(|p| {
+                let ObjectPropertyKind::ObjectProperty(p) = p else {
+                    return false;
+                };
+                let Some(key) = p.key.static_name() else {
+                    return false;
+                };
+                !matches!(
+                    key.as_str(),
+                    None | Some(
+                        "id" | "class"
+                            | "className"
+                            | "style"
+                            | "fill"
+                            | "stroke"
+                            | "dangerouslySetInnerHTML"
+                    )
+                )
+            })
+        {
+            return;
+        }
+        self.generated(n);
+    }
+
+    fn style_value(&mut self, expr: &Expression, n: usize) {
+        for v in values(expr, 8) {
+            self.variables(&v, n);
+            if v.contains('\0') {
+                self.unknown.insert(("property", n));
+            }
+        }
+    }
+
     pub(super) fn node(&mut self, node: AstKind, s: &str, line: impl Fn() -> usize) {
-        self.js_style(node, s, &line);
+        self.js_style(node, &line);
         match node {
+            AstKind::ImportExpression(i) if !matches!(i.source, Expression::StringLiteral(_)) => {
+                self.generated(line())
+            }
+            AstKind::AssignmentExpression(a)
+                if let AssignmentTarget::StaticMemberExpression(m) = &a.left =>
+            {
+                let attr = m.property.name.as_str();
+                match attr {
+                    "className" | "id" => {
+                        for v in values(&a.right, 8) {
+                            self.reference(
+                                if attr == "id" { "id" } else { "class" },
+                                &v,
+                                line(),
+                                "DOM",
+                            );
+                        }
+                    }
+                    "innerHTML" | "outerHTML" | "cssText" | "adoptedStyleSheets" => {
+                        self.generated(line())
+                    }
+                    _ => {}
+                }
+            }
             AstKind::JSXAttribute(a) => {
                 let attr = a.name.span().source_text(s);
                 let kind = match attr {
                     "className" | "class" => "class",
                     "id" => "id",
+                    "dangerouslySetInnerHTML" => return self.generated(line()),
                     "fill" | "stroke" | "style" => {
                         if let Some(JSXAttributeValue::StringLiteral(v)) = &a.value
                             && let Some(text) = v.value.as_str()
                         {
                             self.variables(text, line())
+                        } else if let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value
+                            && let Some(e) = c.expression.as_expression()
+                        {
+                            if attr == "style" {
+                                self.style_object(e, line(), 8)
+                            } else {
+                                self.style_value(e, line())
+                            }
                         }
                         return;
                     }
@@ -139,13 +225,56 @@ impl Facts {
                     }
                 }
             }
-            AstKind::CallExpression(c)
-                if let Expression::StaticMemberExpression(m) = &c.callee
-                    && let Expression::StaticMemberExpression(obj) = &m.object =>
-            {
+            AstKind::CallExpression(c) if let Expression::StaticMemberExpression(m) = &c.callee => {
                 let method = m.property.name.as_str();
+                match method {
+                    "write" | "writeln" if matches!(&m.object,Expression::Identifier(id) if id.name=="document") =>
+                    {
+                        return self.generated(line());
+                    }
+                    "insertRule" | "insertAdjacentHTML" | "replaceSync" => {
+                        return self.generated(line());
+                    }
+                    "setAttribute" => {
+                        let Some(Argument::StringLiteral(attr)) = c.arguments.first() else {
+                            return self.generated(line());
+                        };
+                        let kind = match attr.value.as_str() {
+                            Some("class") => "class",
+                            Some("id") => "id",
+                            Some("style") => return self.generated(line()),
+                            _ => return,
+                        };
+                        if let Some(Argument::StringLiteral(value)) = c.arguments.get(1) {
+                            self.reference(
+                                kind,
+                                value.value.as_str().unwrap_or("\0"),
+                                line(),
+                                "setAttribute",
+                            );
+                        } else {
+                            self.unknown.insert((kind, line()));
+                        }
+                    }
+                    "getPropertyValue" => {
+                        if let Some(Argument::StringLiteral(v)) = c.arguments.first() {
+                            self.reference(
+                                "property",
+                                v.value.as_str().unwrap_or("\0"),
+                                line(),
+                                "getPropertyValue",
+                            );
+                        } else {
+                            self.unknown.insert(("property", line()));
+                        }
+                    }
+                    _ => {}
+                }
+                let Expression::StaticMemberExpression(obj) = &m.object else {
+                    return;
+                };
                 if obj.property.name == "classList"
-                    && matches!(method, "toggle" | "add" | "remove" | "contains")
+                    && matches!(method, "toggle" | "add" | "remove" | "contains" | "replace")
                 {
                     let n = line();
                     for arg in c
@@ -262,6 +391,7 @@ impl Facts {
             let Some(name) = tag.get(1).or_else(|| tag.get(4)) else {
                 continue;
             };
+            let name_start = name.start();
             let name = name.as_str().to_ascii_lowercase();
             let attrs = tag.get(2).or_else(|| tag.get(5)).unwrap();
             let mut stylesheet = false;
@@ -290,6 +420,12 @@ impl Facts {
                     _ => {}
                 }
             }
+            if name == "script"
+                && url.is_none()
+                && tag.get(3).is_some_and(|v| !v.as_str().trim().is_empty())
+            {
+                self.generated(line(name_start));
+            }
             if name == "style"
                 && let Some(body) = tag.get(3)
             {
@@ -304,7 +440,14 @@ impl Facts {
     }
 }
 
-pub(super) fn report(g: &Graph, facts: &BTreeMap<String, Facts>, filters: &[Regex]) -> Value {
+pub(super) fn report(
+    g: &Graph,
+    facts: &BTreeMap<String, Facts>,
+    used: &BTreeSet<&String>,
+    verbose: bool,
+    report: &mut Value,
+    findings: &mut BTreeSet<ci::Finding>,
+) {
     // 文書・テスト・設定からの参照を画面の利用根拠にしない。
     let mut pending: Vec<_> = g
         .roots
@@ -314,6 +457,10 @@ pub(super) fn report(g: &Graph, facts: &BTreeMap<String, Facts>, filters: &[Rege
         .collect();
     let mut seen = BTreeSet::new();
     let mut skipped = BTreeSet::new();
+    let pkg = &g.manifests["package.json"];
+    if pkg["private"] == false || pkg.get("exports").is_some() {
+        skipped.insert("package.json".to_owned());
+    }
     let mut defs = vec![];
     let mut refs = BTreeMap::<_, Vec<_>>::new();
     let mut dynamic = BTreeMap::<_, Vec<_>>::new();
@@ -338,6 +485,13 @@ pub(super) fn report(g: &Graph, facts: &BTreeMap<String, Facts>, filters: &[Rege
             skipped.insert(file);
             continue;
         }
+        if file.ends_with(".css")
+            && g.public
+                .as_ref()
+                .is_some_and(|p| file.starts_with(&format!("{p}/")))
+        {
+            skipped.insert(file.clone());
+        }
         if let Some(next) = outgoing.get(&file) {
             pending.extend(next.iter().copied().cloned())
         }
@@ -348,7 +502,7 @@ pub(super) fn report(g: &Graph, facts: &BTreeMap<String, Facts>, filters: &[Rege
                 skipped.insert(file.clone());
             }
         }
-        if !g.ignored.contains(&file) && !filters.iter().any(|p| p.is_match(&file)) {
+        if used.contains(&file) {
             for (key, n) in &f.definitions {
                 defs.push((key, file.clone(), n))
             }
@@ -372,22 +526,43 @@ pub(super) fn report(g: &Graph, facts: &BTreeMap<String, Facts>, filters: &[Rege
     }
     defs.sort();
     let mut rows = vec![];
+    let mut deferred = vec![];
     for (key, file, n) in defs {
+        if !verbose && refs.contains_key(key) {
+            continue;
+        }
         let mut row = json!({"file":file,"line":n,"kind":key.0,"name":key.1});
         if let Some(sources) = refs.get(key) {
             row["status"] = json!("referenced");
             row["sources"] = json!(sources);
-        } else if let Some(sources) = dynamic.get(&key.0) {
+        } else if dynamic.contains_key(key.0) || !skipped.is_empty() {
             row["status"] = json!("unknown");
-            row["sources"] = json!(sources);
+            if let Some(sources) = dynamic.get(key.0) {
+                row["sources"] = json!(sources);
+            }
+            if !skipped.is_empty() {
+                row["incomplete"] = json!(skipped);
+            }
+            deferred.push(row.clone());
         } else {
-            row["status"] = json!(if skipped.is_empty() {
-                "candidate"
-            } else {
-                "unknown"
-            });
+            let category = match key.0 {
+                "class" => "cssClass",
+                "id" => "cssId",
+                "property" => "cssProperty",
+                "keyframes" => "cssKeyframes",
+                _ => unreachable!(),
+            };
+            row["status"] = json!("candidate");
+            findings.insert((false, category.into(), file, *n, key.1.clone()));
         }
-        rows.push(row);
+        if verbose {
+            rows.push(row);
+        }
     }
-    json!({"definitions":rows,"incomplete":skipped})
+    if verbose {
+        report["css"] = json!({"definitions":rows,"incomplete":skipped});
+    }
+    if !deferred.is_empty() {
+        report["cssDeferred"] = json!(deferred);
+    }
 }

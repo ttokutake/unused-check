@@ -50,6 +50,17 @@ pub(super) fn apply(g: &Graph, rows: &mut BTreeSet<Finding>) -> Result<Vec<Value
             reason: reason.clone(),
         });
     }
+    let ignores = apply_rules(rules, rows);
+    for (file, line, detail) in invalid {
+        rows.insert((false, "ignore".into(), file.into(), line, detail.into()));
+    }
+    Ok(ignores)
+}
+
+pub(in crate::project) fn apply_rules(
+    rules: Vec<Rule>,
+    rows: &mut BTreeSet<Finding>,
+) -> Vec<Value> {
     let mut ignores = Vec::new();
     for rule in rules {
         let before = rows.len();
@@ -62,10 +73,7 @@ pub(super) fn apply(g: &Graph, rows: &mut BTreeSet<Finding>) -> Result<Vec<Value
         let count = before - rows.len();
         ignores.push(json!({"file":rule.file,"line":rule.line,"category":rule.category,"target":rule.target,"at":rule.at,"name":rule.name,"reason":rule.reason,"matches":count,"review":count==0}));
     }
-    for (file, line, detail) in invalid {
-        rows.insert((false, "ignore".into(), file.into(), line, detail.into()));
-    }
-    Ok(ignores)
+    ignores
 }
 
 // 通常モードでも理由と分類をパスの一部として扱わない。
@@ -87,6 +95,7 @@ pub(in crate::project) fn parse(spec: &str, why: &str, line: usize) -> Result<Op
         || target.contains("..")
         || target.contains(['[', ']', '{', '}', '\\', ':'])
         || !target.contains(|c: char| c.is_alphanumeric())
+        || (category.starts_with("css") && name.is_none())
         || !matches!(
             category,
             "files"
@@ -108,6 +117,10 @@ pub(in crate::project) fn parse(spec: &str, why: &str, line: usize) -> Result<Op
                 | "namespaceMembers"
                 | "duplicates"
                 | "binaries"
+                | "cssClass"
+                | "cssId"
+                | "cssProperty"
+                | "cssKeyframes"
         )
         || (category == "files" && (at.is_some() || name.is_some()))
         || at == Some(0)

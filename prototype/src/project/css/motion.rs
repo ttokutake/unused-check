@@ -105,7 +105,31 @@ impl Facts {
         }
     }
 
-    pub(super) fn js_style(&mut self, node: AstKind, s: &str, line: &impl Fn() -> usize) {
+    pub(super) fn style_object(&mut self, e: &Expression, n: usize, depth: u8) {
+        match e.without_parentheses() {
+            Expression::ConditionalExpression(c) if depth > 0 => {
+                self.style_object(&c.consequent, n, depth - 1);
+                self.style_object(&c.alternate, n, depth - 1);
+            }
+            Expression::Identifier(i) if i.name == "undefined" => {}
+            Expression::NullLiteral(_) => {}
+            Expression::ObjectExpression(obj) => {
+                for p in &obj.properties {
+                    if let ObjectPropertyKind::ObjectProperty(p) = p
+                        && let Some(name) = p.key.static_name()
+                    {
+                        self.js_motion(name.as_str().unwrap_or(""), &p.value, n);
+                        self.style_value(&p.value, n);
+                    } else {
+                        self.unknown.extend([("property", n), ("keyframes", n)])
+                    }
+                }
+            }
+            _ => self.unknown.extend([("property", n), ("keyframes", n)]),
+        }
+    }
+
+    pub(super) fn js_style(&mut self, node: AstKind, line: &impl Fn() -> usize) {
         match node {
             AstKind::AssignmentExpression(a)
                 if let AssignmentTarget::StaticMemberExpression(m) = &a.left
@@ -123,19 +147,6 @@ impl Facts {
                     && let Some(v) = c.arguments.get(1).and_then(|v| v.as_expression()) =>
             {
                 self.js_motion(prop.value.as_str().unwrap_or(""), v, line())
-            }
-            AstKind::JSXAttribute(a)
-                if a.name.span().source_text(s) == "style"
-                    && let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value
-                    && let JSXExpression::ObjectExpression(obj) = &c.expression =>
-            {
-                for p in &obj.properties {
-                    if let ObjectPropertyKind::ObjectProperty(p) = p
-                        && let Some(name) = p.key.static_name()
-                    {
-                        self.js_motion(name.as_str().unwrap_or(""), &p.value, line())
-                    }
-                }
             }
             _ => {}
         }
