@@ -788,15 +788,18 @@ pub(super) fn command_args(args: &[String]) -> &[String] {
     argv
 }
 
-// Literal package script commands only. Never scan through a substitution
-// or interpret a quoted separator as the start of another command.
+// コマンド位置の引用されていない予約語だけを読み飛ばし、条件の真偽は推測しない。
 pub(super) fn script_commands(text: &str) -> Vec<Vec<String>> {
     let mut commands = vec![];
     let mut args = Vec::new();
     let mut word = String::new();
     let mut quote = None;
     let mut chars = text.chars().peekable();
+    let mut quoted = false;
     while let Some(ch) = chars.next() {
+        if matches!(ch, '\\' | '\'' | '"') {
+            quoted = true;
+        }
         match ch {
             '\\' if quote != Some('\'') => {
                 let Some(next) = chars.next() else {
@@ -827,9 +830,18 @@ pub(super) fn script_commands(text: &str) -> Vec<Vec<String>> {
             '\'' | '"' => quote = Some(ch),
             '#' if word.is_empty() => break,
             '|' | '&' | ';' | '\n' | ' ' | '\t' => {
-                if !word.is_empty() {
+                if args.is_empty()
+                    && !quoted
+                    && matches!(
+                        word.as_str(),
+                        "if" | "elif" | "then" | "else" | "while" | "until" | "do" | "!"
+                    )
+                {
+                    word.clear();
+                } else if !word.is_empty() {
                     args.push(std::mem::take(&mut word));
                 }
+                quoted = false;
                 if !matches!(ch, ' ' | '\t') && !args.is_empty() {
                     commands.push(std::mem::take(&mut args));
                 }
