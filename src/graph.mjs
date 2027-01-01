@@ -426,7 +426,9 @@ export function analyze(root, {
       if(!Array.isArray(list))return;
       for(const [index,step] of list.entries()){
         if(typeof step?.uses==="string"&&step.uses.startsWith("./")){
-          for(const name of ["action.yml","action.yaml"]){
+          const names=["action.yml","action.yaml"];
+          if(posix.normalize(step.uses).startsWith(".github/actions/"))names.push("Dockerfile","dockerfile");
+          for(const name of names){
             const path=posix.join(step.uses,name);
             if(files.has(path)){ref(file,path,"GitHub Actions local action");break;}
           }
@@ -441,6 +443,12 @@ export function analyze(root, {
     if(file.startsWith(".github/actions/")){
       const runs=data?.runs;
       if(runs?.using==="composite")steps(runs.steps,["runs"]);
+      // ローカルのビルド定義だけを参照する。コンテナ内のパスはリポジトリのパスと区別する。
+      const image=runs?.image;
+      if(runs?.using==="docker"&&typeof image==="string"&&!image.startsWith("/")&&!/[:$\\]/.test(image)
+        &&/(?:^Dockerfile\.|Dockerfile$)/i.test(image.split("/").at(-1))){
+        ref(file,posix.join(posix.dirname(file),image),"GitHub Actions Dockerfile");
+      }
       if(["node16","node20","node24"].includes(runs?.using)){
         for(const key of ["pre","main","post"]){
           const path=runs[key];

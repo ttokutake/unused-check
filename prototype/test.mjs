@@ -2195,3 +2195,49 @@ test("理由付きのパターンは対象候補だけに効き、無効な全�
   assert.deepEqual(ci.ignores.map(r=>r.review),[false,true]);
   assert.deepEqual(analyze(cwd).unusedSuspects,["spare.png"]);
 });
+
+test("Docker アクションの定義だけを参照し、リモート画像や未到達の設定は使わない",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const {put,check,cwd}=project(t);
+  const workflow=".github/workflows/ci.yml",dir=".github/actions/build/",action=dir+"action.yaml";
+  put("package.json",'{"private":true}');
+  put(workflow,"on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/build");
+  const paths=["Dockerfile",dir+"Dockerfile",dir+"sub/Dockerfile.test",dir+"entry.sh"];
+  for(const path of paths)put(path,path.endsWith(".sh")?"exit 99":"FROM scratch");
+  for(const [image,target] of [
+    ["Dockerfile",paths[1]],["'./sub/Dockerfile.test' # 別の定義",paths[2]],
+    ["docker://example.invalid/Dockerfile",null],["${{ inputs.image }}",null],
+    ["../../../../Dockerfile",null],["entry.sh",null]
+  ]){
+    put(action,"runs:\n  using: docker\n  image: "+image+"\n  entrypoint: entry.sh");
+    const expected=paths.filter(f=>f!==target).sort();
+    const r=check(1);
+    assert.deepEqual(r.unused,expected,image);
+    assert.deepEqual(analyze(cwd).unusedSuspects,expected,image);
+    assert.deepEqual(check(1,"--files").findings.map(x=>x.file).sort(),expected,image);
+    if(target)assert.ok(r.edges.some(([from,to,why])=>from===action&&to===target&&why==="action Dockerfile at line 3"));
+  }
+  put(action,"runs:\n  using: docker\n  image: Dockerfile");
+  put(workflow,"on: push\njobs:\n  test:\n    steps:\n      - run: echo test");
+  const detached=[action,...paths].sort();
+  assert.deepEqual(check(1).unused,detached);
+  assert.deepEqual(analyze(cwd).unusedSuspects,detached);
+});
+
+test("ローカルアクションの定義がない場合だけ Dockerfile を直接たどる",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const {cwd,inspect,run,unchanged}=committed(t,{
+    "package.json":'{"private":true}',
+    ".github/workflows/ci.yml":"on: push\njobs:\n  test:\n    steps:\n      - uses: ./.github/actions/build\n      - uses: ./.github/actions/second",
+    ".github/actions/build/Dockerfile":"FROM scratch",
+    ".github/actions/second/dockerfile":"FROM scratch"
+  },false);
+  assert.deepEqual(inspect(0,"--ci").findings,[]);
+  assert.deepEqual(analyze(cwd).unusedSuspects,[]);
+  assert.equal(inspect(1,"--no-actions").unused.length,3);
+  assert.equal(analyze(cwd,{githubActions:false}).unusedSuspects.length,3);
+  for(const flag of ["--preview","--autofix"]){
+    assert.equal(run(flag).status,2);
+    unchanged();
+  }
+});
