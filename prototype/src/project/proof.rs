@@ -313,7 +313,29 @@ impl Hint {
             suffix: suffix.into(),
         })
     }
+    // 作業場所だけが不明な場合は固定の相対パスを残す。部分的な名前一致は除く。
+    pub(super) fn script(file: &str, line: usize, arg: &str) -> Option<Self> {
+        if arg.starts_with('-') || arg.contains(['$', '*', '?', '#', '[', ']', '`', '{', '}']) {
+            return None;
+        }
+        let suffix = super::relative_output("", arg)?;
+        if suffix.is_empty() || arg.ends_with('/') {
+            return None;
+        }
+        Some(Self {
+            file: file.into(),
+            line,
+            kind: "script",
+            prefix: String::new(),
+            suffix,
+        })
+    }
     pub(super) fn matches(&self, path: &str) -> bool {
+        if self.kind == "script" {
+            return path
+                .strip_suffix(&self.suffix)
+                .is_some_and(|base| base.is_empty() || base.ends_with('/'));
+        }
         path.strip_prefix(&self.prefix)
             .is_some_and(|s| s.ends_with(&self.suffix))
     }

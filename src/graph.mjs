@@ -5,7 +5,7 @@ import ts from "typescript";
 import { parse } from "parse5";
 import postcss from "postcss";
 import valueParser from "postcss-value-parser";
-import { parse as yaml } from "yaml";
+import { LineCounter, parseDocument, visit, isAlias } from "yaml";
 import picomatch from "picomatch";
 import {viteConfig,aliasTarget,viteBuild,browserFallbacks} from "./vite.mjs";
 import {workerBindings} from "./miniflare.mjs";
@@ -333,12 +333,37 @@ export function analyze(root, {
     }
     visit(sf);
   }
-  function command(from, value, cwd=".") {
+  function command(from, value, cwd=".",line) {
+    function unknownDirectory(reason,arg){
+      const info={file:from,reason,line};
+      // 不明な作業ディレクトリより後の固定部分をパスの区切りで照合する。
+      if(arg&&/^[\p{L}\p{N}_./ -]+$/u.test(arg)&&!arg.startsWith("-")&&!arg.startsWith("/")&&!arg.endsWith("/")){
+        const path=posix.normalize(arg);
+        if(path!=="."&&path!==".."&&!path.startsWith("../"))info.possibleFiles=[...files].filter(f=>f===path||f.endsWith("/"+path));
+      }
+      unknown.push(info);
+    }
     if(typeof value!=="string")return;
+    // 作業ディレクトリは呼び出しごとに閉じ、展開や分岐は実行しない。
+    value=value.trimStart();
+    let cd;
+    while((cd=/^cd[ \t]+(?:--[ \t]+)?(?:"([\w./ -]+)"|'([\w./ -]+)'|([\w./-]+))[ \t]*(?:&&|\r?\n)/.exec(value))){
+      const path=cd[1]??cd[2]??cd[3];
+      value=value.slice(cd[0].length).trimStart();
+      if(typeof cwd!=="string"||!cwd||path.startsWith("-")||posix.isAbsolute(path)||value.includes("||")||value.includes(";")){cwd=null;break;}
+      cwd=posix.join(cwd,path);
+      if(/^\.\.(?:\/|$)/.test(cwd)){cwd=null;break;}
+    }
     for(const tokens of shellCommands(value)){
+      if(["cd","pushd","popd"].includes(tokens[0])){cwd=null;continue;}
+
       let i=0;
       if(["pnpm","npm","npx","env"].includes(tokens[i]))i++;
       if(tokens[i]==="exec")i++;
+      if(cwd===null){
+        if(["node","tsx","ts-node","bash","sh","python","python3","tsc","quint"].includes(tokens[i]))unknownDirectory("unknown shell directory",tokens[i+1]);
+        continue;
+      }
       if(tokens[i]==="tsc"){
         const j=tokens.findIndex((t,k)=>k>i&&(t==="-p"||t==="--project"));
         const project=tokens[j+1]?.replace(/^["']|["']$/g,"");
@@ -353,7 +378,7 @@ export function analyze(root, {
       if(v.includes("$"))unknown.push({file:from,reason:"dynamic script command",expression:v});
       else if(media.test(v)){
         if(typeof cwd!=="string"||!cwd||/[$*~]/.test(cwd)||posix.isAbsolute(cwd)||/^\.\.(?:\/|$)/.test(posix.normalize(cwd))){
-          unknown.push({file:from,reason:"unknown workflow working-directory"});
+          unknownDirectory("unknown workflow working-directory",tokens[i+1]);
         }
         else resolveRef(from,v,"script command",{based:cwd});
       }
@@ -384,23 +409,38 @@ export function analyze(root, {
       for(const f of files)if(within(f)&&/^playwright\.config\.[cm]?[jt]s$/.test(local(f)))ref(from,f,"Playwright config");
     }
   }
-  function workflow(file, data) {
-    function steps(list,cwd="."){
+  function workflow(file, source) {
+    const lineCounter=new LineCounter();
+    const doc=parseDocument(source,{lineCounter});
+    if(doc.errors.length)throw doc.errors[0];
+    const location=node=>node?.range?lineCounter.linePos(node.range[0]).line:undefined;
+    // 未定義の run 別名は実行内容を推測せず、他のステップの解析を続ける。
+    visit(doc,{Pair(_,pair){
+      if(pair.key?.value==="run"&&isAlias(pair.value)&&!pair.value.resolve(doc)){
+        unknown.push({file,line:location(pair.key),reason:"unresolved workflow run alias"});
+        pair.value=null;
+      }
+    }});
+    const data=doc.toJS();
+    function steps(list,path,cwd="."){
       if(!Array.isArray(list))return;
-      for(const step of list){
+      for(const [index,step] of list.entries()){
         if(typeof step?.uses==="string"&&step.uses.startsWith("./")){
           for(const name of ["action.yml","action.yaml"]){
             const path=posix.join(step.uses,name);
             if(files.has(path)){ref(file,path,"GitHub Actions local action");break;}
           }
         }
-        if(typeof step?.run==="string")command(file,step.run,step["working-directory"]??cwd);
+        if(typeof step?.run==="string"){
+          const key=doc.getIn([...path,"steps",index],true)?.items?.find(p=>p.key?.value==="run")?.key;
+          command(file,step.run,step["working-directory"]??cwd,location(key));
+        }
       }
     }
     // アクションの JS 入口は定義ファイル基準、複合ステップは作業領域基準。
     if(file.startsWith(".github/actions/")){
       const runs=data?.runs;
-      if(runs?.using==="composite")steps(runs.steps);
+      if(runs?.using==="composite")steps(runs.steps,["runs"]);
       if(["node16","node20","node24"].includes(runs?.using)){
         for(const key of ["pre","main","post"]){
           const path=runs[key];
@@ -412,12 +452,12 @@ export function analyze(root, {
     const on=data?.on;
     const events=typeof on==="string"?[on]:Array.isArray(on)?on:Object.keys(on??{});
     if(events.some(x=>x!=="workflow_call"))rootFile(file,"GitHub Actions trigger");
-    for(const job of Object.values(data?.jobs??{})){
+    for(const [id,job] of Object.entries(data?.jobs??{})){
       if(typeof job?.uses==="string"&&job.uses.startsWith("./")){
         const target=posix.normalize(job.uses);
         if(/^\.github\/workflows\/[^/]+\.ya?ml$/.test(target))ref(file,target,"GitHub Actions reusable workflow");
       }
-      steps(job?.steps,job?.defaults?.run?.["working-directory"]??data.defaults?.run?.["working-directory"]);
+      steps(job?.steps,["jobs",id],job?.defaults?.run?.["working-directory"]??data.defaults?.run?.["working-directory"]);
     }
   }
   const pkg="package.json";
@@ -436,13 +476,23 @@ export function analyze(root, {
     if(cloudflare!==false&&publicDir&&[posix.join(publicDir,"_headers"),posix.join(publicDir,"_redirects")].includes(f))rootFile(f,"Cloudflare static asset metadata");
   }
   for(const f of entries)rootFile(f,"explicit entry");
+  const excluded=new Map();
   if(files.has(".unused-check-ignore")) {
     rootFile(".unused-check-ignore","ignore configuration");
     const seen=new Set();
     for(const [index,line] of text(".unused-check-ignore").split(/\r?\n/).entries()){
       const trimmed=line.trim();
       if(!trimmed||trimmed.startsWith("#"))continue;
-      const pattern=trimmed.replace(/^\.\//,"");
+      const split=trimmed.indexOf(" #");
+      const spec=split<0?trimmed:trimmed.slice(0,split).trim();
+      const reason=split<0?null:trimmed.slice(split+2).trim();
+      if(split>=0&&(!reason||!spec)){diagnostics.push({file:".unused-check-ignore",line:index+1,reason:"missing ignore reason or target"});continue;}
+      // 分類別の除外はファイル全体に広げない。
+      if(reason&&spec.includes(" ")&&!spec.startsWith("files "))continue;
+      const pattern=reason?spec.replace(/^files +/,""):spec.replace(/^\.\//,"");
+      if(reason&&(!/[a-z0-9]/i.test(pattern)||pattern.includes("..")||/[{}[\]:]/.test(pattern))){
+        diagnostics.push({file:".unused-check-ignore",line:index+1,reason:"invalid ignore pattern",pattern});continue;
+      }
       if(pattern.startsWith("/")||pattern.startsWith("!")||pattern.split("/").includes("..")||pattern.includes("\\")){
         diagnostics.push({file:".unused-check-ignore",line:index+1,reason:"ignore pattern must be a positive repository-relative path or glob"});continue;
       }
@@ -452,8 +502,12 @@ export function analyze(root, {
       }
       seen.add(pattern);
       try {
-        const match=picomatch(pattern,{dot:true,strictBrackets:true});
+        const match=picomatch(pattern,{dot:true,strictBrackets:true,noext:!!reason});
         const matches=[...files].filter(f=>f!==".unused-check-ignore"&&match(f));
+        if(reason){
+          for(const f of matches)excluded.set(f,{reason,source:".unused-check-ignore"});
+          continue;
+        }
         if(!matches.length)diagnostics.push({file:".unused-check-ignore",line:index+1,reason:"ignore pattern matches no tracked files",pattern});
         for(const f of matches)markIgnore(f,pattern,".unused-check-ignore");
       }catch{diagnostics.push({file:".unused-check-ignore",line:index+1,reason:"invalid ignore pattern",pattern});}
@@ -481,7 +535,7 @@ export function analyze(root, {
           }
         }
       }
-      else if(githubActions!==false&&/^\.github\/(workflows\/.+|actions\/.+\/action)\.ya?ml$/.test(f))workflow(f,yaml(text(f)));
+      else if(githubActions!==false&&/^\.github\/(workflows\/.+|actions\/.+\/action)\.ya?ml$/.test(f))workflow(f,text(f));
       else if(cloudflare!==false&&/^wrangler\.jsonc?$/.test(f)){
         rootFile(f,"Cloudflare configuration");
         const p=ts.parseConfigFileTextToJson(f,text(f));
@@ -540,10 +594,10 @@ export function analyze(root, {
   const possibleBrowserFallbacks=browserFallbacks(pages,used,files,hasVite && publicDir===viteRoot && viteRoot);
   for(const {file,url,trace} of possibleBrowserFallbacks)
     used.set(file,[...trace,{file,why:"browser fallback "+url+" via "+publicDir}]);
-  const candidates=[...files].filter(f=>!used.has(f)).sort();
+  const candidates=[...files].filter(f=>!used.has(f)&&!excluded.has(f)).sort();
   // Unknown dynamic references affect confidence, but do not suppress unused reports.
   // Never remove files; both arrays are candidates for manual review.
-  const possibleDynamicReferences=Object.fromEntries(candidates.map(file=>[file,reachableUnknown.filter(u=>u.possibleFiles?.includes(file)).map(({file,reason,expression})=>({file,reason,expression}))]).filter(([,matches])=>matches.length));
+  const possibleDynamicReferences=Object.fromEntries(candidates.map(file=>[file,reachableUnknown.filter(u=>u.possibleFiles?.includes(file)).map(({file,reason,expression,line})=>({file,reason,expression,...(line?{line}:{})}))]).filter(([,matches])=>matches.length));
   for(const item of reachableUnknown){
     if(used.has(item.file))item.trace=used.get(item.file);
     if(item.reason==="dynamic import" && item.target){
@@ -559,6 +613,6 @@ export function analyze(root, {
     unusedSubpaths, possibleBrowserFallbacks, used:Object.fromEntries(used), localModules, possibleDynamicReferences,
     candidates:reachableUnknown.length?[]:candidates, uncertain:reachableUnknown.length?candidates:[],
     unusedSuspects:candidates, unresolved:reachableUnknown, suppressedUnknown, diagnostics,
-    manual:Object.fromEntries(manual), ignored:Object.fromEntries(ignored)
+    manual:Object.fromEntries(manual), ignored:Object.fromEntries([...ignored,...excluded])
   };
 }

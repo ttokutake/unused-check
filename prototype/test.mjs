@@ -2048,3 +2048,150 @@ test("外部から呼び出せるワークフローは除外後も修正を許�
     unchanged();
   }
 });
+
+test("Actions の cd はステップ内でだけ有効で、ジョブの既定から相対解決する",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const {put,check,cwd}=project(t);
+  const workflow=".github/workflows/ci.yml";
+  put("package.json","{}");
+  put(workflow,[
+    "on: push","jobs:","  test:","    defaults:","      run:","        working-directory: ./app",
+    "    steps:","      - run: |","          cd tools","          node check.mjs",
+    "      - run: node other.mjs","      - run: cd ../shared && bash test.sh",
+    "      - run: cd -- 'with space' && node ./task.js"
+  ].join("\n"));
+  const used=["app/tools/check.mjs","app/other.mjs","shared/test.sh","app/with space/task.js"];
+  const unused=["app/check.mjs","app/task.js","app/test.sh","app/tools/other.mjs","check.mjs"];
+  for(const file of [...used,...unused])put(file,file.endsWith(".sh")?"exit 99":'throw Error("実行禁止")');
+  const r=check(1);
+  assert.deepEqual(r.unused,unused);
+  assert.deepEqual(analyze(cwd).unusedSuspects,unused);
+  assert.deepEqual(check(1,"--files").findings.map(x=>x.file).sort(),unused);
+  assert.ok(r.edges.some(([from,to,why])=>from===workflow&&to===used[0]&&why.includes("in app/tools")));
+});
+
+test("npm script の cd はパッケージ基準で、動的な移動や分岐でルートの同名ファイルを使わない",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const {put,check,cwd}=project(t);
+  put("package.json",JSON.stringify({workspaces:["app"]}));
+  put("app/package.json",JSON.stringify({name:"app",scripts:{
+    run:"cd sub && cd tools && node check.js",
+    check:"cd ../tools && bash check.sh",
+    decoy:'echo "cd sub && node dead.js"'
+  }}));
+  const unused=["app/check.js","app/check.sh","app/dead.js","check.js"];
+  for(const file of [...unused,"app/sub/tools/check.js","tools/check.sh"])put(file);
+  assert.deepEqual(check(1).unused,unused);
+  assert.deepEqual(analyze(cwd).unusedSuspects,unused);
+  for(const cmd of ['cd "$RUNNER_TEMP" && node check.js',"cd ../escape && node check.js","cd app || node check.js","cd /tmp && node check.js","cd app; node check.js","cd app && node check.js || node check.js"]){
+    put(".github/workflows/check.yml","on: push\njobs:\n  test:\n    steps:\n      - run: "+cmd);
+    const r=check(1);
+    assert.deepEqual(r.unused,unused,cmd);
+    assert.deepEqual(analyze(cwd).unusedSuspects,unused,cmd);
+    assert.ok(r.unresolved.some(x=>x[2]==="unknown shell directory"),cmd);
+  }
+});
+
+test("動的な cd 単独は失敗にせず修正の根拠にも使わない",t=>{
+  const file=".github/workflows/check.yml";
+  for(const cmd of ['cd "$TEMP" && node tools/run.mjs',"cd tools&&node run.mjs"]){
+    const {run,inspect,unchanged}=committed(t,{...workflowApp,
+      [file]:"on: push\njobs:\n  test:\n    steps:\n      - run: "+cmd
+    },false);
+    assert.equal(inspect(0,"--files").errors,0);
+    for(const flag of ["--preview","--autofix"]){
+      const result=run(flag);
+      assert.equal(result.status,2);
+      assert.match(result.stderr,/unsupported shell directory/);
+      unchanged();
+    }
+  }
+});
+
+test("動的な作業場所と未解決の別名は単独で失敗せず、候補にだけ参照元を示す",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const workflow=".github/workflows/check.yml",target="tools/check.mjs";
+  for(const [step,line,reason] of [
+    ['run: cd "$TARGET_DIR" && node ./check.mjs',6,"unknown shell directory"],
+    ['working-directory: ${{ env.TARGET_DIR }}\n        run: node check.mjs',7,"unknown workflow working-directory"],
+    ['run: *missing',6,"unresolved workflow run alias"]
+  ]){
+    const {cwd,put,check}=project(t);
+    put("package.json",'{"private":true,"type":"module"}');
+    put(workflow,"on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - "+step);
+    assert.deepEqual(check(0).unresolved,[[workflow,line,reason]]);
+    assert.deepEqual(check(0,"--ci").findings,[]);
+    assert.deepEqual(check(0,"--files").findings,[]);
+    assert.deepEqual(analyze(cwd).unusedSuspects,[]);
+    put(target,'throw Error("実行禁止");');
+    const refs=step==="run: *missing"?undefined:[{file:workflow,line,kind:"script"}];
+    const graph=check(1);
+    assert.deepEqual(graph.unused,[target]);
+    assert.deepEqual(graph.possibleReferences?.[target],refs);
+    for(const flag of ["--ci","--files"]){
+      const {findings}=check(1,flag);
+      assert.equal(findings.length,1);
+      assert.equal(findings[0].file,target);
+      assert.equal(findings[0].confidence,"review");
+      assert.deepEqual(findings[0].possibleReferences,refs);
+    }
+    const js=analyze(cwd);
+    assert.deepEqual(js.unusedSuspects,[target]);
+    assert.equal(js.possibleDynamicReferences[target]?.[0].line,refs?.[0].line);
+    assert.equal(js.possibleDynamicReferences[target]?.[0].file,refs?.[0].file);
+    put(".unused-check-ignore",target+" # 動的な起動を確認済み");
+    assert.deepEqual(check(0).diagnostics,[]);
+    assert.deepEqual(analyze(cwd).unusedSuspects,[]);
+    for(const flag of ["--ci","--files"])assert.equal(check(0,flag).ignores[0].matches,1);
+    put("tools/uncheck.mjs","");
+    put(target,'import "./uncheck.mjs";');
+    put(".unused-check-ignore","files "+target+" # 動的な起動を確認済み");
+    assert.deepEqual(check(1).unused,["tools/uncheck.mjs"]);
+    assert.deepEqual(analyze(cwd).unusedSuspects,["tools/uncheck.mjs"]);
+    for(const flag of ["--ci","--files"]){
+      const {findings}=check(1,flag);
+      assert.deepEqual(findings.map(x=>x.file),["tools/uncheck.mjs"]);
+      assert.equal(findings[0].possibleReferences,undefined);
+    }
+  }
+});
+
+test("静的な作業場所は入口となり、動的な場合は除外後も変更しない",t=>{
+  const target="tools/check.mjs",workflow=".github/workflows/check.yml";
+  for(const dir of ["./tools","${{ env.TARGET_DIR }}"]){
+    const dynamic=dir!=="./tools";
+    const {inspect,unchanged,run}=committed(t,{
+      "package.json":'{"private":true,"type":"module"}',
+      [workflow]:"on: push\njobs:\n  test:\n    steps:\n      - working-directory: "+dir+"\n        run: node check.mjs\n      - run: node tools/entry.test.mjs",
+      "tools/entry.test.mjs":'import test from "node:test";test("fixture",()=>{});',
+      [target]:'throw Error("実行禁止");',
+      ...(dynamic?{".unused-check-ignore":target+" # 外部からも起動"}:{})
+    },false);
+    assert.deepEqual(inspect(0).unused,[]);
+    assert.deepEqual(inspect(0,"--ci").findings,[]);
+    for(const flag of ["--preview","--autofix"]){
+      const result=run(flag);
+      assert.equal(result.status,dynamic?2:0,result.stderr);
+      if(dynamic)assert.match(result.stderr,/unsupported shell directory/);
+      unchanged();
+    }
+  }
+});
+
+test("理由付きのパターンは対象候補だけに効き、無効な全件除外は拒否する",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const {put,check,cwd}=project(t);
+  put("package.json","{}");
+  put("tools/task.mjs","");
+  put("spare.png","");
+  put(".unused-check-ignore","** # すべて");
+  assert.equal(check(1).diagnostics.length,1);
+  assert.equal(check(1,"--ci").findings.length,3);
+  assert.deepEqual(analyze(cwd).unusedSuspects,["spare.png","tools/task.mjs"]);
+  put(".unused-check-ignore","files tools/*.mjs # 外部処理\nuncertain:6 .github/workflows/ci.yml # 旧設定");
+  assert.deepEqual(check(1).unused,["spare.png"]);
+  const ci=check(1,"--ci");
+  assert.deepEqual(ci.findings.map(x=>x.file),["spare.png"]);
+  assert.deepEqual(ci.ignores.map(r=>r.review),[false,true]);
+  assert.deepEqual(analyze(cwd).unusedSuspects,["spare.png"]);
+});

@@ -1,4 +1,4 @@
-mod ignores;
+pub(super) mod ignores;
 // The CI contract is intentionally narrower than project discovery.
 pub(super) mod vite;
 use super::*;
@@ -243,17 +243,6 @@ pub(super) fn report(
     let mut detect = |kind: &str, file: &str, line: usize, detail: String| {
         rows.insert((false, kind.into(), file.into(), line, detail));
     };
-    // 動的参照自体は未使用候補ではない。通常モードの根拠はグラフに保持する。
-    for (file, line, reason) in &g.warnings {
-        if used.contains(file)
-            && matches!(
-                reason.as_str(),
-                "unresolved workflow run alias" | "unknown workflow working-directory"
-            )
-        {
-            detect("uncertain", file, *line, reason.clone());
-        }
-    }
     for (category, items) in data["modules"]["issues"].as_object().unwrap() {
         for item in items.as_array().unwrap() {
             let file = item["file"].as_str().unwrap();
