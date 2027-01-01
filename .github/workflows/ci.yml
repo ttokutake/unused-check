@@ -14,6 +14,8 @@ concurrency:
 
 jobs:
   test:
+    env:
+      UNUSED_CHECK_RELEASE: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -35,14 +37,14 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Analyzer tests
         run: pnpm test
-      - name: Build isolated Rust probe
-        run: cargo build --locked --manifest-path prototype/Cargo.toml
+      - name: Build isolated Rust probe (release)
+        run: cargo build --release --locked --manifest-path prototype/Cargo.toml
       - name: Compare reference fixtures with Knip and the native probe
         env:
           UNUSED_CHECK_NATIVE_PARITY: "1"
         run: pnpm test:parity
       - name: Check Rust diagnostics
-        run: cargo clippy --locked --manifest-path prototype/Cargo.toml -- -D warnings
+        run: cargo clippy --release --locked --manifest-path prototype/Cargo.toml -- -D warnings
       - name: Compare native probe, local launcher and TypeScript control
         run: node --test prototype/test.mjs
       - name: Test offline npm packages on native Alpine Linux
@@ -51,8 +53,8 @@ jobs:
           target="$(uname -m)-unknown-linux-musl"
           rustup target add "$target"
           export PATH="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin:$PATH"
-          RUSTFLAGS="-C linker=rust-lld" cargo build --locked --manifest-path prototype/Cargo.toml --target "$target"
-          bash prototype/test-musl.sh "prototype/target/$target/debug/unused-check-probe"
+          RUSTFLAGS="-C linker=rust-lld" cargo build --release --locked --manifest-path prototype/Cargo.toml --target "$target"
+          bash prototype/test-musl.sh "prototype/target/$target/release/unused-check-probe"
   verify:
     if: always()
     needs: [test]

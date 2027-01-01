@@ -22,7 +22,7 @@ function compare(files,args=[]) {
     const result=JSON.parse(execFileSync(process.execPath,[comparator,root,...args],{encoding:"utf8"}));
     if(process.env.UNUSED_CHECK_NATIVE_PARITY==="1"){
       const target=process.env.CARGO_TARGET_DIR??fileURLToPath(new URL("../prototype/target",import.meta.url));
-      const binary=join(target,"debug","unused-check-probe"+(process.platform==="win32"?".exe":""));
+      const binary=join(target,process.env.UNUSED_CHECK_RELEASE==="1"?"release":"debug","unused-check-probe"+(process.platform==="win32"?".exe":""));
       const probe=spawnSync(binary,["--project"],{cwd:root,encoding:"utf8"});
       assert.ok([0,1].includes(probe.status),probe.stderr||probe.error?.message);
       result.native=JSON.parse(probe.stdout);

@@ -9,7 +9,7 @@ import test from "node:test";
 
 const here=dirname(fileURLToPath(import.meta.url));
 const localEnv={...process.env,CI:undefined,GITHUB_ACTIONS:undefined};
-const native=resolve(process.env.CARGO_TARGET_DIR??join(here,"target"),"debug",
+const native=resolve(process.env.CARGO_TARGET_DIR??join(here,"target"),process.env.UNUSED_CHECK_RELEASE==="1"?"release":"debug",
   "unused-check-probe"+(process.platform==="win32"?".exe":""));
 
 test("native CLI, staged launcher and TypeScript control return identical graphs and statuses",t=>{
@@ -226,23 +226,14 @@ test("packed private platform and launcher install offline without scripts "+pro
   mkdirSync(stage);
   // 使い捨ての試験用代替ファイル。配布用の告知は別途照合する。
   execFileSync(process.execPath,[join(here,"stage.mjs"),native,stage,join(here,"Cargo.toml")]);
-  function npm(cwd,...args){
-    return execFileSync("npm",args,{cwd,encoding:"utf8",shell:process.platform==="win32",
-      env:{...process.env,npm_config_cache:join(root,"cache"),npm_config_offline:"true",npm_config_ignore_scripts:"true",npm_config_audit:"false",npm_config_fund:"false"}});
-  }
-  for(const pkg of ["cli","native"]){
-    const dir=join(stage,pkg);
-    const [{filename}]=JSON.parse(npm(dir,"pack","--json"));
-    renameSync(join(dir,filename),join(root,pkg+".tgz"));
-  }
-  writeFileSync(join(root,"package.json"),'{"private":true}');
-  npm(root,"install","./cli.tgz","./native.tgz");
+  execFileSync(process.execPath,[join(here,"install-fixture.mjs"),stage,root]);
   const pkg=JSON.parse(readFileSync(join(stage,"native","package.json"),"utf8"));
   const host=JSON.parse(readFileSync(join(root,"node_modules",pkg.name,"package.json"),"utf8"));
   assert.deepEqual(host.os,[process.platform]);
-  const platformDir=join(root,"node_modules","@unused-check-probe",host.name.split("/")[1]);
+  const platformDir=join(root,"node_modules",host.name);
+  assert.deepEqual(readFileSync(join(platformDir,process.platform==="win32"?"probe.exe":"probe")),readFileSync(native));
   assert.deepEqual(readFileSync(join(platformDir,"THIRD_PARTY_NOTICES")),readFileSync(join(here,"Cargo.toml")));
-  for(const dir of [platformDir,join(root,"node_modules","@unused-check-probe","cli")]){
+  for(const dir of [platformDir,join(root,"node_modules","unused-check")]){
     assert.deepEqual(readFileSync(join(dir,"LICENSE")),readFileSync(join(here,"..","LICENSE")));
   }
   assert.deepEqual(host.cpu,[process.arch]);
@@ -255,10 +246,10 @@ test("packed private platform and launcher install offline without scripts "+pro
     process.report.excludeEnv=true;
     assert.deepEqual(host.libc,[process.report.getReport().header.glibcVersionRuntime?"glibc":"musl"]);
   }
-  const cli=JSON.parse(readFileSync(join(root,"node_modules","@unused-check-probe","cli","package.json"),"utf8"));
+  const cli=JSON.parse(readFileSync(join(root,"node_modules","unused-check","package.json"),"utf8"));
   for(const arch of ["x64","arm64"]){
     for(const target of ["win32-"+arch,"darwin-"+arch,"linux-"+arch+"-gnu","linux-"+arch+"-musl"]){
-      assert.equal(cli.optionalDependencies["@unused-check-probe/"+target],host.version);
+      assert.equal(cli.optionalDependencies["@ttokutake/unused-check-"+target],host.version);
     }
   }
   const cwd=join(root,"app");
@@ -266,14 +257,19 @@ test("packed private platform and launcher install offline without scripts "+pro
   writeFileSync(join(cwd,"index.html"),"<p>entry</p>");
   execFileSync("git",["init","-q"],{cwd});
   execFileSync("git",["add","index.html"],{cwd});
-  // Exercise the executable shim installed by npm, including the Windows wrapper.
+  // Windows のラッパーを含め、npm が導入したコマンドを実行する。
   const env={...process.env,PATH:join(root,"node_modules",".bin")+delimiter+process.env.PATH};
-  const stdout=execFileSync("unused-check-probe",["--project"],{cwd,env,shell:process.platform==="win32"});
+  const stdout=execFileSync("unused-check",["--project"],{cwd,env,shell:process.platform==="win32"});
   assert.deepEqual(JSON.parse(stdout).unused,[]);
-  const report=execFileSync("unused-check-probe",["--project","--ci"],{cwd,env,shell:process.platform==="win32"});
+  const report=execFileSync("unused-check",["--project","--ci"],{cwd,env,shell:process.platform==="win32"});
   assert.deepEqual(JSON.parse(report),{schemaVersion:2,errors:0,findings:[],ignores:[],possibleOutputs:[]});
-  const files=execFileSync("unused-check-probe",["--files"],{cwd,env,shell:process.platform==="win32"});
+  const files=execFileSync("unused-check",["--files"],{cwd,env,shell:process.platform==="win32"});
   assert.deepEqual(JSON.parse(files),{...JSON.parse(report),scope:"files"});
+  writeFileSync(join(cwd,"spare.js"),"throw Error()");
+  execFileSync("git",["add","spare.js"],{cwd});
+  const failed=spawnSync("unused-check",["--files"],{cwd,env,shell:process.platform==="win32"});
+  assert.equal(failed.status,1);
+  assert.deepEqual(JSON.parse(failed.stdout).findings.map(x=>x.file),["spare.js"]);
 });
 
 test("native module evidence follows named re-exports and ignores shadowed member uses",t=>{
