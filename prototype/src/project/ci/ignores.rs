@@ -96,6 +96,7 @@ pub(in crate::project) fn parse(spec: &str, why: &str, line: usize) -> Result<Op
         || target.contains(['[', ']', '{', '}', '\\', ':'])
         || !target.contains(|c: char| c.is_alphanumeric())
         || (category.starts_with("css") && name.is_none())
+        || (category.starts_with("local") && (at.is_none() || name.is_none()))
         || !matches!(
             category,
             "files"
@@ -117,6 +118,8 @@ pub(in crate::project) fn parse(spec: &str, why: &str, line: usize) -> Result<Op
                 | "namespaceMembers"
                 | "duplicates"
                 | "binaries"
+                | "local"
+                | "localImport"
                 | "cssClass"
                 | "cssId"
                 | "cssProperty"

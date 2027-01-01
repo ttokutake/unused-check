@@ -347,6 +347,12 @@ pub(super) fn report(
             })
             .collect();
     }
+    let bindings = g
+        .locals
+        .as_ref()
+        .map(|info| info.findings(used))
+        .unwrap_or_default();
+    rows.extend(bindings.keys().cloned());
     let ignores = ignores::apply(g, &mut rows)?;
     // 他分類の除外も実際の一致数で見直せるよう、全件の照合後に絞る。
     if files_only {
@@ -361,7 +367,9 @@ pub(super) fn report(
             ignores.len()
         );
     }
-    for (index, (high, kind, file, line, detail)) in rows.into_iter().rev().enumerate() {
+    for (index, key) in rows.into_iter().rev().enumerate() {
+        let binding = bindings.get(&key);
+        let (high, kind, file, line, detail) = key;
         let hints: Vec<_> = g
             .hints
             .iter()
@@ -397,6 +405,14 @@ pub(super) fn report(
                     "- **error** {kind} ({confidence}) `{location}` — `{}`",
                     safe(&detail)
                 );
+                if let Some(item) = binding {
+                    println!(
+                        "  - `{}` · `{}` · `{}`",
+                        item["kind"].as_str().unwrap(),
+                        item["scope"].as_str().unwrap(),
+                        item["reason"].as_str().unwrap()
+                    );
+                }
                 for h in hints.iter().take(3) {
                     println!(
                         "  - 参照の可能性 `{} L{}` ({})",
@@ -409,6 +425,9 @@ pub(super) fn report(
         } else {
             let local = g.local_use.get(&(file.clone(), detail.clone()));
             findings.push(json!({"severity":"error","confidence":confidence,"category":kind,"file":file,"line":if line==0{None}else{Some(line)},"detail":detail}));
+            if let Some(item) = binding {
+                findings.last_mut().unwrap()["binding"] = (*item).clone();
+            }
             if !hints.is_empty() {
                 findings.last_mut().unwrap()["possibleReferences"] = json!(
                     hints

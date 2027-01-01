@@ -1,4 +1,4 @@
-// 調査専用。到達済みファイルの束縛を調べ、既存の診断・除外・修正には渡さない。
+// 到達したファイルの名前の利用だけを検査する。初期化子や import の削除可否は判定しない。
 use super::*;
 use oxc_ast::ast::BindingPattern;
 use oxc_semantic::{Semantic, SymbolId};
@@ -103,6 +103,8 @@ impl Report {
             .iter()
             .map(|i| (i.local_name.name.as_str(), i.module_request.name.as_str()))
             .collect();
+        let mut counts = BTreeMap::new();
+        let mut rows = Vec::new();
         for id in scope.symbol_ids() {
             let flags = scope.symbol_flags(id);
             if exported.contains(&id) || flags.is_ambient() {
@@ -147,7 +149,9 @@ impl Report {
                             continue;
                         }
                         initialized = v.init.is_some();
-                        if excluded_from_rest(&v.id, span) {
+                        if name.starts_with('_') && v.id.is_destructuring_pattern() {
+                            hold = Some("intentional-pattern")
+                        } else if excluded_from_rest(&v.id, span) {
                             hold = Some("object-rest")
                         }
                         "variable"
@@ -155,7 +159,19 @@ impl Report {
                     AstKind::Function(f) if f.is_function_declaration() && f.body.is_some() => {
                         "function"
                     }
-                    AstKind::Class(c) if c.is_declaration() => "class",
+                    AstKind::Class(c) if c.is_declaration() => {
+                        // デコレーターや静的初期化からクラス自体が登録される可能性がある。
+                        if !c.decorators.is_empty()
+                            || c.body.body.iter().any(|m| {
+                                m.has_decorator()
+                                    || m.is_static_block()
+                                    || (m.r#static() && m.is_property())
+                            })
+                        {
+                            hold = Some("class-initialization");
+                        }
+                        "class"
+                    }
                     AstKind::TSTypeAliasDeclaration(_) => "type",
                     AstKind::TSInterfaceDeclaration(_) => "interface",
                     AstKind::ImportSpecifier(_)
@@ -183,6 +199,9 @@ impl Report {
                     }
                     _ => continue,
                 };
+                // 使用状況だけが入れ替わっても、別スコープへ除外を引き継がない。
+                let pos = span.start as usize;
+                *counts.entry((line(pos), name)).or_insert(0usize) += 1;
                 let Some((writes, recursive)) = unread(sem, id, node, kind, split) else {
                     continue;
                 };
@@ -200,7 +219,6 @@ impl Report {
                 {
                     hold = Some("script-global")
                 }
-                let pos = span.start as usize;
                 let reason = hold.unwrap_or(if recursive > 0 {
                     "self-only"
                 } else if writes > 0 {
@@ -220,9 +238,45 @@ impl Report {
                 if flags.is_import() || flags.is_type_import() {
                     row["from"] = json!(imports.get(name))
                 }
-                self.0.entry(file.into()).or_default().push(row);
+                rows.push(row);
             }
         }
+        if !rows.is_empty() {
+            for row in &mut rows {
+                let name = row["name"].as_str().unwrap();
+                if counts[&(row["line"].as_u64().unwrap() as usize, name)] > 1 {
+                    row["detail"] = json!(format!("{}@{}", name, row["offset"]));
+                }
+            }
+            self.0.insert(file.into(), rows);
+        }
+    }
+    pub(super) fn findings(&self, used: &BTreeSet<&String>) -> BTreeMap<ci::Finding, &Value> {
+        let mut result = BTreeMap::new();
+        for (file, rows) in &self.0 {
+            if !used.contains(file) {
+                continue;
+            }
+            for row in rows.iter().filter(|r| r["status"] == "candidate") {
+                let line = row["line"].as_u64().unwrap();
+                let detail = row
+                    .get("detail")
+                    .unwrap_or(&row["name"])
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let category = if row.get("from").is_some() {
+                    "localImport"
+                } else {
+                    "local"
+                };
+                result.insert(
+                    (false, category.into(), file.clone(), line as usize, detail),
+                    row,
+                );
+            }
+        }
+        result
     }
     pub(super) fn report(&self, used: &BTreeSet<&String>) -> Value {
         json!(

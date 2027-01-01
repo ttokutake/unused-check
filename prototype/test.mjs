@@ -126,7 +126,7 @@ test("semantic bindings, unresolved evidence and intentional suppression",t=>{
     'function local(require,load){require("./dead");load("src/dead.png")}',
     'const next="./lazy";import(next);',
     'require("./dep");import(dynamic);',
-    'load(input);'
+    'load(input);consume(local);'
   ].join("\n");
   put("src/main.ts",main);
   for(const f of ["dep.ts","lazy.ts","live.png","dead.ts","dead.png"])put("src/"+f);
@@ -279,7 +279,7 @@ test("native module evidence follows named re-exports and ignores shadowed membe
     'import {Color as C, type Point} from "./colors";',
     'import {alias} from "./barrel";',
     'const n:Point={x:C.Red}; alias();',
-    'function unrelated(C:{Blue:number}) {return C.Blue}'
+    'function unrelated(C:{Blue:number}) {return C.Blue} consume(n,unrelated);'
   ].join("\n"));
   put("colors.ts","export enum Color {Red,Blue} export interface Point{x:number} export type Spare=string");
   put("barrel.ts",'export {fn as alias} from "./lib"');
@@ -321,7 +321,7 @@ test("dependency evidence distinguishes type providers, executable aliases and u
     'import {createRequire as creator} from "node:module";',
     'const req=creator(import.meta.url);req.resolve("lib/package.json");',
     'function shadow(req,run){req.resolve("spare/package.json");run("spare-tool")}',
-    'run("missing-tool");run("sha256sum");'
+    'consume(shadow);run("missing-tool");run("sha256sum");'
   ].join("\n"));
   const r=check(0);
   assert.deepEqual(r.staticImports.unlisted,[]);
@@ -337,7 +337,7 @@ test("a local Worker class is tied to its own Vite SSR output",t=>{
     'import {build} from "vite";import {fileURLToPath} from "node:url";',
     'const bundle=await build({build:{ssr:fileURLToPath(new URL("./worker.ts",import.meta.url))}});',
     'new Miniflare({workers:[{modules:[{contents:bundle.output[0].code}],durableObjects:{A:{className:"Bound"},B:{className:"Remote",scriptName:"elsewhere"}}}]});',
-    'const unrelated={className:"Spare"};'
+    'const unrelated={className:"Spare"};consume(unrelated);'
   ].join("\n"));
   put("worker.ts","export class Bound{} export class Remote{} export class Spare{}");
   assert.deepEqual(check(0).modules.issues.exports.map(x=>x.name),["Remote","Spare"]);
@@ -480,7 +480,7 @@ test("local const chains narrow enum usage while mutable, exported and dynamic a
   put("package.json",'{"main":"main.ts"}');
   put("defs.ts","export enum Color {Green,Red}");
   const use=body=>put("main.ts",'import {Color as C} from "./defs";'+body);
-  use('const a=C;const b=a;console.log(b["Green"]);function f(b){return b.Red}');
+  use('const a=C;const b=a;console.log(b["Green"]);function f(b){return b.Red} consume(f);');
   assert.deepEqual(check(0).modules.issues.enumMembers,[{file:"defs.ts",owner:"Color",name:"Red"}]);
   for(const code of ["let a=C;a.Green","export const a=C;a.Green","const a=C;export {a as Palette};a.Green","const a=C;a[key]","const a=C;consume(a)"]){
     use(code);
@@ -494,16 +494,16 @@ test("object patterns consume original keys across const aliases and namespace i
   put("colors.ts","export enum Color {Green,Red,Blue}");
   put("tools.ts","export const used=1,spare=2;");
   const run=code=>{
-    put("app.ts",'import {Color} from "./colors"; import * as tools from "./tools"; const c=Color; const {used:spare}=tools; '+code);
+    put("app.ts",'import {Color} from "./colors"; import * as tools from "./tools"; const c=Color; const {used:spare}=tools;consume(spare); '+code);
     const issues=check(0).modules.issues;
     assert.deepEqual(issues.exports.map(x=>x.name),["spare"]);
     return (issues.enumMembers??[]).map(x=>x.name);
   };
-  assert.deepEqual(run('const {Green:Red=1,["Blue"]:b}=c;'),["Red"]);
-  assert.deepEqual(run("let Green,b; ({Green,Blue:b}=c);"),["Red"]);
+  assert.deepEqual(run('const {Green:Red=1,["Blue"]:b}=c;consume(Red,b);'),["Red"]);
+  assert.deepEqual(run("let Green,b; ({Green,Blue:b}=c);consume(Green,b);"),["Red"]);
   assert.deepEqual(run("const {Green,...rest}=c; consume(rest);"),[]);
-  assert.deepEqual(run("const {[key]:selected}=c;"),[]);
-  assert.deepEqual(run("let Green; consume(({Green}=c));"),[]);
+  assert.deepEqual(run("const {[key]:selected}=c;consume(selected);"),[]);
+  assert.deepEqual(run("let Green; consume(({Green}=c));consume(Green);"),[]);
 });
 
 test("verify outputs inspects only metadata and never changes graph reachability",t=>{
@@ -511,7 +511,7 @@ test("verify outputs inspects only metadata and never changes graph reachability
   put("package.json",'{"main":"app.js","scripts":{"build":"node build.mjs"}}');
   put("app.js",'import "./out/data";');
 
-  put("build.mjs",'import {linkSync,chmodSync,mkdirSync,writeFileSync} from "node:fs";mkdirSync("out");writeFileSync("out/data.js","export default 1");');
+  put("build.mjs",'import {mkdirSync,writeFileSync} from "node:fs";mkdirSync("out");writeFileSync("out/data.js","export default 1");');
   const base=check(0);
   const inspect=(status,extra={})=>{
     const report=readIndex(0,"--verify-outputs");
@@ -620,7 +620,7 @@ test("node preloads and option values stay separate from script entry and argume
 test("constant generated read paths stay visible without probing runtime data",t=>{
   const {put,check}=project(t);
   put("package.json",'{"main":"build.mjs"}');
-  put("build.mjs",'import {readFileSync as load} from "node:fs";\nconst p="dist/.vite/manifest.json";load(p);\nfunction shadow(p){load(p)}');
+  put("build.mjs",'import {readFileSync as load} from "node:fs";\nconst p="dist/.vite/manifest.json";load(p);\nfunction shadow(p){load(p)} consume(shadow);');
   const r=check(1,"--strict-dynamic");
   assert.deepEqual(r.untrackedReads,[{file:"build.mjs",line:2,target:"dist/.vite/manifest.json"}]);
   assert.deepEqual(r.unresolved,[["build.mjs",2,"untracked read target"],["build.mjs",3,"dynamic readFileSync"]]);
@@ -1049,7 +1049,7 @@ test("CI records static JSX imports, fixed hosts and fragments without accepting
     'import a from "./a.svg?inline"; import b from "./b.svg";',
     'const view=<><img src={a}/><img src={b}/><a href={target}/></>;',
     'const jump=<a href={`#day/${id}`}/>;',
-    'const ref=<a href={`https://example.invalid/items/${id}`}/>;'
+    'const ref=<a href={`https://example.invalid/items/${id}`}/>;consume(view,jump,ref,local);'
   ];
   put("src/view.tsx",code.join("\n"));
   const r=check(1,"--ci");
@@ -1069,7 +1069,7 @@ test("CI traces module-relative const URL and distinguishes object URLs from ove
   put("src/main.js",[
     'const path="./live.png";new URL(path,import.meta.url);',
     'const url=URL.createObjectURL(file);media.src=url;',
-    'function shadow(URL){media.src=URL.createObjectURL(file)}',
+    'function shadow(URL){media.src=URL.createObjectURL(file)} consume(shadow);',
     'new URL(path,base);','new URL(unknown,import.meta.url);',
     'const gone="./gone.png";new URL(gone,import.meta.url);'
   ].join("\n"));
@@ -1087,7 +1087,7 @@ test("CI recognizes newly allocated temp paths only through bound Node functions
   put("main.js",code.join("\n"));
   assert.equal(check(0,"--ci").referenceEvidence[0].kind,"mkdtemp");
   put("main.js",[...code,'read(j(dir,"..","input.json"));','read(j(dir,name));',
-    'function local(j){read(j(dir,"test"))}','function f(dir){read(j(dir,"x"))}'].join("\n"));
+    'function local(j){read(j(dir,"test"))}','function f(dir){read(j(dir,"x"))} consume(local,f);'].join("\n"));
   assert.deepEqual(check(0).unresolved.map(x=>x[1]),[4,5,6,7]);
 });
 
@@ -1114,7 +1114,7 @@ test("CI only associates path-compatible dynamic references with actual candidat
     'const logo=<Logo src={g[s].logo}/>;',
     'readFileSync(`images/${name}.png`);',
     'const cat=<img src={`/images/${id}.png`}/>;',
-    'import(`./pages/${page}.ts`);'
+    'import(`./pages/${page}.ts`);consume(logo,cat);'
   ].join("\n"));
   assert.equal(check(0,"--ci").errors,0);
   put("images/cat.png");put("images/cat.jpg");put("public/images/fox.png");
@@ -1148,13 +1148,16 @@ test("export preview and explicit application preserve internal type usage, runt
   const preview=check(0,"--preview-exports="+file);
   assert.equal(preview.applied,false);
   assert.deepEqual(preview.edits.map(x=>[x.name,x.line]),[["EpisodePlayback",1],["hidden",3],["helper",4]]);
-  assert.equal(inspect(1,"--ci").errors,3);
+  const before=inspect(1,"--ci").findings;
+  assert.deepEqual(before.filter(x=>x.category!=="local").map(x=>x.detail).sort(),["EpisodePlayback","helper","hidden"]);
   assert.equal(read(),text);
   typecheck();
   assert.equal(inspect(0,fix).applied,true);
   assert.equal(read(),text.replace(/export(?= type Episode| const hidden| function helper)/g,""));
   typecheck();
-  assert.equal(inspect(0,"--ci").errors,0);
+  const after=inspect(1,"--ci").findings;
+  assert.deepEqual(after,before.filter(x=>x.category==="local"));
+  assert.deepEqual(after.map(x=>x.detail).sort(),["Result","use"]);
   assert.deepEqual(inspect(0,fix).edits,[]);
 });
 
@@ -1298,7 +1301,7 @@ test("引用符の有無にかかわらず明示されたアイコンだけを J
 });
 
 test("Git の除外は追跡外の相対 import だけに適用し、未生成・実在で結果を変えない",t=>{
-  const {cwd,put,check,inspect}=project(t);
+  const {cwd,put,inspect}=project(t);
   put("package.json",'{"private":true,"main":"server/worker.ts"}');
   put("server/worker.ts",'import {assets} from "../.worker/assets";');
   put("server/old.ts","export const old=1;");
@@ -1341,7 +1344,7 @@ test("未生成の Git 除外パスへの import だけでは CI を止めない
   const {put,check}=project(t);
   put("package.json",'{"main":"server/worker.ts"}');
   put(".gitignore",".worker/\n");
-  put("server/worker.ts",'import { assets } from "../.worker/assets";');
+  put("server/worker.ts",'import { assets } from "../.worker/assets";consume(assets);');
   const r=check(0,"--ci");
   assert.equal(r.errors,0);
   assert.deepEqual(r.gitIgnoredImports,[{file:"server/worker.ts",specifier:"../.worker/assets"}]);
@@ -1723,7 +1726,7 @@ test("孤立した定数だけを削除し、同じ形式で利用中の定数�
     assert.deepEqual(plan.changes.map(x=>[x.file,x.action]),[["src/old.ts","delete"]]);
     assert.deepEqual(inspect(0,"--autofix"),{...plan,applied:true});
     assert.equal(git("diff","--name-only").trim(),"src/old.ts");
-    assert.equal(inspect(0,"--ci").errors,0);
+    assert.deepEqual(inspect(1,"--ci").findings.map(x=>[x.category,x.detail]),[["localImport","live"]]);
   }
 });
 
@@ -1820,7 +1823,7 @@ test("Vite の孤立した PNG と CSS だけを削除し、直接・間接・�
   assert.deepEqual(inspect(0,"--autofix"),{...plan,applied:true});
   assert.deepEqual(git("diff","--name-only").trim().split(/\r?\n/),files);
   assert.equal(git("diff","--cached","--name-only"),"");
-  assert.deepEqual(inspect(1,"--ci").findings.map(x=>x.detail),["live"]);
+  assert.deepEqual(inspect(1,"--ci").findings.map(x=>x.detail).sort(),["badge","live"]);
   assert.deepEqual(inspect(1).edges,graph.edges);
   assert.deepEqual(inspect(0,"--autofix").changes,[]);
 });
@@ -1830,7 +1833,7 @@ test("Vite の資材を参照に切り替えると削除案からも消える",t
     "src/main.ts":assetProject["src/main.ts"]+'import "./assets/spare.css";',
     "src/assets/spare.css":'.spare { background: url("./spare.png"); }'
   },false);
-  assert.deepEqual(inspect(1,"--ci").findings.map(x=>x.detail).sort(),["live","spare"]);
+  assert.deepEqual(inspect(1,"--ci").findings.map(x=>x.detail).sort(),["badge","live","spare"]);
   assert.deepEqual(inspect(0,"--autofix").changes,[]);
   unchanged();
 });
@@ -2327,7 +2330,7 @@ test("条件付き imports は宣言順・要求種別・未使用キーを分�
     "#":{default:"./a.js"},"#/bad":{default:"./a.js"},"#escape":{default:"./../a.js"},"#list":["./b.js"],"#pattern/*/*":{default:"./*.js"}
   };
   put("package.json",JSON.stringify({private:true,main:"index.ts",imports}));
-  put("index.ts",'import "#a"; import "#b"; require("#c"); import type { D } from "#d"; const d:D=1;');
+  put("index.ts",'import "#a"; import "#b"; require("#c"); import type { D } from "#d"; const d:D=1;consume(d);');
   for(const f of ["a.js","b.js","c.cjs","other.js","dev.js"])put(f);
   put("d.d.ts","export type D=number;");
   const expected=["dev.js","other.js"];
@@ -2433,7 +2436,7 @@ test("参照元を調べてもテスト利用は未使用にならず、内部�
   const {findings}=check(1,"--ci");
   assert.deepEqual(findings.map(x=>x.detail).sort(),["dead","reply"]);
   assert.deepEqual(findings.find(x=>x.detail==="reply").localUseLines,[2]);
-  put("app.ts",files["app.ts"]+'function f(memoryGateway){memoryGateway()}');
+  put("app.ts",files["app.ts"]+'function f(memoryGateway){memoryGateway()} consume(f);');
   assert.equal(classes(check(0,"--usage").usage.exports).memoryGateway,"testOnly");
 });
 
@@ -2530,7 +2533,7 @@ test("CSS の動的な補間と外部参照は保留し、ファイル除外と 
   const external=check(0,"--css").css;
   assert.deepEqual(external.incomplete,["main.css"]);
   assert.equal(external.definitions.find(x=>x.name==="external").status,"unknown");
-  put("app.tsx",'import styles from "./panel.module.css";const ui=<p className={styles.title}/>;');
+  put("app.tsx",'import styles from "./panel.module.css";const ui=<p className={styles.title}/>;consume(ui);');
   put("panel.module.css",".title{}");
   put("main.css",".fallback{}");
   const module=check(0,"--css").css;
@@ -2568,7 +2571,7 @@ test("別の SVG 文書とテンプレート、テスト、文字列用の CSS �
   put("raw.css",".raw{}");
   const rows=check(1,"--css").css.definitions;
   assert.deepEqual(rows.map(x=>[x.name,x.status]),[["unused","candidate"],["badge","candidate"]]);
-  put("app.tsx",'import text from "./raw.css?raw";const icon=<svg><path id="badge" className="unused" /></svg>;');
+  put("app.tsx",'import text from "./raw.css?raw";const icon=<svg><path id="badge" className="unused" /></svg>;consume(icon,text);');
   assert.deepEqual(check(0,"--css").css.definitions.map(x=>x.status),["referenced","referenced"]);
 });
 
@@ -2583,7 +2586,7 @@ type Props={status?:Mode};
 function Row(props:Props){
   const {status:mode}=props;
   return mode && mode !== "ready" && <i className={\`base \${mode}\`}/>;
-}`;
+} consume(Row);`;
   put("row.tsx",row);
   const read=(code=1)=>check(code,"--css").css.definitions;
   const status=(code)=>Object.fromEntries(read(code).map(r=>[r.name,r.status]));
@@ -2591,7 +2594,7 @@ function Row(props:Props){
   assert.deepEqual(read().find(r=>r.name==="busy").sources,[{file:"row.tsx",line:5,via:"JSX keyof",typeFile:"labels.ts",typeLine:2,type:"State"}]);
   put("row.tsx",row.replace('mode !== "ready" && ',''));
   assert.equal(status().ready,"referenced");
-  put("row.tsx",row.replace('return mode &&','return (mode:string) => mode &&'));
+  put("row.tsx",row.replace('return mode &&','void mode;return (mode:string) => mode &&'));
   assert.equal(status(0).busy,"unknown");
   put("row.tsx",row);
   put("labels.ts",labels.replace("labels=","labels:Record<string,string>="));
@@ -2840,8 +2843,8 @@ test("ローカル調査は束縛単位で読み取り・書き込み・自己�
   ].join("\n");
   put("app.tsx",source);
   put("setup.js",'throw new Error("not executed")');
-  const plain=check(0);
-  const {locals,...same}=check(0,"--locals");
+  const plain=check(1);
+  const {locals,...same}=check(1,"--locals");
   assert.deepEqual(same,plain);
   const candidates=locals.filter(x=>x.status==="candidate");
   assert.deepEqual(candidates.map(x=>x.name).sort(),["alias","SpareType","DefaultType","ns","hidden","assigned","loop","Tree","Old","Empty","renamed","second"].sort());
@@ -2858,7 +2861,7 @@ test("ローカル調査は束縛単位で読み取り・書き込み・自己�
   assert.equal(byName.optional.reason,"parameter-contract");
   assert.equal(byName.skip.reason,"object-rest");
   assert.equal(byName.React.reason,"jsx-runtime");
-  assert.deepEqual(check(0,"--locals","--usage","--css").locals,locals);
+  assert.deepEqual(check(1,"--locals","--usage","--css").locals,locals);
   for(const mode of ["--ci","--files","--preview","--autofix"]){
     assert.equal(spawnSync(native,["--project","--locals",mode],{cwd,env:localEnv}).status,2);
   }
@@ -2882,9 +2885,113 @@ test("同名の型と値、typeof、宣言マージ、公開 API とスコープ
   ].join("\n"));
   put("global.js","var globalHook = 1;");
   put("dynamic.js",'export function run(){const fromEval=1;eval("fromEval")}');
-  const rows=check(0,"--locals").locals;
+  const rows=check(1,"--locals").locals;
   const found=rows.filter(x=>x.status==="candidate");
   assert.deepEqual(found.map(x=>[x.name,x.kind,x.line]),[["A","type",1],["B","variable",2],["C","type",3],["exposed","variable",7]]);
   assert.equal(found.at(-1).scope,"nested");
   assert.deepEqual(rows.filter(x=>x.status==="deferred").map(x=>x.reason).sort(),["direct-eval","merged-declaration","script-global"]);
+});
+
+test("ローカル名の検査は通常・CI・Markdown で一致し、名前と位置を指定した除外を見直す",t=>{
+  const {cwd,put,check}=project(t);
+  put("package.json",'{"private":true,"main":"app.ts","dependencies":{"lib":"1"}}');
+  const src=[
+    'import {x as unused, type Row} from "lib";',
+    'let stale; stale=2;',
+    'function recurse(){return recurse()}',
+    'const result=start();',
+    'type Spare=Row;',
+  ].join("\n");
+  put("app.ts",src);
+  const normal=check(1);
+  const ci=check(1,"--ci");
+  assert.equal(ci.errors,5);
+  assert.deepEqual(normal.localCandidates.map(x=>x.detail).sort(),ci.findings.map(x=>x.detail).sort());
+  const byName=Object.fromEntries(ci.findings.map(x=>[x.detail,x]));
+  assert.equal(byName.unused.category,"localImport");
+  assert.equal(byName.unused.binding.from,"lib");
+  assert.equal(byName.result.binding.hasInitializer,true);
+  assert.equal(byName.stale.binding.reason,"write-only");
+  assert.equal(byName.recurse.binding.reason,"self-only");
+  assert.equal(byName.Spare.binding.kind,"type");
+  assert.equal(check(0,"--files").errors,0);
+  const md=code=>{
+    const p=spawnSync(native,["--project","--ci","--format=markdown"],{cwd,encoding:"utf8"});
+    assert.equal(p.status,code,p.stderr);
+    return p.stdout;
+  };
+  assert.match(md(1),/localImport .*app.ts L1.*unused/);
+  assert.match(md(1),/write-only/);
+  const rules=ci.findings.map(x=>x.category+":"+x.line+"="+x.detail+" app.ts # 検証用に保持");
+  put(".unused-check-ignore",rules.join("\n"));
+  assert.equal(check(0).localIgnores.length,5);
+  assert.equal(check(0,"--locals").locals.length,5);
+  for(const mode of ["--ci","--files"])assert.ok(check(0,mode).ignores.every(x=>x.matches===1&&!x.review));
+  assert.match(md(0),/active .*localImport:1=unused/);
+  put("app.ts",src+'\nconsume(unused,stale,recurse,result);export type Live=Spare;');
+  assert.ok(check(0,"--ci").ignores.every(x=>x.matches===0&&x.review));
+  assert.ok(check(0).localIgnores.every(x=>x.review));
+  assert.match(md(0),/recheck .*localImport:1=unused/);
+  for(const rule of ["local=stale app.ts # 行なし","local:2 app.ts # 名前なし","local:2=stale *.ts # 広すぎる","local:2=stale app.ts"]){
+    put(".unused-check-ignore",rule);
+    assert.equal(check(1,"--ci").findings[0].category,"ignore");
+  }
+});
+
+test("同じ行の別スコープ、公開 API、暗黙の契約と副作用を保護する",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true,"main":"app.ts"}');
+  put("app.ts",[
+    'import "./start.js";',
+    'export function one(_arg){const x=1} export function two(arg){const x=2}',
+    'const {_drop,keep}=data; consume(keep);',
+    'interface Joined{x:string} interface Joined{y:string}',
+    'using handle=acquire();',
+    'class Registered {static {register(this)}}',
+    '@register class Decorated {}',
+  ].join("\n"));
+  put("start.js",'throw new Error("実行しない")');
+  const out=check(1,"--ci");
+  assert.equal(out.errors,2);
+  const [a,b]=out.findings;
+  assert.notEqual(a.detail,b.detail);
+  assert.ok(out.findings.every(x=>x.binding.name==="x"&&x.line===2));
+  put(".unused-check-ignore","local:2="+a.detail+" app.ts # 片方のみ");
+  assert.deepEqual(check(1,"--ci").findings,[b]);
+  assert.deepEqual(check(1).localCandidates.map(x=>x.detail),[b.detail]);
+  put("app.ts",'import "./start.js";export function one(_arg){const {_skip,keep}=data; return keep}');
+  assert.equal(check(0,"--ci").errors,0);
+  assert.equal(check(0).localCandidates,undefined);
+  assert.ok(check(0,"--locals").locals.every(x=>x.status==="deferred"));
+  put("orphan.ts","export {}; const dead=1");
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.category),["files"]);
+  put("orphan.ts","// unused-check:ignore-file 手動用\nexport {}; const dead=1;");
+  assert.equal(check(0).localCandidates,undefined);
+  assert.equal(check(0,"--ci").errors,0);
+  put("app.ts",'import "./orphan.ts";import "./start.js";');
+  assert.equal(check(1).localCandidates[0].name,"dead");
+  assert.equal(check(1,"--ci").findings[0].detail,"dead");
+});
+
+test("使用状況が入れ替わっても同じ行の別スコープへ除外を引き継がない",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true,"main":"app.ts"}');
+  const source=(a,b)=>`export function one(){const x=1;return ${a}} export function two(){const x=2;return ${b}}`;
+  const original=source("0","x");
+  put("app.ts",original);
+  const first="x@"+original.indexOf("x=1");
+  const second="x@"+original.indexOf("x=2");
+  assert.equal(check(1).localCandidates[0].detail,first);
+  assert.equal(check(1,"--ci").findings[0].detail,first);
+  put(".unused-check-ignore","local:1="+first+" app.ts # one だけ保持");
+  assert.equal(check(0).localIgnores[0].matches,1);
+  assert.equal(check(0,"--ci").ignores[0].matches,1);
+  put("app.ts",source("x","0"));
+  const normal=check(1),ci=check(1,"--ci");
+  assert.deepEqual(normal.localCandidates.map(x=>x.detail),[second]);
+  assert.deepEqual(ci.findings.map(x=>x.detail),[second]);
+  for(const rule of [normal.localIgnores[0],ci.ignores[0]]){
+    assert.equal(rule.matches,0);
+    assert.equal(rule.review,true);
+  }
 });
