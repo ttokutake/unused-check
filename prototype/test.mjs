@@ -1810,8 +1810,9 @@ test("Vite の孤立した PNG と CSS だけを削除し、直接・間接・�
   assert.deepEqual(graph.unused,files);
   assert.ok(graph.edges.some(([a,b])=>a==="src/assets/live.css" && b==="src/assets/live.png"));
   const report=inspect(1,"--ci");
-  assert.deepEqual(report.findings.map(x=>x.file).sort(),files);
-  assert.ok(report.findings.every(x=>x.confidence==="high"));
+  assert.deepEqual(report.findings.filter(x=>x.category==="files").map(x=>x.file).sort(),files);
+  assert.equal(report.findings.filter(x=>x.confidence==="high").length,2);
+  assert.deepEqual(report.findings.filter(x=>x.category==="cssClass").map(x=>x.detail),["live"]);
   const plan=inspect(0,"--preview");
   assert.deepEqual(plan.changes.map(x=>x.file).sort(),files);
   assert.ok(plan.changes.every(x=>x.action==="delete" && x.reason.includes("src/main.ts")));
@@ -1819,8 +1820,8 @@ test("Vite の孤立した PNG と CSS だけを削除し、直接・間接・�
   assert.deepEqual(inspect(0,"--autofix"),{...plan,applied:true});
   assert.deepEqual(git("diff","--name-only").trim().split(/\r?\n/),files);
   assert.equal(git("diff","--cached","--name-only"),"");
-  assert.equal(inspect(0,"--ci").errors,0);
-  assert.deepEqual(inspect(0).edges,graph.edges);
+  assert.deepEqual(inspect(1,"--ci").findings.map(x=>x.detail),["live"]);
+  assert.deepEqual(inspect(1).edges,graph.edges);
   assert.deepEqual(inspect(0,"--autofix").changes,[]);
 });
 
@@ -1829,7 +1830,7 @@ test("Vite の資材を参照に切り替えると削除案からも消える",t
     "src/main.ts":assetProject["src/main.ts"]+'import "./assets/spare.css";',
     "src/assets/spare.css":'.spare { background: url("./spare.png"); }'
   },false);
-  assert.equal(inspect(0,"--ci").errors,0);
+  assert.deepEqual(inspect(1,"--ci").findings.map(x=>x.detail).sort(),["live","spare"]);
   assert.deepEqual(inspect(0,"--autofix").changes,[]);
   unchanged();
 });
@@ -1893,14 +1894,14 @@ test("SVG の href と xlink:href、CSS の間接利用は残し、孤立した 
   const before=inspect(1);
   assert.deepEqual(before.unused,old);
   assert.deepEqual(before.edges.filter(e=>e[2]==="SVG href").map(e=>e[1]).sort(),["src/assets/live.png","src/assets/used.svg"]);
-  assert.equal(inspect(1,"--ci").errors,2);
+  assert.equal(inspect(1,"--ci").errors,5);
   const plan=inspect(0,"--preview");
   unchanged();
   assert.deepEqual(plan.changes.map(x=>x.file).sort(),old);
   assert.deepEqual(inspect(0,"--autofix"),{...plan,applied:true});
   assert.deepEqual(git("diff","--name-only").trim().split(/\r?\n/),old);
-  assert.deepEqual(inspect(0).edges,before.edges);
-  assert.equal(inspect(0,"--ci").errors,0);
+  assert.deepEqual(inspect(1).edges,before.edges);
+  assert.deepEqual(inspect(1,"--ci").findings.map(x=>x.detail).sort(),["detail","hero","title"]);
   assert.deepEqual(inspect(0,"--autofix").changes,[]);
   const linked=committed(t,{...sprites,"vite.config.ts":"export default {publicDir:false};",
     "src/main.ts":sprites["src/main.ts"]+'import "./assets/old.svg";import "./assets/old.webp";'
@@ -2496,8 +2497,8 @@ const ui=<section className={panel ? "compact" : "methods"} id={"panel"}>
     "app.css":".app{}"
   };
   const {inspect,run,unchanged,put,check}=committed(t,files,false);
-  const {css,...base}=inspect(0,"--css","--usage");
-  assert.deepEqual(base,inspect(0,"--usage"));
+  const {css,...base}=inspect(1,"--css","--usage");
+  assert.deepEqual(base,inspect(1,"--usage"));
   const rows=css.definitions;
   assert.deepEqual(rows.filter(x=>x.status==="candidate").map(x=>[x.kind,x.name]),[["class","stale"],["id","later"],["id","stale"]]);
   assert.deepEqual(rows.filter(x=>x.status==="referenced").map(x=>x.name).sort(),
@@ -2521,8 +2522,8 @@ test("CSS の動的な補間と外部参照は保留し、ファイル除外と 
   put("index.html",'<link rel=stylesheet href="main.css"><script type=module src="app.tsx"></script>');
   put("main.css",'.known,.failed,#unmatched{}');
   put("app.tsx",'const view=<i className={`known ${state}`}/>;');
-  assert.deepEqual(check(0,"--css").css.definitions.map(x=>[x.name,x.status]),[["failed","unknown"],["known","referenced"],["unmatched","candidate"]]);
-  assert.deepEqual(check(0,"--ci").findings,[]);
+  assert.deepEqual(check(1,"--css").css.definitions.map(x=>[x.name,x.status]),[["failed","unknown"],["known","referenced"],["unmatched","candidate"]]);
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.category),["cssId"]);
   put("main.css",'.known{}');
   assert.deepEqual(check(0,"--ci").findings,[]);
   put("main.css",'@import "https://example.invalid/reset.css";.known,#external{}');
@@ -2536,10 +2537,10 @@ test("CSS の動的な補間と外部参照は保留し、ファイル除外と 
   assert.deepEqual(module.incomplete,["panel.module.css"]);
   assert.deepEqual(module.definitions.map(x=>x.name),["fallback"]);
   put(".unused-check-ignore","main.css # 外部ウィジェット用");
-  assert.deepEqual(check(0,"--css").css.definitions,[]);
+  assert.equal(check(0,"--css").css.definitions[0].status,"unknown");
   put(".unused-check-ignore","");
   put("main.css","/* unused-check:ignore-file 外部ウィジェット用 */.fallback{}");
-  assert.deepEqual(check(0,"--css").css.definitions,[]);
+  assert.equal(check(0,"--css").css.definitions[0].status,"unknown");
 });
 
 test("CSS カスタムプロパティはインライン SVG と setProperty の読み書きを区別する",t=>{
@@ -2549,7 +2550,7 @@ test("CSS カスタムプロパティはインライン SVG と setProperty の�
   put("app.tsx",'import "./today.css";page.style.setProperty("--ratio",String(r));\nconst view=err && <svg><path fill="var(--accent)" /></svg>;');
   put("shop.css",':root{--accent:red;--old:black}\n'+[1,2,3,4].map(i=>'[data-shop="'+i+'"]{--accent:blue}').join("\n"));
   put("today.css",'div{zoom:var(--ratio);content:"var(--old)"} /* var(--old) */');
-  const {definitions}=check(0,"--css").css;
+  const {definitions}=check(1,"--css").css;
   assert.deepEqual(definitions.filter(x=>x.name==="--accent"&&x.sources[0].file==="app.tsx").map(x=>x.line),[1,2,3,4,5]);
   assert.equal(definitions.find(x=>x.name==="--old").status,"candidate");
   assert.deepEqual(definitions.find(x=>x.name==="--ratio").sources,[{file:"today.css",line:1,via:"var"}]);
@@ -2565,7 +2566,7 @@ test("別の SVG 文書とテンプレート、テスト、文字列用の CSS �
   put("tests/demo.test.tsx",'const demo=<i className="unused"/>;');
   put("app.tsx",'import text from "./raw.css?raw";console.log(text);');
   put("raw.css",".raw{}");
-  const rows=check(0,"--css").css.definitions;
+  const rows=check(1,"--css").css.definitions;
   assert.deepEqual(rows.map(x=>[x.name,x.status]),[["unused","candidate"],["badge","candidate"]]);
   put("app.tsx",'import text from "./raw.css?raw";const icon=<svg><path id="badge" className="unused" /></svg>;');
   assert.deepEqual(check(0,"--css").css.definitions.map(x=>x.status),["referenced","referenced"]);
@@ -2584,19 +2585,19 @@ function Row(props:Props){
   return mode && mode !== "ready" && <i className={\`base \${mode}\`}/>;
 }`;
   put("row.tsx",row);
-  const read=()=>check(0,"--css").css.definitions;
-  const status=()=>Object.fromEntries(read().map(r=>[r.name,r.status]));
+  const read=(code=1)=>check(code,"--css").css.definitions;
+  const status=(code)=>Object.fromEntries(read(code).map(r=>[r.name,r.status]));
   assert.deepEqual(status(),{base:"referenced",busy:"referenced",failed:"referenced",ready:"candidate",old:"candidate"});
   assert.deepEqual(read().find(r=>r.name==="busy").sources,[{file:"row.tsx",line:5,via:"JSX keyof",typeFile:"labels.ts",typeLine:2,type:"State"}]);
   put("row.tsx",row.replace('mode !== "ready" && ',''));
   assert.equal(status().ready,"referenced");
   put("row.tsx",row.replace('return mode &&','return (mode:string) => mode &&'));
-  assert.equal(status().busy,"unknown");
+  assert.equal(status(0).busy,"unknown");
   put("row.tsx",row);
   put("labels.ts",labels.replace("labels=","labels:Record<string,string>="));
-  assert.equal(status().old,"unknown");
+  assert.equal(status(0).old,"unknown");
   put("labels.ts",labels.replace('{busy:', '{...others,busy:'));
-  assert.equal(status().old,"unknown");
+  assert.equal(status(0).old,"unknown");
 });
 
 test("キーフレームの短縮形は各成分、順序、複数指定、条件付きの利用を区別する",t=>{
@@ -2614,9 +2615,9 @@ p{animation-name: "title", none, paused;content:"animation-name: old"}
 body{animation: 1s ease ease, normal 1s normal}`);
   const names=["refresh","download","spin","inline","paused","ease","normal","old","linear","infinite","alternate","running","both","end"];
   put("keys.css",names.map(n=>"@keyframes "+n+" {to{opacity:.4}}").join("\n")+'\n@keyframes "title" {}');
-  const {css,...base}=check(0,"--css");
-  assert.deepEqual(base,check(0));
-  assert.deepEqual(check(0,"--ci").findings,[]);
+  const {css,...base}=check(1,"--css");
+  assert.deepEqual(base,check(1));
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.detail).sort(),names.slice(7).sort());
   const rows=css.definitions.filter(x=>x.kind==="keyframes");
   assert.deepEqual(rows.filter(x=>x.status==="referenced").map(x=>x.name),[...names.slice(0,7),"title"].sort());
   assert.deepEqual(rows.filter(x=>x.status==="candidate").map(x=>x.name),names.slice(7).sort());
@@ -2629,12 +2630,95 @@ test("キーフレームは動的な JS や var で保留し、再参照時に�
   const html='<script type=module src="main.tsx"></script><style>@keyframes fade{} @keyframes pulse{} @keyframes other{} @keyframes extra{}';
   put("index.html",html+'i{animation-name:fade,var(--motion)}</style>');
   put("main.tsx",'const note="animation: 1s other";');
-  const status=()=>Object.fromEntries(check(0,"--css").css.definitions.map(r=>[r.name,r.status]));
+  const status=(code=0)=>Object.fromEntries(check(code,"--css").css.definitions.map(r=>[r.name,r.status]));
   assert.deepEqual(status(),{fade:"referenced",pulse:"unknown",other:"unknown",extra:"unknown"});
   put("index.html",html+'</style>');
   put("main.tsx",'el.style.animationName=dynamic;');
   assert.equal(status().other,"unknown");
   put("main.tsx",'el.style.animation="1s fade";el.style.setProperty("animation-name","pulse");const view=<b style={{animationName: ok ? "extra" : "none"}}/>;');
-  assert.deepEqual(status(),{fade:"referenced",pulse:"referenced",other:"candidate",extra:"referenced"});
-  assert.deepEqual(check(0,"--ci").findings,[]);
+  assert.deepEqual(status(1),{fade:"referenced",pulse:"referenced",other:"candidate",extra:"referenced"});
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.detail),["other"]);
+});
+
+test("CSS の具体候補だけを通常と CI で検出し、ファイル単位と区別する",t=>{
+  const {put,check,cwd}=project(t);
+  put("package.json",'{"private":true}');
+  put("index.html",'<link href="app.css" rel=stylesheet><main id="root"></main>');
+  const style='.old,#old,#root{}\n:root{--spare:red}\n@keyframes idle{}\n.old{}';
+  put("app.css",style);
+  const md=code=>{
+    const r=spawnSync(native,["--project","--ci","--format=markdown"],{cwd,encoding:"utf8"});
+    assert.equal(r.status,code,r.stderr);
+    return r.stdout;
+  };
+  const normal=check(1);
+  assert.deepEqual(normal.unused,[]);
+  assert.equal(normal.cssCandidates.length,5);
+  const errors=check(1,"--ci");
+  assert.deepEqual(errors.findings.map(x=>x.category).sort(),["cssClass","cssClass","cssId","cssKeyframes","cssProperty"]);
+  assert.ok(errors.findings.every(x=>x.file==="app.css"&&x.confidence==="review"));
+  assert.match(md(1),/cssKeyframes .*app.css L3.*idle/);
+  assert.equal(check(0,"--files").errors,0);
+  put("orphan.css",".never{}");
+  assert.deepEqual(check(1,"--ci").findings.filter(x=>x.file==="orphan.css").map(x=>x.category),["files"]);
+  const rules=["orphan.css # 手動で読み込む","cssClass:1=old app.css # 埋め込み表示"];
+  put(".unused-check-ignore",rules.join("\n"));
+  assert.deepEqual(check(1,"--ci").findings.filter(x=>x.category==="cssClass").map(x=>x.line),[4]);
+  assert.equal(check(1).cssCandidates.length,4);
+  rules.push("cssClass:4=old app.css # 別の表示","cssId=old app.css # 外部リンク","cssProperty=--spare app.css # 外部テーマ","cssKeyframes=idle app.css # 外部アニメーション");
+  put(".unused-check-ignore",rules.join("\n"));
+  assert.equal(check(0).cssIgnores.length,5);
+  assert.ok(check(0,"--ci").ignores.every(x=>x.matches===1&&!x.review));
+  assert.ok(check(0,"--files").ignores.every(x=>x.matches===1));
+  assert.match(md(0),/active .*cssClass:1=old app.css.*埋め込み表示/);
+  put("app.css",style+"\nbody{animation:idle 1s}");
+  assert.equal(check(0).cssIgnores.at(-1).review,true);
+  assert.equal(check(0,"--ci").ignores.at(-1).matches,0);
+  assert.match(md(0),/recheck .*cssKeyframes=idle/);
+  for(const bad of ["cssClass=old app.css","cssClass:1 app.css # 同じ行の別名まで除外","cssId=old *.css # 広すぎる"]){
+    put(".unused-check-ignore",rules.concat(bad).join("\n"));
+    assert.deepEqual(check(1,"--ci").findings.map(x=>x.category),["ignore"]);
+    assert.equal(check(1,"--files").errors,1);
+  }
+});
+
+test("実行時生成は保留し、ファイル除外で定義や他の分類を隠さない",t=>{
+  const {put,check,cwd}=project(t);
+  put("package.json",'{"private":true}');
+  put("index.html",'<link rel=stylesheet href="app.css"><script type=module src="main.ts"></script>');
+  put("app.css","/* unused-check:ignore-file 外部公開 */\n.old{}#item{}:root{--tone:red}@keyframes wave{}");
+  put(".unused-check-ignore","app.css # 外部公開");
+  put("main.ts",'el.className="old"; el.setAttribute("id","item"); getComputedStyle(el).getPropertyValue("--tone");');
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.detail),["wave"]);
+  assert.equal(check(1).cssCandidates.length,1);
+  for(const code of ["el.innerHTML=html","sheet.insertRule(rule)","el.insertAdjacentHTML(position,html)"]){
+    put("main.ts",code);
+    const out=check(0,"--ci");
+    assert.equal(out.cssDeferred.length,4);
+    assert.deepEqual(out.findings,[]);
+    assert.deepEqual(check(0).cssDeferred,out.cssDeferred);
+    assert.equal(check(0,"--files").cssDeferred,undefined);
+  }
+  const md=spawnSync(native,["--project","--ci","--format=markdown"],{cwd,encoding:"utf8"});
+  assert.equal(md.status,0);
+  assert.match(md.stdout,/Errors 0[\s\S]*CSS 判定保留[\s\S]*wave/);
+  put("main.ts",'el.innerHTML=html;import "./missing"');
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.category),["unresolved"]);
+  put("main.ts","el.innerHTML=html");
+  put("app.css","body{}");
+  assert.equal(check(0,"--ci").cssDeferred,undefined);
+});
+
+test("固定の属性展開と XML の書き込みで CSS の未使用を隠さず、可変の展開は保留する",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true}');
+  put("index.html",'<style>.old,#old{--unused:1}@keyframes spin{}</style><script type=module src="view.tsx"></script>');
+  put("view.tsx",'const attrs=()=>({disabled:true}); const v=<button {...attrs()} style={ok?{visibility:"hidden"}:undefined}/>;parser.write(xml);');
+  assert.equal(check(1,"--ci").errors,4);
+  put("view.tsx","const v=<button {...props}/>;");
+  assert.equal(check(0,"--ci").cssDeferred.length,4);
+  put("view.tsx",'const v=<button style={{color:"var(--unused)"}}/>');
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.category).sort(),["cssClass","cssId","cssKeyframes"]);
+  put("view.tsx","document.write(markup);");
+  assert.equal(check(0,"--ci").cssDeferred.length,4);
 });

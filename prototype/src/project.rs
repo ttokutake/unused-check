@@ -914,7 +914,7 @@ impl Graph {
             }
         }
     }
-    fn ignores(&mut self) -> Result<Vec<Regex>> {
+    fn ignores(&mut self, css_rules: &mut Vec<ci::ignores::Rule>) -> Result<Vec<Regex>> {
         let mut filters = Vec::new();
         let name = ".unused-check-ignore";
         if self.files.contains(name) {
@@ -929,6 +929,8 @@ impl Graph {
                     if let Some(rule) = ci::ignores::parse(spec, reason, index + 1)? {
                         if rule.category == "files" {
                             filters.push(rule.matcher);
+                        } else if rule.category.starts_with("css") {
+                            css_rules.push(rule);
                         }
                     } else {
                         self.diagnostics
@@ -1334,6 +1336,7 @@ impl Graph {
                 && matches!(
                     node.kind(),
                     AstKind::JSXAttribute(_)
+                        | AstKind::ImportExpression(_)
                         | AstKind::ExportDeclaration(_)
                         | AstKind::CallExpression(_)
                         | AstKind::AssignmentExpression(_)
@@ -1341,6 +1344,11 @@ impl Graph {
                 && !styles.typed_class(node.kind(), &semantic, &targets, at(span.start as usize))
             {
                 styles.node(node.kind(), s, || at(span.start as usize));
+            }
+            if let Some(at) = &style_line
+                && let AstKind::JSXSpreadAttribute(spread) = node.kind()
+            {
+                styles.spread(&spread.argument, &semantic, at(span.start as usize));
             }
             let warn = |graph: &mut Self, reason: &str| {
                 graph
@@ -1911,7 +1919,11 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         );
     }
     let mut g = Graph {
-        css: css.then(BTreeMap::new),
+        // 修正案とその再検査は従来のファイル・export の範囲だけを使う。
+        css: (mode.is_none()
+            && fix.is_none()
+            && (css || files.iter().any(|f| f.ends_with(".html"))))
+        .then(BTreeMap::new),
         usage: usage.then(usage::Evidence::default),
         hints: BTreeSet::new(),
         references: BTreeSet::new(),
@@ -1964,7 +1976,12 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
             g.root(&format!("{dir}/{file}"), "Cloudflare static asset metadata");
         }
     }
-    let filters = if ci_mode { Vec::new() } else { g.ignores()? };
+    let mut css_rules = Vec::new();
+    let filters = if ci_mode {
+        Vec::new()
+    } else {
+        g.ignores(&mut css_rules)?
+    };
     let mut candidates = BTreeSet::new();
     let mut paths: Vec<_> = g.files.iter().cloned().collect();
     paths.sort_by(|a, b| is_vite(b).cmp(&is_vite(a)).then_with(|| a.cmp(b)));
@@ -2004,7 +2021,9 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         g.ignored.clear();
     }
     for f in &g.ignored {
-        g.roots.insert(f.clone(), "explicit ignore".into());
+        g.roots
+            .entry(f.clone())
+            .or_insert_with(|| "explicit ignore".into());
     }
     if g.roots.is_empty() {
         return Err("no supported project entry".into());
@@ -2098,8 +2117,20 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
     g.git_ignored = workspace::ignored_imports(&g, &used);
     let (root_imports, workspaces) = g.import_reports(&used);
     let mut report = json!({"untrackedReads":reads,"possibleOutputs":possible_outputs,"workspaceImports":workspaces,"modules":super::modules::report(&g.modules,&used,&g.roots,&g.edges),"catalogs":g.catalogs,"staticImports":root_imports,"roots":g.roots,"edges":edges,"unused":candidates,"unresolved":warnings,"suppressed":suppressed,"diagnostics":g.diagnostics});
+    let mut css_rows = BTreeSet::new();
     if let Some(facts) = &g.css {
-        report["css"] = css::report(&g, facts, &filters);
+        css::report(&g, facts, &used, css, &mut report, &mut css_rows);
+    }
+    if !ci_mode {
+        let ignores = ci::ignores::apply_rules(css_rules, &mut css_rows);
+        if !ignores.is_empty() {
+            report["cssIgnores"] = json!(ignores);
+        }
+        if !css_rows.is_empty() {
+            report["cssCandidates"]=Value::Array(css_rows.iter().map(|(_,category,file,line,name)|{
+                json!({"category":category,"file":file,"line":line,"name":name})
+            }).collect());
+        }
     }
     if let Some(info) = &g.usage {
         report["usage"] = info.report(&g, &used);
@@ -2134,10 +2165,11 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         return fix::run(&g, &used, &report, target, apply);
     }
     if ci_mode {
-        return ci::report(&g, &used, &report, markdown, files_only, mode);
+        return ci::report(&g, &used, &report, markdown, files_only, mode, css_rows);
     }
     println!("{report}");
-    Ok(!candidates.is_empty()
+    Ok(!css_rows.is_empty()
+        || !candidates.is_empty()
         || !g.diagnostics.is_empty()
         || (!warnings.is_empty() && args.iter().any(|a| a == "--strict-dynamic")))
 }
