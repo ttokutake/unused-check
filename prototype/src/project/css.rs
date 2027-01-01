@@ -1,4 +1,6 @@
 // HTML 入口の調査専用。ファイルの到達判定、CI、修正計画には書き戻さない。
+mod keys;
+mod motion;
 use super::*;
 use oxc_syntax::operator::LogicalOperator;
 use std::sync::LazyLock;
@@ -6,6 +8,8 @@ use std::sync::LazyLock;
 type Name = (&'static str, String);
 #[derive(Default)]
 pub(super) struct Facts {
+    keys: BTreeMap<String, (Vec<String>, usize)>,
+    pending: Vec<keys::Pending>,
     definitions: BTreeSet<(Name, usize)>,
     refs: BTreeSet<(Name, usize, &'static str)>,
     unknown: BTreeSet<(&'static str, usize)>,
@@ -101,6 +105,7 @@ impl Facts {
         }
     }
     pub(super) fn node(&mut self, node: AstKind, s: &str, line: impl Fn() -> usize) {
+        self.js_style(node, s, &line);
         match node {
             AstKind::JSXAttribute(a) => {
                 let attr = a.name.span().source_text(s);
@@ -183,6 +188,9 @@ impl Facts {
         });
         static SEL: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"([.#])(-?[a-zA-Z_][\w-]*)").unwrap());
+        static KEY: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?i)^\s*@keyframes\s+["']?(-?[_a-z][\w-]*)["']?\s*$"#).unwrap()
+        });
         static PROP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(--[\w-]+)\s*:").unwrap());
         for c in IMPORT.captures_iter(s) {
             if let Some(v) = c.get(1) {
@@ -194,12 +202,24 @@ impl Facts {
                 .map(|b| if b == b'\n' { '\n' } else { ' ' })
                 .collect::<String>()
         });
+        // 引用符付きのアニメーション名を残し、コメントだけを取り除く。
+        let motion = MASK.replace_all(s, |c: &regex::Captures| {
+            if c[0].starts_with("/*") {
+                " ".repeat(c[0].len())
+            } else {
+                c[0].to_owned()
+            }
+        });
         let line = lines(s, start);
         let mut pos = 0;
         for (end, delimiter) in clean.match_indices(['{', '}', ';']) {
             let segment = &clean[pos..end];
             let at = |offset| line(pos + offset);
             if delimiter == "{" {
+                if let Some(m) = KEY.captures(&motion[pos..end]) {
+                    self.definitions
+                        .insert((("keyframes", m[1].into()), at(m.get(1).unwrap().start())));
+                }
                 if !segment.trim_start().starts_with('@') && !segment.contains('\\') {
                     for m in SEL.captures_iter(segment) {
                         let kind = if &m[1] == "." { "class" } else { "id" };
@@ -208,6 +228,16 @@ impl Facts {
                     }
                 }
             } else {
+                if segment
+                    .trim_start()
+                    .get(..9)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("animation"))
+                {
+                    self.declaration(
+                        &motion[pos..end],
+                        at(segment.len() - segment.trim_start().len()),
+                    );
+                }
                 if let Some(m) = PROP.captures(segment) {
                     self.definitions
                         .insert((("property", m[1].into()), at(m.get(1).unwrap().start())));
@@ -243,7 +273,13 @@ impl Facts {
                 match a[1].to_ascii_lowercase().as_str() {
                     "class" => self.reference("class", v, n, "HTML"),
                     "id" => self.reference("id", v, n, "HTML"),
-                    "style" | "fill" | "stroke" => self.variables(v, n),
+                    "style" => {
+                        self.variables(v, n);
+                        for decl in v.split(';') {
+                            self.declaration(decl, n)
+                        }
+                    }
+                    "fill" | "stroke" => self.variables(v, n),
                     "rel" => {
                         stylesheet = v
                             .split_ascii_whitespace()
@@ -317,14 +353,19 @@ pub(super) fn report(g: &Graph, facts: &BTreeMap<String, Facts>, filters: &[Rege
                 defs.push((key, file.clone(), n))
             }
         }
+        let mut unknown = Vec::new();
+        f.resolve_keys(&file, facts, &mut refs, &mut unknown);
+        if !unknown.is_empty() {
+            dynamic.entry("class").or_default().extend(unknown);
+        }
         for (key, n, via) in &f.refs {
-            refs.entry(key)
+            refs.entry(key.clone())
                 .or_default()
                 .push(json!({"file":file,"line":n,"via":via}));
         }
         for (kind, n) in &f.unknown {
             dynamic
-                .entry(kind)
+                .entry(*kind)
                 .or_default()
                 .push(json!({"file":file,"line":n}));
         }

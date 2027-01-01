@@ -1333,8 +1333,12 @@ impl Graph {
             if let Some(at) = &style_line
                 && matches!(
                     node.kind(),
-                    AstKind::JSXAttribute(_) | AstKind::CallExpression(_)
+                    AstKind::JSXAttribute(_)
+                        | AstKind::ExportDeclaration(_)
+                        | AstKind::CallExpression(_)
+                        | AstKind::AssignmentExpression(_)
                 )
+                && !styles.typed_class(node.kind(), &semantic, &targets, at(span.start as usize))
             {
                 styles.node(node.kind(), s, || at(span.start as usize));
             }
