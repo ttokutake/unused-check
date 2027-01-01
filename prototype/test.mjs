@@ -2781,3 +2781,36 @@ test("通常要素への固定文表示と数値の百分率だけでは CSS を
     assert.equal(check(0,"--ci").cssDeferred.length,2);
   }
 });
+
+test("固定の二択と ID の前後を照合し、動的なクラスの空白や属性転送を推測しない",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true}');
+  put("index.html",'<style>#a-name,#b-name,#other-name,#user-x-end,#user-x,.other{}</style><script type=module src="app.tsx"></script>');
+  put("app.tsx",'const key=ok?"a":"b";\nconst ui=<p id={`${key}-name`} className={`pre-${raw}`}/>;\nconst item=<div id={`user-${raw}-end`}/>;');
+  const out=check(1,"--ci");
+  assert.deepEqual(out.findings.map(x=>x.detail).sort(),["other-name","user-x"]);
+  assert.deepEqual(out.cssDeferred.map(x=>[x.name,x.sources[0].line]),[["other",2],["user-x-end",3]]);
+  assert.deepEqual(check(0,"--files").findings,[]);
+  put(".unused-check-ignore","cssId=other-name index.html # 外部リンク\ncssId=user-x index.html # 別画面");
+  assert.equal(check(0,"--ci").errors,0);
+  put(".unused-check-ignore","");
+  for(const expr of ['<Card id={`user-${raw}`}/>','<i id={raw}/>','<i id={`${one}-${two}`}/>']){
+    put("app.tsx",'const ui='+expr+';const other=<i className="other"/>;');
+    assert.equal(check(0,"--ci").cssDeferred.length,5);
+  }
+});
+
+test("長さの数値演算と可変文字列、var の参照を区別する",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true}');
+  put("index.html",'<style>body{--unused:1;--used:2}</style><script type=module src="app.tsx"></script>');
+  const ui=init=>put("app.tsx",'const width='+init+'; const ui=<i style={{height:ok?`${width}%`:"0%",width:`min(44px, calc(${width}% + 16px))`,color:"var(--used)"}}/>;');
+  ui("(100 * start) / total");
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.detail),["--unused"]);
+  for(const expr of ["compute()","prefix + value","external"]){
+    ui(expr);
+    assert.deepEqual(check(0,"--ci").cssDeferred.map(x=>x.name),["--unused"]);
+  }
+  put("app.tsx",'const width=a/b;const ui=<i style={{height:`calc(var(--used) + ${width}%)`}}/>;');
+  assert.deepEqual(check(0,"--ci").cssDeferred.map(x=>x.name),["--unused"]);
+});

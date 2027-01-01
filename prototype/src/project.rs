@@ -1342,7 +1342,7 @@ impl Graph {
                 )
                 && !styles.typed_class(node.kind(), &semantic, &targets, at(span.start as usize))
             {
-                styles.node(node.kind(), s, || at(span.start as usize));
+                styles.node(node.kind(), s, &semantic, || at(span.start as usize));
             }
             if let Some(at) = &style_line
                 && let AstKind::JSXSpreadAttribute(spread) = node.kind()
