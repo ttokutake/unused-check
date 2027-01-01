@@ -111,13 +111,13 @@ pub(super) fn implicit_icons(html: &str) -> super::Result<Vec<&'static str>> {
     Ok(icons.into_iter().map(|(_, name)| name).collect())
 }
 
-fn binding<'a>(sem: &Semantic<'a>, id: &IdentifierReference) -> Option<AstKind<'a>> {
+pub(super) fn binding<'a>(sem: &Semantic<'a>, id: &IdentifierReference) -> Option<AstKind<'a>> {
     let scope = sem.scoping();
     let sym = scope.get_reference(id.reference_id.get()?).symbol_id()?;
     Some(sem.nodes().kind(scope.symbol_declaration(sym)))
 }
 
-fn init<'a>(sem: &Semantic<'a>, id: &IdentifierReference) -> Option<&'a Expression<'a>> {
+pub(super) fn init<'a>(sem: &Semantic<'a>, id: &IdentifierReference) -> Option<&'a Expression<'a>> {
     let AstKind::VariableDeclarator(v) = binding(sem, id)? else {
         return None;
     };

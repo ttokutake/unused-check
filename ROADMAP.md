@@ -12,8 +12,8 @@ unused-check はファイル、依存、宣言、CSS の定義を、使われ方
 
 現在はファイル到達性、HTML のリンク、CSS の `@import`・`url()` などを追跡する。[Rust の調査モード](prototype/README.md#css-definitions)で、HTML 入口から到達するスタイルシートと画面コードを照合できる。
 
-- 静的な class と ID を HTML 属性、TSX 条件、列挙できるテンプレート、リテラルの `classList` 操作と照合する。動的な値の絞り込みやフラグメント参照の区別は今後の課題。
-- カスタムプロパティは CSS 宣言と `style.setProperty`、CSS とインライン SVG 等の `var()` を名前で対応させる。次に `@keyframes` と `animation`・`animation-name` を照合する。継承、外部からの設定、遅延読み込みを考慮する。
+- 静的な class と ID を HTML 属性、TSX 条件、列挙できるテンプレート、リテラルの `classList` 操作と照合する。動的なクラスは固定キーの型と表示条件から一部を絞り込む。任意の型推論やフラグメント参照の区別は今後の課題。
+- カスタムプロパティは CSS 宣言と `style.setProperty`、CSS とインライン SVG 等の `var()` を名前で対応させる。`@keyframes` と `animation`・`animation-name` は短縮形や条件付き指定を含めて照合する。継承、外部からの設定、遅延読み込みなどは引き続き検証する。
 - 既存の Biome 試行で使用中のクラスが延べ73種類・254箇所候補になったとの報告を回帰試験の出発点にする。[上流の当初の範囲](https://github.com/biomejs/biome/issues/9156)と動的なスタイリングの限界を区別する。動的 CSS の完全な再現は後回しにし、曖昧な定義を削除しない。
 
 ## 3. JS・TS の宣言と import/export

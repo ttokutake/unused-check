@@ -2570,3 +2570,71 @@ test("別の SVG 文書とテンプレート、テスト、文字列用の CSS �
   put("app.tsx",'import text from "./raw.css?raw";const icon=<svg><path id="badge" className="unused" /></svg>;');
   assert.deepEqual(check(0,"--css").css.definitions.map(x=>x.status),["referenced","referenced"]);
 });
+
+test("型のキーを使う動的クラスは、同じ束縛の表示条件で絞る",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true}');
+  put("index.html",'<script type=module src="row.tsx"></script><style>.base,.busy,.failed,.ready,.old{}</style>');
+  const labels='export const labels={busy:"old",failed:"失敗",ready:"完了"};\nexport type State=keyof typeof labels;';
+  put("labels.ts",labels);
+  const row=`import type { State as Mode } from "./labels";
+type Props={status?:Mode};
+function Row(props:Props){
+  const {status:mode}=props;
+  return mode && mode !== "ready" && <i className={\`base \${mode}\`}/>;
+}`;
+  put("row.tsx",row);
+  const read=()=>check(0,"--css").css.definitions;
+  const status=()=>Object.fromEntries(read().map(r=>[r.name,r.status]));
+  assert.deepEqual(status(),{base:"referenced",busy:"referenced",failed:"referenced",ready:"candidate",old:"candidate"});
+  assert.deepEqual(read().find(r=>r.name==="busy").sources,[{file:"row.tsx",line:5,via:"JSX keyof",typeFile:"labels.ts",typeLine:2,type:"State"}]);
+  put("row.tsx",row.replace('mode !== "ready" && ',''));
+  assert.equal(status().ready,"referenced");
+  put("row.tsx",row.replace('return mode &&','return (mode:string) => mode &&'));
+  assert.equal(status().busy,"unknown");
+  put("row.tsx",row);
+  put("labels.ts",labels.replace("labels=","labels:Record<string,string>="));
+  assert.equal(status().old,"unknown");
+  put("labels.ts",labels.replace('{busy:', '{...others,busy:'));
+  assert.equal(status().old,"unknown");
+});
+
+test("キーフレームの短縮形は各成分、順序、複数指定、条件付きの利用を区別する",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true}');
+  put("index.html",'<link rel="stylesheet" href="main.css"><b style="animation-name: inline"></b>');
+  put("main.css",`@import "./keys.css";
+@media(prefers-reduced-motion:no-preference){
+  b {animation: refresh 1s linear infinite, 2s steps(4, end) -1s download 2 alternate both running}
+  i {animation: .5s cubic-bezier(.1, .5, .2, .8) spin, spin 300ms ease-out}
+}
+@media(prefers-reduced-motion:reduce){b{animation:none}}
+p{animation-name: "title", none, paused;content:"animation-name: old"}
+/* @keyframes fake{} p{animation:1s old} */
+body{animation: 1s ease ease, normal 1s normal}`);
+  const names=["refresh","download","spin","inline","paused","ease","normal","old","linear","infinite","alternate","running","both","end"];
+  put("keys.css",names.map(n=>"@keyframes "+n+" {to{opacity:.4}}").join("\n")+'\n@keyframes "title" {}');
+  const {css,...base}=check(0,"--css");
+  assert.deepEqual(base,check(0));
+  assert.deepEqual(check(0,"--ci").findings,[]);
+  const rows=css.definitions.filter(x=>x.kind==="keyframes");
+  assert.deepEqual(rows.filter(x=>x.status==="referenced").map(x=>x.name),[...names.slice(0,7),"title"].sort());
+  assert.deepEqual(rows.filter(x=>x.status==="candidate").map(x=>x.name),names.slice(7).sort());
+  assert.deepEqual(rows.find(x=>x.name==="download").sources,[{file:"main.css",line:3,via:"animation"}]);
+});
+
+test("キーフレームは動的な JS や var で保留し、再参照時に静的な根拠を示す",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true}');
+  const html='<script type=module src="main.tsx"></script><style>@keyframes fade{} @keyframes pulse{} @keyframes other{} @keyframes extra{}';
+  put("index.html",html+'i{animation-name:fade,var(--motion)}</style>');
+  put("main.tsx",'const note="animation: 1s other";');
+  const status=()=>Object.fromEntries(check(0,"--css").css.definitions.map(r=>[r.name,r.status]));
+  assert.deepEqual(status(),{fade:"referenced",pulse:"unknown",other:"unknown",extra:"unknown"});
+  put("index.html",html+'</style>');
+  put("main.tsx",'el.style.animationName=dynamic;');
+  assert.equal(status().other,"unknown");
+  put("main.tsx",'el.style.animation="1s fade";el.style.setProperty("animation-name","pulse");const view=<b style={{animationName: ok ? "extra" : "none"}}/>;');
+  assert.deepEqual(status(),{fade:"referenced",pulse:"referenced",other:"candidate",extra:"referenced"});
+  assert.deepEqual(check(0,"--ci").findings,[]);
+});
