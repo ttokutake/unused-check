@@ -409,6 +409,23 @@ export function analyze(root, {
       for(const f of files)if(within(f)&&/^playwright\.config\.[cm]?[jt]s$/.test(local(f)))ref(from,f,"Playwright config");
     }
   }
+  const dockerfiles=new Set();
+  function dockerInputs(file){
+    if(!files.has(file)||dockerfiles.has(file))return;
+    dockerfiles.add(file);
+    const dir=posix.dirname(file);
+    // 除外規則の適用結果や複数行命令の範囲は推測しない。
+    for(const ignore of [file+".dockerignore",posix.join(dir,".dockerignore")]){
+      if(files.has(ignore)){ref(file,ignore,"Docker ignore");return;}
+    }
+    const source=text(file);
+    if(source.includes("<<")||/[\\`][ \t]*\r?$/m.test(source))return;
+    for(const [i,line] of source.split(/\r?\n/).entries()){
+      const m=/^[ \t]*(COPY|ADD)[ \t]+([a-z0-9_./-]+)[ \t]+\S+[ \t]*$/i.exec(line);
+      if(!m||m[2].startsWith("-")||m[2].startsWith("/")||m[2].endsWith("/")||m[2].split("/").includes(".."))continue;
+      ref(file,posix.join(dir,m[2]),"Docker "+m[1].toUpperCase()+" at line "+(i+1));
+    }
+  }
   function workflow(file, source) {
     const lineCounter=new LineCounter();
     const doc=parseDocument(source,{lineCounter});
@@ -430,7 +447,11 @@ export function analyze(root, {
           if(posix.normalize(step.uses).startsWith(".github/actions/"))names.push("Dockerfile","dockerfile");
           for(const name of names){
             const path=posix.join(step.uses,name);
-            if(files.has(path)){ref(file,path,"GitHub Actions local action");break;}
+            if(files.has(path)){
+              ref(file,path,"GitHub Actions local action");
+              if(name.toLowerCase()==="dockerfile")dockerInputs(path);
+              break;
+            }
           }
         }
         if(typeof step?.run==="string"){
@@ -447,7 +468,9 @@ export function analyze(root, {
       const image=runs?.image;
       if(runs?.using==="docker"&&typeof image==="string"&&!image.startsWith("/")&&!/[:$\\]/.test(image)
         &&/(?:^Dockerfile\.|Dockerfile$)/i.test(image.split("/").at(-1))){
-        ref(file,posix.join(posix.dirname(file),image),"GitHub Actions Dockerfile");
+        const path=posix.join(posix.dirname(file),image);
+        ref(file,path,"GitHub Actions Dockerfile");
+        dockerInputs(path);
       }
       if(["node16","node20","node24"].includes(runs?.using)){
         for(const key of ["pre","main","post"]){

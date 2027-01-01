@@ -2229,15 +2229,44 @@ test("ローカルアクションの定義がない場合だけ Dockerfile を�
   const {cwd,inspect,run,unchanged}=committed(t,{
     "package.json":'{"private":true}',
     ".github/workflows/ci.yml":"on: push\njobs:\n  test:\n    steps:\n      - uses: ./.github/actions/build\n      - uses: ./.github/actions/second",
-    ".github/actions/build/Dockerfile":"FROM scratch",
+    ".github/actions/build/Dockerfile":"FROM scratch\nCOPY start.sh /start.sh",
+    ".github/actions/build/start.sh":"exit 99",
     ".github/actions/second/dockerfile":"FROM scratch"
   },false);
   assert.deepEqual(inspect(0,"--ci").findings,[]);
   assert.deepEqual(analyze(cwd).unusedSuspects,[]);
-  assert.equal(inspect(1,"--no-actions").unused.length,3);
-  assert.equal(analyze(cwd,{githubActions:false}).unusedSuspects.length,3);
+  assert.equal(inspect(1,"--no-actions").unused.length,4);
+  assert.equal(analyze(cwd,{githubActions:false}).unusedSuspects.length,4);
   for(const flag of ["--preview","--autofix"]){
     assert.equal(run(flag).status,2);
     unchanged();
   }
+});
+
+test("Docker アクションはビルド元の固定ファイルだけを COPY / ADD で参照する",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const {put,check,cwd}=project(t);
+  const dir=".github/actions/build/",base=dir+"sub/",docker=base+"Dockerfile.test";
+  put("package.json",'{"private":true}');
+  put(".github/workflows/ci.yml","on: push\njobs:\n  test:\n    steps:\n      - uses: ./.github/actions/build");
+  put(dir+"action.yml","runs:\n  using: docker\n  image: sub/Dockerfile.test");
+  const inputs=[base+"run.sh",base+"data.txt"];
+  const spare=[dir+"run.sh",base+"stage",base+"remote",base+"dynamic",base+"spare"].sort();
+  for(const path of [...inputs,...spare])put(path,"# fixture");
+  const source=["FROM scratch","COPY ./run.sh /bin/run","add data.txt /data",
+    "COPY --from=build stage /","ADD https://example.invalid/remote /","COPY $dynamic /","# COPY spare /"].join("\n");
+  put(docker,source);
+  const compare=expected=>{
+    const report=check(1);
+    assert.deepEqual(analyze(cwd).unusedSuspects,expected);
+    assert.deepEqual(report.unused,expected);
+    assert.deepEqual(check(1,"--ci").findings.map(x=>x.file).sort(),expected);
+  };
+  compare(spare);
+  assert.ok(check(1).edges.some(([from,to,why])=>from===docker&&to===inputs[0]&&why==="Docker COPY at line 2"));
+  put(docker,"FROM scratch\nRUN <<EOF\nCOPY run.sh /\nEOF");
+  compare([...inputs,...spare].sort());
+  put(docker,source);
+  put(base+".dockerignore","run.sh");
+  compare([...inputs,...spare].sort());
 });

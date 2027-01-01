@@ -387,6 +387,46 @@ struct Graph {
     diagnostics: Vec<String>,
 }
 impl Graph {
+    fn docker_inputs(&mut self, file: &str) -> Result<()> {
+        let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+        // 専用の除外設定を優先し、規則があれば取り込み対象を推測しない。
+        for ignore in [
+            format!("{file}.dockerignore"),
+            format!("{dir}/.dockerignore"),
+        ] {
+            if self.files.contains(&ignore) {
+                self.edges
+                    .insert((file.into(), ignore, "Docker ignore".into()));
+                return Ok(());
+            }
+        }
+        let source = read(file)?;
+        if source.contains("<<")
+            || source
+                .lines()
+                .any(|line| line.trim_end().ends_with(['\\', '`']))
+        {
+            return Ok(());
+        }
+        let input =
+            Regex::new(r"(?i)^[ \t]*(COPY|ADD)[ \t]+((?-u:[a-z0-9_./-]+))[ \t]+\S+[ \t]*$")?;
+        for (i, line) in source.lines().enumerate() {
+            if let Some(m) = input.captures(line)
+                && !m[2].starts_with('-')
+                && !m[2].ends_with('/')
+                && !m[2].split('/').any(|part| part == "..")
+                && let Some(path) = relative_output(dir, &m[2])
+                && self.files.contains(&path)
+            {
+                self.edges.insert((
+                    file.into(),
+                    path,
+                    format!("Docker {} at line {}", m[1].to_ascii_uppercase(), i + 1),
+                ));
+            }
+        }
+        Ok(())
+    }
     fn root(&mut self, f: &str, why: &str) {
         let f = f.trim_start_matches("./");
         if self.files.contains(f) {
@@ -531,6 +571,7 @@ impl Graph {
                             || name.to_ascii_lowercase().ends_with("dockerfile"))
                         && self.files.contains(&path)
                     {
+                        self.docker_inputs(&path)?;
                         self.edges.insert((
                             f.clone(),
                             path,
@@ -563,6 +604,9 @@ impl Graph {
                         self.files.contains(&path).then_some(path)
                     };
                     if let Some(target) = target {
+                        if target.ends_with("/Dockerfile") || target.ends_with("/dockerfile") {
+                            self.docker_inputs(&target)?;
+                        }
                         self.edges.insert((
                             f.clone(),
                             target,
