@@ -3,7 +3,8 @@ mod keys;
 mod motion;
 use super::*;
 use oxc_ast::ast::{AssignmentTarget, ObjectPropertyKind};
-use oxc_syntax::operator::LogicalOperator;
+use oxc_semantic::Semantic;
+use oxc_syntax::operator::{BinaryOperator, LogicalOperator};
 use std::sync::LazyLock;
 
 type Name = (&'static str, String);
@@ -15,6 +16,7 @@ pub(super) struct Facts {
     refs: BTreeSet<(Name, usize, &'static str)>,
     unknown: BTreeSet<(&'static str, usize)>,
     links: BTreeSet<String>,
+    id_bounds: BTreeSet<(String, String, usize)>,
 }
 
 pub(super) fn lines(s: &str, start: usize) -> impl Fn(usize) -> usize {
@@ -23,13 +25,22 @@ pub(super) fn lines(s: &str, start: usize) -> impl Fn(usize) -> usize {
 }
 
 // 条件の両側を残す。テンプレートの展開数と再帰の深さには上限を置く。
-fn values(e: &Expression, depth: u8) -> Vec<String> {
+fn values(e: &Expression, depth: u8, sem: Option<&Semantic>) -> Vec<String> {
     let unknown = || vec!["\0".into()];
     if depth == 0 {
         return unknown();
     }
-    let next = |x| values(x, depth - 1);
+    let next = |x| values(x, depth - 1, sem);
     match e.without_parentheses() {
+        // const でも可変オブジェクトや呼び出し結果には展開しない。
+        Expression::Identifier(i)
+            if let Some(init) = sem.and_then(|s| proof::init(s, i))
+                && (matches!(init, Expression::StringLiteral(_))
+                    || matches!(init,Expression::ConditionalExpression(c)
+                        if matches!(c.consequent,Expression::StringLiteral(_)) && matches!(c.alternate,Expression::StringLiteral(_)))) =>
+        {
+            next(init)
+        }
         Expression::StringLiteral(l) => l
             .value
             .as_str()
@@ -137,7 +148,7 @@ pub(super) fn closed_props(parent: AstKind, sem: &oxc_semantic::Semantic, source
 // 任意の条件式や追加の文、style 要素への書き込みには適用しない。
 fn text_only(src: &str, targets: &BTreeSet<&str>) -> bool {
     use oxc_ast::ast::Statement;
-    use oxc_syntax::operator::{AssignmentOperator, BinaryOperator};
+    use oxc_syntax::operator::AssignmentOperator;
     let alloc = Allocator::default();
     let parsed = Parser::new(&alloc, src, SourceType::cjs()).parse();
     if parsed.fatal_error || !parsed.diagnostics.is_empty() {
@@ -175,6 +186,49 @@ fn text_only(src: &str, targets: &BTreeSet<&str>) -> bool {
         && m.property.name == "textContent"
         && matches!(&c.callee,Expression::StaticMemberExpression(get) if get.property.name=="getElementById" && matches!(&get.object,Expression::Identifier(id) if id.name=="document"))
         && matches!(c.arguments.as_slice(),[Argument::StringLiteral(id)] if id.value.as_str().is_some_and(|v| targets.contains(v)))
+}
+
+// 乗除算や減算は文字列を連結しない。呼び出しや加算の戻り値は推測しない。
+fn numeric(e: &Expression, sem: &Semantic, depth: u8) -> bool {
+    match e.without_parentheses() {
+        Expression::NumericLiteral(_) => true,
+        Expression::BinaryExpression(b) => matches!(
+            b.operator,
+            BinaryOperator::Multiplication
+                | BinaryOperator::Division
+                | BinaryOperator::Subtraction
+                | BinaryOperator::Remainder
+        ),
+        Expression::Identifier(id) if depth > 0 => {
+            proof::init(sem, id).is_some_and(|v| numeric(v, sem, depth - 1))
+        }
+        _ => false,
+    }
+}
+
+// 静的な部分も長さ・百分率・算術に限定し、var() が混ざる式は通常の照合へ戻す。
+fn dimensions(e: &Expression, sem: &Semantic, depth: u8) -> bool {
+    static PART: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A(?:[0-9.,%()+*/\s-]|px|min\(|max\(|calc\(|clamp\()*\z").unwrap()
+    });
+    let safe = |s: &str| PART.is_match(s);
+    match e.without_parentheses() {
+        Expression::ConditionalExpression(c) if depth > 0 => {
+            dimensions(&c.consequent, sem, depth - 1) && dimensions(&c.alternate, sem, depth - 1)
+        }
+        Expression::StringLiteral(l) => l.value.as_str().is_some_and(safe),
+        Expression::TemplateLiteral(t) => {
+            t.expressions.iter().all(|x| numeric(x, sem, 4))
+                && t.quasis.iter().all(|q| {
+                    q.value
+                        .cooked
+                        .as_ref()
+                        .and_then(|v| v.as_str())
+                        .is_some_and(safe)
+                })
+        }
+        _ => false,
+    }
 }
 
 impl Facts {
@@ -242,16 +296,11 @@ impl Facts {
         self.generated(n);
     }
 
-    fn style_value(&mut self, expr: &Expression, n: usize) {
-        // 数値演算だけを補間した百分率から var() は生じない。
-        if let Expression::TemplateLiteral(t) = expr
-            && matches!(t.expressions.as_slice(),[Expression::BinaryExpression(b)] if matches!(b.operator,oxc_syntax::operator::BinaryOperator::Multiplication|oxc_syntax::operator::BinaryOperator::Division))
-            && t.quasis[0].value.raw.is_empty()
-            && t.quasis[1].value.raw == "%"
-        {
+    fn style_value(&mut self, expr: &Expression, n: usize, sem: &Semantic) {
+        if dimensions(expr, sem, 8) {
             return;
         }
-        for v in values(expr, 8) {
+        for v in values(expr, 8, Some(sem)) {
             self.variables(&v, n);
             if v.contains('\0') {
                 self.unknown.insert(("property", n));
@@ -259,7 +308,13 @@ impl Facts {
         }
     }
 
-    pub(super) fn node(&mut self, node: AstKind, s: &str, line: impl Fn() -> usize) {
+    pub(super) fn node(
+        &mut self,
+        node: AstKind,
+        s: &str,
+        sem: &Semantic,
+        line: impl Fn() -> usize,
+    ) {
         self.js_style(node, &line);
         match node {
             AstKind::AssignmentExpression(a)
@@ -268,7 +323,7 @@ impl Facts {
                 let attr = m.property.name.as_str();
                 match attr {
                     "className" | "id" => {
-                        for v in values(&a.right, 8) {
+                        for v in values(&a.right, 8, Some(sem)) {
                             self.reference(
                                 if attr == "id" { "id" } else { "class" },
                                 &v,
@@ -298,9 +353,9 @@ impl Facts {
                             && let Some(e) = c.expression.as_expression()
                         {
                             if attr == "style" {
-                                self.style_object(e, line(), 8)
+                                self.style_object(e, line(), 8, sem)
                             } else {
-                                self.style_value(e, line())
+                                self.style_value(e, line(), sem)
                             }
                         }
                         return;
@@ -315,7 +370,19 @@ impl Facts {
                     Some(JSXAttributeValue::ExpressionContainer(c))
                         if let Some(e) = c.expression.as_expression() =>
                     {
-                        for v in values(e, 8) {
+                        for v in values(e, 8, Some(sem)) {
+                            // ID は単一値。クラスは補間内の空白で別の名前を追加できる。
+                            if kind == "id"
+                                && v.contains('\0')
+                                && !v.contains(char::is_whitespace)
+                                && matches!(sem.nodes().parent_kind(a.node_id.get()),AstKind::JSXOpeningElement(tag) if matches!(tag.name,oxc_ast::ast::JSXElementName::Identifier(_)))
+                                && let Some((prefix, suffix)) = v.split_once('\0')
+                                && !suffix.contains('\0')
+                                && (!prefix.is_empty() || !suffix.is_empty())
+                            {
+                                self.id_bounds.insert((prefix.into(), suffix.into(), n));
+                                continue;
+                            }
                             self.reference(kind, &v, n, "JSX")
                         }
                     }
@@ -572,6 +639,7 @@ pub(super) fn report(
         skipped.insert("package.json".to_owned());
     }
     let mut defs = vec![];
+    let mut bounds = vec![];
     let mut refs = BTreeMap::<_, Vec<_>>::new();
     let mut dynamic = BTreeMap::<_, Vec<_>>::new();
     let mut outgoing = BTreeMap::<_, Vec<_>>::new();
@@ -632,6 +700,9 @@ pub(super) fn report(
                 .or_default()
                 .push(json!({"file":file,"line":n,"via":via}));
         }
+        for (prefix, suffix, n) in &f.id_bounds {
+            bounds.push((prefix, suffix, json!({"file":file,"line":n})));
+        }
         for (kind, n) in &f.unknown {
             dynamic
                 .entry(*kind)
@@ -643,17 +714,31 @@ pub(super) fn report(
     let mut rows = vec![];
     let mut deferred = vec![];
     for (key, file, n) in defs {
-        if !verbose && refs.contains_key(key) {
-            continue;
-        }
         let mut row = json!({"file":file,"line":n,"kind":key.0,"name":key.1});
         if let Some(sources) = refs.get(key) {
-            row["status"] = json!("referenced");
-            row["sources"] = json!(sources);
-        } else if dynamic.contains_key(key.0) || !skipped.is_empty() {
-            row["status"] = json!("unknown");
-            if let Some(sources) = dynamic.get(key.0) {
+            if verbose {
+                row["status"] = json!("referenced");
                 row["sources"] = json!(sources);
+                rows.push(row);
+            }
+            continue;
+        }
+        let mut possible = dynamic.get(key.0).cloned().unwrap_or_default();
+        if key.0 == "id" {
+            for (prefix, suffix, source) in &bounds {
+                if key
+                    .1
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|tail| tail.ends_with(suffix.as_str()))
+                {
+                    possible.push(source.clone());
+                }
+            }
+        }
+        if !possible.is_empty() || !skipped.is_empty() {
+            row["status"] = json!("unknown");
+            if !possible.is_empty() {
+                row["sources"] = Value::Array(possible);
             }
             if !skipped.is_empty() {
                 row["incomplete"] = json!(skipped);
