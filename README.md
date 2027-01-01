@@ -1,5 +1,7 @@
 # unused-check（試作）
 
+[開発の優先順位と安全条件](ROADMAP.md) に、Biome との分担やテスト専用の参照、CSS 内の定義の扱いをまとめています。
+
 Rust 試作の [CI 判定と理由付き除外](prototype/README.md#confidence-based-ci-preview)では、未除外の未使用候補や静的な未解決 import があれば失敗します。動的参照だけでは失敗しません。JS 版の終了条件は従来どおりです。
 
 `knip --files` からの移行を試す場合、Rust 試作の `unused-check-probe --files` で未使用ファイルと無効な除外に判定を限定できます。画像や CSS などの追跡資材も対象です。

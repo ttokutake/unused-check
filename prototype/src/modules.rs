@@ -10,13 +10,13 @@ use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
 #[derive(Default)]
 pub struct Facts {
-    exports: Map<String, (bool, u32)>,
+    pub(crate) exports: Map<String, (bool, u32)>,
     members: Vec<(String, String, &'static str)>,
     pub references: Set<(String, String)>,
     accesses: Set<(String, String, String)>,
-    opaque: Set<String>,
-    forwards: Map<String, (String, String)>,
-    stars: Set<String>,
+    pub(crate) opaque: Set<String>,
+    pub(crate) forwards: Map<String, (String, String)>,
+    pub(crate) stars: Set<String>,
     runtime: Set<String>,
     duplicates: Set<String>,
     pub binaries: Set<String>,
