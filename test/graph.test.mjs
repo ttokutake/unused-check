@@ -874,7 +874,7 @@ test("catalog usage and exact subpaths are scoped to the declaring workspace",as
     "packages/excluded/package.json":'{"dependencies":{"dep":"catalog:other"}}'
   });
   const graph=analyze(f.root,{tracked:f.tracked});
-  assert.deepEqual(graph.unusedSubpaths,[{file:"packages/a/package.json",name:"#a",target:"./unused.js"}]);
+  assert.deepEqual(graph.unusedSubpaths,[{file:"package.json",name:"#skip/*",target:"./*.js"},{file:"packages/a/package.json",name:"#a",target:"./unused.js"}]);
   const report=analyzeDependencies(f.root,graph,{observedDependencies:{}});
   assert.deepEqual(report.catalogIssues,[]);
   assert.deepEqual(report.unusedCatalogEntries,[{file:"pnpm-workspace.yaml",namespace:"other",name:"dep"}]);

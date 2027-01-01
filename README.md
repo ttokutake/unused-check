@@ -80,7 +80,7 @@ pnpm と Vite を使うリポジトリを読み取り専用で静的解析し、
 | 分類 | 状態 | テスト名 | CLI の根拠と制約 |
 | --- | --- | --- | --- |
 | files | 確認済み | independent checker agrees | `assets.unusedSuspects` は Knip のプロジェクト範囲外の非コード資産も含む |
-| subpaths | 確認済み | exact package imports | `assets.unusedSubpaths` は完全一致のキーで、固定のローカルパスと[条件付きのローカル参照](prototype/README.md#package-imports)に対応。ワイルドカード、配列、外部転送は判定対象外 |
+| subpaths | 確認済み | exact package imports | `assets.unusedSubpaths` は完全一致と `*` 1個のキーで[条件付きのローカル参照](prototype/README.md#package-imports)に対応。配列、外部転送は判定対象外 |
 | dependencies | 確認済み | independent checker agrees | `dependencies.unusedDependencyCandidates` をグループごとに表示 |
 | devDependencies | 確認済み | Knip comparison includes local-only | 同じ項目で既定モードのみ確認 |
 | optionalPeerDependencies | 確認済み | pnpm catalogs | `dependencies.referencedOptionalPeers` は import された任意の peer 依存を報告。未参照でも可 |

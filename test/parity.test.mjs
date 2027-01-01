@@ -286,3 +286,20 @@ test("条件付き imports は参照したキーと同じファイルを指す�
     assert.deepEqual(native.staticImports.unresolved,[]);
   }
 });
+
+test("imports のワイルドカードで参照先と使われないキーを比較する",()=>{
+  const {knip,ours,native}=compare({
+    "package.json":JSON.stringify({name:"probe",private:true,type:"module",scripts:{start:"node index.js"},
+      imports:{"#lib/*":"./src/*.js","#dead/*":"./src/*.js"}}),
+    "index.js":'import "#lib/util";',"src/util.js":"export {};","src/spare.js":"export {};"
+  });
+  assert.deepEqual(knip.issues.flatMap(i=>i.subpaths.map(x=>x.name)),["#dead/*"]);
+  assert.deepEqual(ours.assets.unusedSubpaths.map(x=>x.name),["#dead/*"]);
+  assert.deepEqual(ours.assets.unusedSuspects,["src/spare.js"]);
+  assert.deepEqual(ours.modules.unresolvedImportCandidates,[]);
+  if(native){
+    assert.deepEqual(native.staticImports.subpaths,["#dead/*"]);
+    assert.deepEqual(native.unused,["src/spare.js"]);
+    assert.deepEqual(native.staticImports.unresolved,[]);
+  }
+});

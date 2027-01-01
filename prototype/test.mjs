@@ -2327,7 +2327,7 @@ test("条件付き imports は宣言順・要求種別・未使用キーを分�
     "#d":{types:"./d.d.ts",default:"./other.js"},
     "#unused":{import:{default:"./a.js"},default:"./b.js"},
     "#forward":{import:"external",default:"./a.js"},"#blocked":{default:null},
-    "#":{default:"./a.js"},"#/bad":{default:"./a.js"},"#escape":{default:"./../a.js"},"#list":["./b.js"],"#pattern/*":{default:"./*.js"}
+    "#":{default:"./a.js"},"#/bad":{default:"./a.js"},"#escape":{default:"./../a.js"},"#list":["./b.js"],"#pattern/*/*":{default:"./*.js"}
   };
   put("package.json",JSON.stringify({private:true,main:"index.ts",imports}));
   put("index.ts",'import "#a"; import "#b"; require("#c"); import type { D } from "#d"; const d:D=1;');
@@ -2364,4 +2364,37 @@ test("ワークスペースの条件付きキーをルートと混同せず別�
     assert.equal(run(flag).status,2);
     unchanged();
   }
+});
+
+test("imports は完全一致と最も具体的なパターンを優先し、選ばれなかったキーだけを報告する",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const imports={"#lib/*":"./wide/*.js","#lib/ui/*":"./ui/*.js",
+    "#lib/ui/*.js":{import:"./src/*.js",default:"./other/*.js"},"#lib/ui/exact.js":"./exact.js",
+    "#lib/ui/blocked.js":null};
+  const {cwd,inspect,run,unchanged,put,check}=committed(t,{
+    "package.json":JSON.stringify({type:"module",private:true,main:"index.js",imports}),
+    "index.js":'import "#lib/ui/nested/x.js";import "#lib/ui/exact.js";',
+    "exact.js":"","src/nested/x.js":"","src/exact.js":"","src/blocked.js":"",
+    "ui/nested/x.js.js":"","wide/ui/nested/x.js.js":"","other/nested/x.js":""
+  },false);
+  const keys=["#lib/*","#lib/ui/*"];
+  const files=["other/nested/x.js","src/blocked.js","src/exact.js","ui/nested/x.js.js","wide/ui/nested/x.js.js"];
+  const r=inspect(1),js=analyze(cwd);
+  assert.deepEqual(r.unused,files);
+  assert.deepEqual(js.unusedSuspects,files);
+  assert.deepEqual(r.staticImports.subpaths,keys);
+  assert.deepEqual(js.unusedSubpaths.map(x=>x.name),keys);
+  for(const flag of ["--preview","--autofix"]){
+    assert.equal(run(flag).status,2);
+    unchanged();
+  }
+  put(".unused-check-ignore","subpaths=#lib/* package.json # 外部ビルド用");
+  const ci=check(1,"--ci");
+  assert.deepEqual(ci.findings.filter(x=>x.category==="subpaths").map(x=>x.detail),["#lib/ui/*"]);
+  assert.equal(ci.ignores[0].matches,1);
+  put("index.js",'import "#lib/ui/blocked.js";');
+  const blocked=check(1);
+  assert.ok(blocked.unused.includes("src/blocked.js"));
+  assert.ok(analyze(cwd).unusedSuspects.includes("src/blocked.js"));
+  assert.equal(blocked.staticImports.unresolved[0][1],"#lib/ui/blocked.js");
 });
