@@ -1,6 +1,7 @@
 mod ci;
 mod css;
 mod fix;
+mod locals;
 mod proof;
 mod usage;
 mod workspace;
@@ -353,6 +354,7 @@ fn workflow_steps(text: &str, action: bool) -> Workflow {
 struct Graph {
     css: Option<BTreeMap<String, css::Facts>>,
     usage: Option<usage::Evidence>,
+    locals: Option<locals::Report>,
     hints: BTreeSet<proof::Hint>,
     references: BTreeSet<(String, usize, &'static str, String)>,
     web_exports: BTreeSet<(String, String)>,
@@ -1215,6 +1217,9 @@ impl Graph {
             .with_build_nodes(true)
             .build(&parsed.program)
             .semantic;
+        if let Some(locals) = &mut self.locals {
+            locals.collect(f, s, &semantic, &record);
+        }
         if ci_mode
             && f.starts_with("src/")
             && record.requested_modules.keys().all(|spec| {
@@ -1908,6 +1913,7 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
             a.as_str(),
             "--ci"
                 | "--usage"
+                | "--locals"
                 | "--css"
                 | "--files"
                 | "--format=json"
@@ -1922,9 +1928,10 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
     }
     let usage = args.iter().any(|a| a == "--usage");
     let css = args.iter().any(|a| a == "--css");
-    if (usage || css) && ci_mode {
+    let locals = args.iter().any(|a| a == "--locals");
+    if (usage || css || locals) && ci_mode {
         return Err(
-            "--usage or --css is a read-only project report, incompatible with --ci or --files"
+            "--locals, --usage or --css is a read-only project report, incompatible with --ci or --files"
                 .into(),
         );
     }
@@ -1935,6 +1942,7 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
             && (css || files.iter().any(|f| f.ends_with(".html"))))
         .then(BTreeMap::new),
         usage: usage.then(usage::Evidence::default),
+        locals: locals.then(locals::Report::default),
         hints: BTreeSet::new(),
         references: BTreeSet::new(),
         web_exports: BTreeSet::new(),
@@ -2141,6 +2149,9 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
                 json!({"category":category,"file":file,"line":line,"name":name})
             }).collect());
         }
+    }
+    if let Some(info) = &g.locals {
+        report["locals"] = info.report(&used);
     }
     if let Some(info) = &g.usage {
         report["usage"] = info.report(&g, &used);
