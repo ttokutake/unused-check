@@ -2270,3 +2270,49 @@ test("Docker アクションはビルド元の固定ファイルだけを COPY /
   put(base+".dockerignore","run.sh");
   compare([...inputs,...spare].sort());
 });
+
+test("npm と Actions の条件分岐では各枝のコマンドを追い、引用やコメントは追わない",async t=>{
+  const {analyze}=await import("../src/graph.mjs");
+  const {put,check,cwd}=project(t);
+  const workflow=".github/workflows/ci.yml";
+  put("package.json",JSON.stringify({private:true,scripts:{
+    check:'if node test.mjs; then MODE=ci node ok.mjs; elif node retry.mjs; then bash retry.sh; else node fail.mjs; fi',
+    loop:"while ! node done.mjs; do node poll.mjs; done; until node ready.mjs; do bash wait.sh; done",
+    escaped:"th\\en node quoted.mjs",
+    data:'echo "if node quoted.mjs; then node quoted.mjs; fi"; "then" node quoted.mjs'
+  }}));
+  put(workflow,["on: push","jobs:","  a:","    steps:","      - run: |",
+    '          if [ "$CI" = true ]; then node first.mjs',
+    '          else node second.mjs; fi # else node unused.mjs'].join("\n"));
+  const spare=["quoted.mjs","unused.mjs"];
+  for(const f of [...spare,"done.mjs","poll.mjs","ready.mjs","wait.sh","test.mjs","ok.mjs","retry.mjs","retry.sh","fail.mjs","first.mjs","second.mjs"])put(f,f.endsWith(".sh")?"exit 99":"throw Error()");
+  const report=check(1);
+  assert.deepEqual(report.unused,spare);
+  assert.deepEqual(analyze(cwd).unusedSuspects,spare);
+  assert.ok(report.edges.some(([from,to])=>from===workflow&&to==="second.mjs"));
+  put(".unused-check-ignore","files quoted.mjs # 例示用");
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.file),["unused.mjs"]);
+  assert.deepEqual(analyze(cwd).unusedSuspects,["unused.mjs"]);
+});
+
+test("条件分岐の途中で移動先が不明なら同名ファイルを使用済みにせず修正も止める",async t=>{
+  const workflow=".github/workflows/check.yml";
+  const cmd='if [ "$CI" ]; then cd "$TARGET" && node check.mjs; fi';
+  for(const candidate of [false,true]){
+    const {cwd,run,inspect,unchanged}=committed(t,{...workflowApp,
+      [workflow]:"on: push\njobs:\n  test:\n    steps:\n      - run: "+cmd,
+      ...(candidate?{"tools/check.mjs":"throw Error()"}:{})
+    },false);
+    const r=inspect(candidate?1:0,"--files");
+    const {analyze}=await import("../src/graph.mjs");
+    assert.deepEqual(analyze(cwd).unusedSuspects,candidate?["tools/check.mjs"]:[]);
+    assert.deepEqual(r.findings.map(x=>x.file),candidate?["tools/check.mjs"]:[]);
+    if(candidate)assert.equal(r.findings[0].possibleReferences[0].file,workflow);
+    for(const flag of ["--preview","--autofix"]){
+      const result=run(flag);
+      assert.equal(result.status,2);
+      assert.match(result.stderr,/unsupported shell directory/);
+      unchanged();
+    }
+  }
+});

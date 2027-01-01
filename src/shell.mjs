@@ -9,17 +9,19 @@ export function shellCommands(script) {
   function scan(depth) {
     const documents=[];
     let arithmetic=0;
-    let words=[],word="",quote="",pattern=false,condition=false;
+    let words=[],word="",quote="",quoted=false,pattern=false,condition=false;
     function flush(){
       if(word==="[[")condition=true;
       if(word==="]]")condition=false;
       if(word==="in" && words[0]==="case")pattern=true;
-      if(word)words.push(word);
+      // 引用・エスケープされた語はコマンド位置でも予約語として扱わない。
+      if(word&&(quoted||words.length||!prefix.has(word)))words.push(word);
+      quoted=false;
       word="";
     }
     function emit(){
       flush();
-      while(prefix.has(words[0]) || /^[A-Za-z_]\w*=/.test(words[0]??""))words.shift();
+      while(/^[A-Za-z_]\w*=/.test(words[0]??""))words.shift();
       if(words[0]==="case")pattern=true;
       if(words[0]==="esac")pattern=false;
       if(words.length && !pattern && !controls.has(words[0]))result.push(words);
@@ -27,6 +29,7 @@ export function shellCommands(script) {
     }
     while(i<script.length){
       const ch=script[i++];
+      if(ch==="\\"||ch==="'"||ch==='"')quoted=true;
       if(ch==="\\" && quote!=="'"){
         const next=script[i++];
         if(next && next!=="\n")word+=next;
