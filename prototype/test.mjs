@@ -2722,3 +2722,62 @@ test("固定の属性展開と XML の書き込みで CSS の未使用を隠さ�
   put("view.tsx","document.write(markup);");
   assert.equal(check(0,"--ci").cssDeferred.length,4);
 });
+
+test("ローカル関数の分割代入と属性の再転送を区別する",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true}');
+  put("index.html",'<style>.old,#old{--unused:1}@keyframes spin{}</style><script type=module src="view.tsx"></script>');
+  put("view.tsx",'function Card({title}){return <p id={title}>{title}</p>} const ui=<Card {...props}/>;');
+  const result=check(1,"--ci");
+  assert.equal(result.errors,3);
+  assert.deepEqual(result.cssDeferred.map(x=>x.kind),["id"]);
+  for(const component of [
+    "function Card({title,...attrs}){return <p {...attrs}/>}",
+    "function Card({title}){return <p {...arguments[0]}/>}",
+    "function Card({className}){return <p className={className}/>}",
+    "function Card({title}){return <p/>} Card=external;",
+    "const Card=external;",
+  ]){
+    put("view.tsx",component+" const ui=<Card {...props}/>;");
+    assert.equal(check(0,"--ci").cssDeferred.length,4);
+  }
+});
+
+test("追跡できる定数 import 先の利用と不明な読み込みを区別する",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true}');
+  put("index.html",'<style>.used,.old{}</style><script type=module src="main.js"></script>');
+  put("main.js",'const target="./lazy.js"; import(target);');
+  put("lazy.js",'el.classList.add("used");');
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.detail),["old"]);
+  put("lazy.js",'el.className=runtime;');
+  assert.equal(check(0,"--ci").cssDeferred.length,2);
+  for(const expr of ['runtime','"/not-tracked.js"']){
+    put("main.js",'import "./lazy.js"; const target='+expr+'; import(target);');
+    put("lazy.js",'el.classList.add("used");');
+    assert.equal(check(0,"--ci").cssDeferred[0].name,"old");
+  }
+});
+
+test("通常要素への固定文表示と数値の百分率だけでは CSS を保留しない",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true}');
+  const page=(target,script)=>put("index.html",'<style>.old{--unused:1}</style>'+target+'<script>'+script+'</script><script type=module src="app.tsx"></script>');
+  const write='document.getElementById("note").textContent="fixed";';
+  const paragraph='<p id="note"></p>';
+  page(paragraph,'if(location.protocol==="file:") '+write);
+  put("app.tsx",'const ui=<i style={{width:`${amount * 100}%`}}/>');
+  assert.equal(check(1,"--ci").errors,2);
+  put("app.tsx",'const ui=<i style={{width:`${amount}%`}}/>');
+  assert.equal(check(1,"--ci").cssDeferred[0].kind,"property");
+  for(const [target,script] of [
+    ['<style id="note"></style>',write],
+    [paragraph,write+"render()"],
+    [paragraph,'if(render()) '+write],
+    [paragraph,write.replace("textContent","innerHTML")],
+    ["",write],
+  ]){
+    page(target,script);
+    assert.equal(check(0,"--ci").cssDeferred.length,2);
+  }
+});

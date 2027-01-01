@@ -1336,7 +1336,6 @@ impl Graph {
                 && matches!(
                     node.kind(),
                     AstKind::JSXAttribute(_)
-                        | AstKind::ImportExpression(_)
                         | AstKind::ExportDeclaration(_)
                         | AstKind::CallExpression(_)
                         | AstKind::AssignmentExpression(_)
@@ -1347,6 +1346,11 @@ impl Graph {
             }
             if let Some(at) = &style_line
                 && let AstKind::JSXSpreadAttribute(spread) = node.kind()
+                && !css::closed_props(
+                    semantic.nodes().parent_kind(spread.node_id.get()),
+                    &semantic,
+                    s,
+                )
             {
                 styles.spread(&spread.argument, &semantic, at(span.start as usize));
             }
@@ -1380,7 +1384,12 @@ impl Graph {
                             && let Some(path) = constant(id)
                             && path.starts_with(['.', '/'])
                         {
-                            if !self.connect(f, f, path, "const import()") {
+                            let connected = self.connect(f, f, path, "const import()");
+                            // 実際に追跡できるコードだけを CSS の到達グラフに委ねる。
+                            if !connected || !script(path) || path.contains(['?', '#']) {
+                                styles.generated(line());
+                            }
+                            if !connected {
                                 self.warnings.push((
                                     f.into(),
                                     line(),
@@ -1388,6 +1397,7 @@ impl Graph {
                                 ));
                             }
                         } else {
+                            styles.generated(line());
                             if let Expression::TemplateLiteral(t) = &i.source
                                 && let Some(h) = proof::Hint::new(
                                     f,

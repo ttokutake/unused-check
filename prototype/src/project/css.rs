@@ -83,6 +83,100 @@ fn values(e: &Expression, depth: u8) -> Vec<String> {
     }
 }
 
+// 同じモジュールで束縛が確定し、明示したキーだけを受け取る関数に限定する。
+// 転送される属性は関数本体の JSX と DOM 操作で引き続き検査する。
+pub(super) fn closed_props(parent: AstKind, sem: &oxc_semantic::Semantic, source: &str) -> bool {
+    use oxc_ast::ast::{BindingPattern, JSXElementName};
+    let AstKind::JSXOpeningElement(tag) = parent else {
+        return false;
+    };
+    let JSXElementName::IdentifierReference(id) = &tag.name else {
+        return false;
+    };
+    let Some(AstKind::Function(f)) = proof::binding(sem, id) else {
+        return false;
+    };
+    let Some(symbol) = f.id.as_ref().and_then(|i| i.symbol_id.get()) else {
+        return false;
+    };
+    let [param] = f.params.items.as_slice() else {
+        return false;
+    };
+    let BindingPattern::ObjectPattern(obj) = &param.pattern else {
+        return false;
+    };
+    let text = f.span.source_text(source);
+    !sem.scoping().symbol_is_mutated(symbol)
+        && sem.scoping().symbol_redeclarations(symbol).is_empty()
+        && f.body.is_some()
+        && f.params.rest.is_none()
+        && obj.rest.is_none()
+        && !text.contains("arguments")
+        && !text.contains("eval")
+        && !text.contains("\\u")
+        && obj.properties.iter().all(|p| {
+            p.shorthand
+                && p.key.static_name().is_some_and(|k| {
+                    !matches!(
+                        k.as_str(),
+                        None | Some(
+                            "class"
+                                | "className"
+                                | "style"
+                                | "id"
+                                | "fill"
+                                | "stroke"
+                                | "dangerouslySetInnerHTML"
+                        )
+                    )
+                })
+        })
+}
+
+// 既出の通常要素に固定文を表示するだけのスクリプトを構文で確認する。
+// 任意の条件式や追加の文、style 要素への書き込みには適用しない。
+fn text_only(src: &str, targets: &BTreeSet<&str>) -> bool {
+    use oxc_ast::ast::Statement;
+    use oxc_syntax::operator::{AssignmentOperator, BinaryOperator};
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, src, SourceType::cjs()).parse();
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+        return false;
+    }
+    let [stmt] = parsed.program.body.as_slice() else {
+        return false;
+    };
+    let stmt = if let Statement::IfStatement(i) = stmt {
+        if i.alternate.is_some()
+            || !matches!(&i.test, Expression::BinaryExpression(b)
+            if b.operator == BinaryOperator::StrictEquality && matches!(&b.right,Expression::StringLiteral(_))
+            && matches!(&b.left,Expression::StaticMemberExpression(m) if m.property.name=="protocol" && matches!(&m.object,Expression::Identifier(id) if id.name=="location")))
+        {
+            return false;
+        }
+        &i.consequent
+    } else {
+        stmt
+    };
+    let Statement::ExpressionStatement(stmt) = stmt else {
+        return false;
+    };
+    let Expression::AssignmentExpression(a) = &stmt.expression else {
+        return false;
+    };
+    let AssignmentTarget::StaticMemberExpression(m) = &a.left else {
+        return false;
+    };
+    let Expression::CallExpression(c) = &m.object else {
+        return false;
+    };
+    a.operator == AssignmentOperator::Assign
+        && matches!(a.right, Expression::StringLiteral(_))
+        && m.property.name == "textContent"
+        && matches!(&c.callee,Expression::StaticMemberExpression(get) if get.property.name=="getElementById" && matches!(&get.object,Expression::Identifier(id) if id.name=="document"))
+        && matches!(c.arguments.as_slice(),[Argument::StringLiteral(id)] if id.value.as_str().is_some_and(|v| targets.contains(v)))
+}
+
 impl Facts {
     fn reference(&mut self, kind: &'static str, v: &str, n: usize, via: &'static str) {
         for part in v.split_ascii_whitespace() {
@@ -106,7 +200,7 @@ impl Facts {
         }
     }
     // 実行時に DOM や規則を組み立てる場合は、対応し得る定義だけを保留する。
-    fn generated(&mut self, n: usize) {
+    pub(super) fn generated(&mut self, n: usize) {
         for kind in ["class", "id", "property", "keyframes"] {
             self.unknown.insert((kind, n));
         }
@@ -149,6 +243,14 @@ impl Facts {
     }
 
     fn style_value(&mut self, expr: &Expression, n: usize) {
+        // 数値演算だけを補間した百分率から var() は生じない。
+        if let Expression::TemplateLiteral(t) = expr
+            && matches!(t.expressions.as_slice(),[Expression::BinaryExpression(b)] if matches!(b.operator,oxc_syntax::operator::BinaryOperator::Multiplication|oxc_syntax::operator::BinaryOperator::Division))
+            && t.quasis[0].value.raw.is_empty()
+            && t.quasis[1].value.raw == "%"
+        {
+            return;
+        }
         for v in values(expr, 8) {
             self.variables(&v, n);
             if v.contains('\0') {
@@ -160,9 +262,6 @@ impl Facts {
     pub(super) fn node(&mut self, node: AstKind, s: &str, line: impl Fn() -> usize) {
         self.js_style(node, &line);
         match node {
-            AstKind::ImportExpression(i) if !matches!(i.source, Expression::StringLiteral(_)) => {
-                self.generated(line())
-            }
             AstKind::AssignmentExpression(a)
                 if let AssignmentTarget::StaticMemberExpression(m) = &a.left =>
             {
@@ -387,6 +486,8 @@ impl Facts {
             Regex::new(r#"\s+([^\s"'=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#).unwrap()
         });
         let line = lines(s, 1);
+        let mut targets = BTreeSet::new();
+        let mut ids = BTreeSet::new();
         for tag in TAG.captures_iter(s) {
             let Some(name) = tag.get(1).or_else(|| tag.get(4)) else {
                 continue;
@@ -402,7 +503,14 @@ impl Facts {
                 let n = line(attrs.start() + value.start());
                 match a[1].to_ascii_lowercase().as_str() {
                     "class" => self.reference("class", v, n, "HTML"),
-                    "id" => self.reference("id", v, n, "HTML"),
+                    "id" => {
+                        if !ids.insert(v) {
+                            targets.remove(v);
+                        } else if matches!(name.as_str(), "p" | "span" | "div") {
+                            targets.insert(v);
+                        }
+                        self.reference("id", v, n, "HTML")
+                    }
                     "style" => {
                         self.variables(v, n);
                         for decl in v.split(';') {
@@ -422,7 +530,9 @@ impl Facts {
             }
             if name == "script"
                 && url.is_none()
-                && tag.get(3).is_some_and(|v| !v.as_str().trim().is_empty())
+                && tag.get(3).is_some_and(|v| {
+                    !v.as_str().trim().is_empty() && !text_only(v.as_str(), &targets)
+                })
             {
                 self.generated(line(name_start));
             }
@@ -480,7 +590,12 @@ pub(super) fn report(
         if !seen.insert(file.clone()) {
             continue;
         }
-        let Some(f) = facts.get(&file) else { continue };
+        let Some(f) = facts.get(&file) else {
+            if script(&file) {
+                skipped.insert(file);
+            }
+            continue;
+        };
         if file.ends_with(".module.css") {
             skipped.insert(file);
             continue;
