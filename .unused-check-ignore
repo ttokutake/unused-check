@@ -1,10 +1,8 @@
-# Isolated Cargo inputs and experiment notes outside the JS graph.
-prototype/Cargo.toml
-prototype/Cargo.lock
-prototype/src/main.rs
-prototype/README.md
-prototype/src/tracked.rs
-prototype/src/project.rs
-prototype/src/finite.rs
-prototype/src/modules.rs
-prototype/src/project/workspace.rs
+prototype/Cargo.toml # Cargo の依存解決で使用
+prototype/Cargo.lock # Cargo の依存解決で使用
+prototype/src/main.rs # Rust のモジュール接続は cargo-shear で検査
+prototype/src/tracked.rs # Rust のモジュール接続は cargo-shear で検査
+prototype/src/project.rs # Rust のモジュール接続は cargo-shear で検査
+prototype/src/finite.rs # Rust のモジュール接続は cargo-shear で検査
+prototype/src/modules.rs # Rust のモジュール接続は cargo-shear で検査
+prototype/src/project/workspace.rs # Rust のモジュール接続は cargo-shear で検査

@@ -105,3 +105,10 @@ pnpm と Vite を使うリポジトリを読み取り専用で静的解析し、
 GitHub Actions 解析が有効な場合、`RUNNER_TEMP` フィールド配下に結合したパスをローカル関数に直接渡すと、動的読み込みに `possibleCallers` を付けられます。フィールドが関数の引数に属する場合もあります。`process.env.GITHUB_EVENT_PATH` の直接参照または分割代入は `runtimeOrigin` の根拠になります。環境変数を実際に読んだり警告を抑制したりはしません。
 
 [独立した Rust 試作](prototype/README.md)では静的モジュールグラフの比較と、任意指定のプロジェクト検出を検証しています。引き続き JS CLI が製品版の候補です。
+
+## このリポジトリの CI
+
+[CI](.github/workflows/ci.yml) の必須検査 `verify` は次の両方の成功を要求します。CodeQL は別途実行します。
+
+- Linux の `quality` で `pnpm --silent check --strict-assets` による読み取り専用の自己検査と `cargo fmt --check`、[cargo-shear](https://github.com/Boshen/cargo-shear) の `--locked --deny-warnings` を実行します。自己検査の対象は JS 版の未使用ファイル候補と除外の不備です。動的参照だけでは失敗しません。PR では GitHub Dependency Review で開発依存を含む変更を確認し、深刻度が high 以上の脆弱性を新しく持ち込む場合に失敗します。
+- 6 環境の `test` で JS と Rust の CLI、Knip との比較、リリースビルド、全ターゲットの Clippy、ローカル導入を検証します。Linux では musl も検証します。Cargo の `unused_dependencies` はビルド構成ごとに判定し、cargo-shear は開発依存と未接続の Rust ファイルも静的に調べます。依存解決は行いますが、cargo-shear のマクロ展開や修正は使いません。
