@@ -11,12 +11,19 @@ const prefixMatch=(pattern,value)=>{
   const head=pattern.slice(0,at),tail=pattern.slice(at+1);
   return value.startsWith(head)&&value.endsWith(tail)&&value.length>=head.length+tail.length?value.slice(head.length,value.length-tail.length):null;
 };
-// すべての経路がローカルの固定パスに限られる条件マップだけを診断する。
-export function localImportTarget(value,depth=0){
-  if(typeof value==="string")return value.startsWith("./")&&!value.includes("*")&&!value.split("/").includes("..");
+// 完全一致（null による遮断を含む）を優先し、次に接頭辞、接尾辞の長い順で選ぶ。
+export function importKey(imports,spec){
+  if(!imports||!spec.startsWith("#"))return;
+  if(Object.hasOwn(imports,spec))return spec;
+  return Object.keys(imports).filter(key=>key.indexOf("*")>=0&&key.indexOf("*")===key.lastIndexOf("*")&&prefixMatch(key,spec))
+    .sort((a,b)=>b.indexOf("*")-a.indexOf("*")||b.length-a.length)[0];
+}
+// 全分岐がローカルの条件マップだけを診断する。
+export function localImportTarget(value,pattern=false,depth=0){
+  if(typeof value==="string")return value.startsWith("./")&&(pattern||!value.includes("*"))&&!value.split("/").includes("..");
   if(depth>=16||!value||typeof value!=="object"||Array.isArray(value))return false;
   const entries=Object.entries(value);
-  return entries.length>0&&entries.every(([key,target])=>key&&!key.startsWith(".")&&!/^\d+$/.test(key)&&localImportTarget(target,depth+1));
+  return entries.length>0&&entries.every(([key,target])=>key&&!key.startsWith(".")&&!/^\d+$/.test(key)&&localImportTarget(target,pattern,depth+1));
 }
 function selectImport(value,mode){
   if(typeof value==="string")return value;
@@ -119,12 +126,16 @@ export function createProjectModel(files,read){
         if(results.length)return results;
       }
     }
-    if(spec.startsWith("#") && pkg && Object.hasOwn(pkg.data.imports??{},spec)){
-      const target=pkg.data.imports[spec];
-      if(localImportTarget(target)){
-        const selected=selectImport(target,mode);
-        return selected===undefined?[]:[matchPath(posix.join(pkg.dir,selected))].filter(Boolean);
-      }
+    const key=importKey(pkg?.data.imports,spec);
+    if(key){
+      const target=pkg.data.imports[key];
+      if(!localImportTarget(target,key.includes("*")))return [];
+      const selected=selectImport(target,mode);
+      const match=prefixMatch(key,spec);
+      if(!selected||match.split("/").some(x=>x==="."||x===".."||x==="node_modules")||/[\\%*]/.test(match))return [];
+      const path=selected.replaceAll("*",()=>match);
+      if(path.split("/").some(x=>x===".."||x==="node_modules"))return [];
+      return [matchPath(posix.join(pkg.dir,path))].filter(Boolean);
     }
     const dep=workspacePackage(spec);
     if(dep){

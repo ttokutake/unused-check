@@ -13,7 +13,7 @@ import {shellCommands} from "./shell.mjs";
 import {runtimeReads} from "./runtime-reads.mjs";
 import {finiteReads} from "./finite-reads.mjs";
 import {staticPaths} from "./static-paths.mjs";
-import {createProjectModel,localImportTarget} from "./project-model.mjs";
+import {createProjectModel,importKey,localImportTarget} from "./project-model.mjs";
 
 const slash = p => p.replaceAll("\\", "/");
 const code = /\.(?:[cm]?[jt]sx?)$/i;
@@ -56,7 +56,9 @@ export function analyze(root, {
   const localModules=Object.create(null), subpathRefs=[];
   function localImport(from,specifier,why,mode="import") {
     const target=aliasTarget(vite.aliases,specifier.split(/[?#]/)[0]);
-    if(!target && specifier.startsWith("#"))subpathRefs.push({from,specifier});
+    const imports=!target&&specifier.startsWith("#")?model.containingPackage(from)?.data.imports:null;
+    const key=importKey(imports,specifier);
+    if(key)subpathRefs.push({from,specifier:key});
     const resolved=target ? model.resolveModule("index.html","./"+target) : model.resolveModule(from,specifier,mode);
     if(target) {
       why+=" via Vite alias "+specifier;
@@ -66,7 +68,7 @@ export function analyze(root, {
       }
     }
     if(!target && !resolved.length && (model.workspacePackage(specifier)||
-      (specifier.startsWith("#")&&localImportTarget(model.containingPackage(from)?.data.imports?.[specifier])))){
+      (key&&(imports[key]===null||localImportTarget(imports[key],key.includes("*")))))){
       (localModules[from]??=Object.create(null))[specifier]=[];
       return;
     }
@@ -611,7 +613,7 @@ export function analyze(root, {
   const unusedSubpaths=[];
   for(const pkg of model.packages.values()){
     for(const [name,target] of Object.entries(pkg.data.imports??{})){
-      if(!name.startsWith("#") || name==="#" || name.startsWith("#/") || name.includes("*") || !localImportTarget(target))continue;
+      if(!name.startsWith("#") || name==="#" || name.startsWith("#/") || name.indexOf("*")!==name.lastIndexOf("*") || !localImportTarget(target,name.includes("*")))continue;
       if(!subpathRefs.some(r=>used.has(r.from) && r.specifier===name && model.containingPackage(r.from)===pkg))
         unusedSubpaths.push({file:pkg.file,name,target});
     }

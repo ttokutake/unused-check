@@ -108,7 +108,26 @@ impl Graph {
             return Some(target);
         }
         let dest = if spec.starts_with('#') {
-            self.subpaths.insert((file.into(), spec.into()));
+            // 解決先のファイルとは別に、選択された imports キーだけを使用済みにする。
+            if let Some(map) = self.manifests[self.owner(file)]["imports"].as_object() {
+                let key = map.get_key_value(spec).map(|(k, _)| k).or_else(|| {
+                    map.keys()
+                        .filter_map(|k| {
+                            let (head, tail) = k.split_once('*')?;
+                            if tail.contains('*')
+                                || spec.strip_prefix(head)?.strip_suffix(tail)?.is_empty()
+                            {
+                                return None;
+                            }
+                            Some((head.len(), tail.len(), k))
+                        })
+                        .max()
+                        .map(|(_, _, k)| k)
+                });
+                if let Some(key) = key {
+                    self.subpaths.insert((file.into(), key.clone()));
+                }
+            }
             self.target(self.owner(file), spec, mode)
         } else if spec.starts_with(['.', '/']) {
             let path = spec.split(['?', '#']).next().unwrap();
@@ -427,14 +446,18 @@ impl Graph {
         }
     }
     // 外部転送・配列・無効な分岐を含むマップは未使用キーの候補にしない。
-    fn local_import_target(value: &Value, depth: usize) -> bool {
+    fn local_import_target(value: &Value, pattern: bool, depth: usize) -> bool {
         match value {
-            Value::String(path) => local_path(path),
+            Value::String(path) => {
+                path.starts_with("./")
+                    && (pattern || !path.contains('*'))
+                    && !path.split('/').any(|p| p == "..")
+            }
             Value::Object(map) if depth < 16 && !map.is_empty() => {
                 map.iter().all(|(key, target)| {
                     !key.starts_with('.')
                         && !key.bytes().all(|b| b.is_ascii_digit())
-                        && Self::local_import_target(target, depth + 1)
+                        && Self::local_import_target(target, pattern, depth + 1)
                 })
             }
             _ => false,
@@ -481,8 +504,8 @@ impl Graph {
                 key.starts_with('#')
                     && key.len() > 1
                     && !key.starts_with("#/")
-                    && !key.contains('*')
-                    && Self::local_import_target(val, 0)
+                    && key.matches('*').count() <= 1
+                    && Self::local_import_target(val, key.contains('*'), 0)
                     && !requested.contains(*key)
             })
             .map(|(key, _)| key)
