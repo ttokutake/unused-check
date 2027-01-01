@@ -128,7 +128,9 @@ npm script と Actions のステップの先頭では、`cd app && node check.mj
 
 [再利用ワークフロー](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)は、`workflow_call` だけを指定した場合にジョブの `uses: ./.github/workflows/…` からたどります。別のイベントもあれば独立した入口です。ステップの `uses: ./.github/actions/…` は、追跡中の [action.yml または action.yaml](https://docs.github.com/en/actions/reference/workflows-and-actions/metadata-syntax) から複合ステップや Node の `pre`、`main`、`post` をたどります。Node のパスはアクションのディレクトリが基準です。`with` や `env` に書いた例は呼び出しに数えません。
 
-リモートの定義は取得せず、式やコマンドを実行しません。Rust 試作で追跡するのは上記ディレクトリ内の静的なパスとブロック形式が中心です。インラインのマッピング、Docker アクション、任意のチェックアウト先には未対応です。外部リポジトリだけで呼び出される定義は未使用候補に残り得ます。理由付き除外で意図を記録してください。対象ワークフローに `workflow_call` の記述がある場合やローカルアクションの定義がある場合、外部利用を否定できないため除外後もプレビューと明示修正を停止します。
+ローカルの Docker アクションでは、到達した `.github/actions/` 配下の定義で `runs.using: docker` を確認し、固定の `runs.image` を定義ファイルのディレクトリから解決します。[ランナーの名前判定](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/Container/DockerUtil.cs#L69-L77) に従い、末尾の名前が `Dockerfile.` で始まるか `Dockerfile` で終わる場合を扱います。定義ファイルがない場合だけ、[ランナーの優先順](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/ActionManager.cs#L1435-L1533) で `Dockerfile`、`dockerfile` を探します。`docker://` の画像、式で決まるパス、コンテナ内の `entrypoint` はローカルファイルの使用根拠にしません。ビルドは実行せず、Dockerfile 内の `COPY` や `ADD`、`.dockerignore` は解析しないため、コンテナにだけ取り込まれるファイルは確認が必要です。
+
+リモートの定義は取得せず、式やコマンドを実行しません。Rust 試作で追跡するのは上記ディレクトリ内の静的なパスとブロック形式が中心です。インラインのマッピング、任意のチェックアウト先には未対応です。外部リポジトリだけで呼び出される定義は未使用候補に残り得ます。理由付き除外で意図を記録してください。対象ワークフローに `workflow_call` の記述がある場合やローカルアクションの定義がある場合、外部利用を否定できないため除外後もプレビューと明示修正を停止します。
 
 Actions のステップでは run の別名が同じワークフロー内で先に現れたスカラーのアンカーを再利用できます。参照辺に両方の行番号を含めます。別名によるコピーは文書ごとに 4 MiB までです。未解決の run の別名は警告となり `--strict-dynamic` の判定対象です。YAML のコレクション、マージキー、pnpm カタログのアンカーは展開しません。
 

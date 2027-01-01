@@ -150,6 +150,7 @@ struct Workflow {
     call_only: bool,
     other_event: bool,
     runtime: String,
+    image: Option<(usize, String)>,
     scripts: Vec<(usize, String)>,
 }
 
@@ -214,6 +215,7 @@ fn workflow_steps(text: &str, action: bool) -> Workflow {
         if action && matches!(parents.as_slice(), [(_, "runs", _)]) {
             match key {
                 "using" => result.runtime = scalar.into(),
+                "image" => result.image = Some((index + 1, scalar.into())),
                 "pre" | "main" | "post" => result.scripts.push((index + 1, scalar.into())),
                 _ => {}
             }
@@ -518,8 +520,24 @@ impl Graph {
                     self.root(&f, "GitHub Actions workflow");
                 }
                 if action && steps.runtime != "composite" {
+                    let dir = f.rsplit_once('/').unwrap().0;
+                    // ランナーの DockerUtil と同じ名前判定。リモート画像や式は解決しない。
+                    if steps.runtime == "docker"
+                        && let Some((line, image)) = steps.image
+                        && !image.contains('$')
+                        && let Some(path) = relative_output(dir, &image)
+                        && let Some(name) = image.rsplit('/').next()
+                        && (name.to_ascii_lowercase().starts_with("dockerfile.")
+                            || name.to_ascii_lowercase().ends_with("dockerfile"))
+                        && self.files.contains(&path)
+                    {
+                        self.edges.insert((
+                            f.clone(),
+                            path,
+                            format!("action Dockerfile at line {line}"),
+                        ));
+                    }
                     if matches!(steps.runtime.as_str(), "node16" | "node20" | "node24") {
-                        let dir = f.rsplit_once('/').unwrap().0;
                         for (line, script) in steps.scripts {
                             if let Some(path) = relative_output(dir, &script)
                                 && self.files.contains(&path)
@@ -536,7 +554,8 @@ impl Graph {
                 }
                 for (line, path) in steps.calls {
                     let target = if path.starts_with(".github/actions/") {
-                        ["action.yml", "action.yaml"]
+                        // 定義ファイルがない場合だけ直接 Dockerfile を選ぶ。
+                        ["action.yml", "action.yaml", "Dockerfile", "dockerfile"]
                             .map(|name| format!("{path}/{name}"))
                             .into_iter()
                             .find(|p| self.files.contains(p))
