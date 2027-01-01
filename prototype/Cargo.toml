@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 license = "MIT"
 
+[lints.cargo]
+unused_dependencies = "deny"
+
 [dependencies]
 oxc_allocator = "0.165.1"
 oxc_parser = "0.165.1"
