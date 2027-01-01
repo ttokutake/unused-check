@@ -2814,3 +2814,77 @@ test("長さの数値演算と可変文字列、var の参照を区別する",t=
   put("app.tsx",'const width=a/b;const ui=<i style={{height:`calc(var(--used) + ${width}%)`}}/>;');
   assert.deepEqual(check(0,"--ci").cssDeferred.map(x=>x.name),["--unused"]);
 });
+
+test("ローカル調査は束縛単位で読み取り・書き込み・自己参照を区別し、既存の判定を変えない",t=>{
+  const {cwd,put,check}=project(t);
+  put("package.json",'{"private":true,"main":"app.tsx"}');
+  const source=[
+    'import React, {View, spare as alias, type Shape, type SpareType} from "lib";',
+    'import type DefaultType from "types";',
+    'import * as ns from "tools";',
+    'import "./setup.js";',
+    'import {api} from "pkg"; export {api}; export {more} from "pkg";',
+    'const hidden = dangerous();',
+    'let assigned; assigned=1;',
+    'function loop(){return loop()}',
+    'type Tree={child:Tree};',
+    'class Old {}',
+    'interface Empty {}',
+    'const {old:renamed,fresh}=data; consume(fresh);',
+    'const [first,second]=pair; consume(first);',
+    'const {nested:{skip,...rest}}=data; consume(rest);',
+    'export function render(arg:Shape, optional?:string){const hidden=arg; return <View value={hidden}/>}',
+    'export const publicValue=1; export class Public{}; export type PublicType=string;',
+    'const named=2; export {named as exposed};',
+    'const forward=3; export default forward;',
+  ].join("\n");
+  put("app.tsx",source);
+  put("setup.js",'throw new Error("not executed")');
+  const plain=check(0);
+  const {locals,...same}=check(0,"--locals");
+  assert.deepEqual(same,plain);
+  const candidates=locals.filter(x=>x.status==="candidate");
+  assert.deepEqual(candidates.map(x=>x.name).sort(),["alias","SpareType","DefaultType","ns","hidden","assigned","loop","Tree","Old","Empty","renamed","second"].sort());
+  const byName=Object.fromEntries(locals.map(x=>[x.name,x]));
+  assert.equal(byName.hidden.line,6);
+  assert.equal(byName.hidden.hasInitializer,true);
+  assert.equal(byName.hidden.scope,"top-level");
+  assert.equal(byName.alias.from,"lib");
+  assert.equal(byName.SpareType.kind,"typeImport");
+  assert.equal(byName.DefaultType.kind,"typeImport");
+  assert.equal(byName.assigned.reason,"write-only");
+  assert.equal(byName.loop.reason,"self-only");
+  assert.equal(byName.Tree.selfReferences,1);
+  assert.equal(byName.optional.reason,"parameter-contract");
+  assert.equal(byName.skip.reason,"object-rest");
+  assert.equal(byName.React.reason,"jsx-runtime");
+  assert.deepEqual(check(0,"--locals","--usage","--css").locals,locals);
+  for(const mode of ["--ci","--files","--preview","--autofix"]){
+    assert.equal(spawnSync(native,["--project","--locals",mode],{cwd,env:localEnv}).status,2);
+  }
+  assert.equal(readFileSync(join(cwd,"app.tsx"),"utf8"),source);
+  put("orphan.ts","export {};const unseen=1;");
+  assert.deepEqual(check(1,"--locals").locals,locals);
+});
+
+test("同名の型と値、typeof、宣言マージ、公開 API とスコープを区別する",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"name":"pkg","exports":"./api.ts","main":"api.ts"}');
+  put("api.ts",[
+    'type A=string; const A=1; consume(A);',
+    'const B=1; type B=number; export type FromType=B;',
+    'type C=string; const C=1; export type FromValue=typeof C;',
+    'interface Joined {a:string} interface Joined {b:number}',
+    'declare const external:number;',
+    'export default class Service { constructor(public id:string){} }',
+    'export const exposed=1; export function f(){const exposed=2; return external}',
+    'import "./global.js";import "./dynamic.js";',
+  ].join("\n"));
+  put("global.js","var globalHook = 1;");
+  put("dynamic.js",'export function run(){const fromEval=1;eval("fromEval")}');
+  const rows=check(0,"--locals").locals;
+  const found=rows.filter(x=>x.status==="candidate");
+  assert.deepEqual(found.map(x=>[x.name,x.kind,x.line]),[["A","type",1],["B","variable",2],["C","type",3],["exposed","variable",7]]);
+  assert.equal(found.at(-1).scope,"nested");
+  assert.deepEqual(rows.filter(x=>x.status==="deferred").map(x=>x.reason).sort(),["direct-eval","merged-declaration","script-global"]);
+});
