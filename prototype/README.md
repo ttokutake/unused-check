@@ -1,7 +1,9 @@
 <a id="native-graph-experiment"></a>
-# Rust による参照グラフの実験
+# Rust 版の検査と比較試験
 
-開発用の試作です。入口をリポジトリ相対パスで指定し、`src/` 以下で Git が追跡する JS、JSX、TS、TSX、MJS、CJS、MTS、CTS を読み取ります。相対パスによる静的な ESM import（型を含む）と再公開を、完全一致、拡張子の補完、ディレクトリの index の順に解決します。ファイル間の参照と到達できないソースのパスを重複なく整列して返します。到達できないファイルがなければ終了コード 0、候補があれば 1、入力または構文解析のエラーは 2 です。信頼できる作業ツリーで、大文字・小文字が正しく、ファイル名が通常の UTF-8 で、リンクがないことを前提とします。
+公開 CLI は `unused-check` です。この文書の `unused-check-probe` は同じ解析器の開発時の実行ファイル名です。
+
+以下は開発用の入口指定モードです。入口をリポジトリ相対パスで指定し、`src/` 以下で Git が追跡する JS、JSX、TS、TSX、MJS、CJS、MTS、CTS を読み取ります。相対パスによる静的な ESM import（型を含む）と再公開を、完全一致、拡張子の補完、ディレクトリの index の順に解決します。ファイル間の参照と到達できないソースのパスを重複なく整列して返します。到達できないファイルがなければ終了コード 0、候補があれば 1、入力または構文解析のエラーは 2 です。信頼できる作業ツリーで、大文字・小文字が正しく、ファイル名が通常の UTF-8 で、リンクがないことを前提とします。
 
 全体解析の基準は既存の JS CLI です。この実験の比較用には TypeScript パーサーを使う小さな `reference.mjs` を用意しました。双方とも到達したファイルを1回ずつ解析します。Rust 側は Oxc のモジュール情報を読み、追跡パスをメモリ上に索引化して Oxc Resolver で解決します。共通の解決規則で対象を追跡パスに限定します。参照先の欠落、パッケージ、動的 import、CommonJS 呼び出し、TypeScript の別名、Vite の変換は範囲外です。この入口指定モードでは双方ともテスト・HTML・Worker の入口を自動検出せず、除外の解釈や Knip の他分類の報告もしません。結果だけでファイルを削除しないでください。
 
@@ -180,7 +182,7 @@ Linux x64 の初回の逐次実行では TypeScript 比較用が 4168.3 ms、Rus
 
 ### 全分類を検査する場合
 
-信頼できるチェックアウトのルートで `unused-check-probe --project --ci` を実行する。既定の出力は JSON。ジョブの概要には `--format=markdown`、生成物の有無と更新時刻の確認には `--verify-outputs` を使う。製品版の JS コマンドと、試作の通常の `--project` の挙動は別。通常モード用の `--strict-dynamic` は CI モードと併用できない。
+信頼できるチェックアウトのルートで `unused-check-probe --project --ci` を実行する。既定の出力は JSON。ジョブの概要には `--format=markdown`、生成物の有無と更新時刻の確認には `--verify-outputs` を使う。非公開の JS 比較版とは終了条件が異なる。通常モード用の `--strict-dynamic` は CI モードと併用できない。
 
 | 終了コード | 意味 |
 | --- | --- |
@@ -211,7 +213,7 @@ Actions の動的な `cd`、`working-directory`、未解決の `run` 別名は�
 <a id="explicit-autofix"></a>
 ### 明示的に変更案を確認して適用する
 
-通常実行と CI は読み取り専用。信頼できる非公開アプリの Git ルートで、最初に次のコマンドを実行する。
+通常実行と CI は読み取り専用。修正を試す場合は信頼できる非公開アプリの独立した clone を使う。`.git` は実ディレクトリが必要で、linked worktree は対象外。`git ls-files --others -z` を使う構成では `.gitignore` に一致する依存や生成物も未追跡入力になる。普段の作業場所から削除せず、別の清浄な clone のルートで、外部の検証済み CLI を使う。`skipped` や `unsupported` が出ても未使用候補がゼロとは限らない。通常検査で指摘を確認する。
 
 ```sh
 unused-check-probe --project --preview
@@ -324,6 +326,10 @@ Intel Mac は非対応です。Apple Silicon では ARM64 版 Node.js を使っ�
 18分類の代表例での一致だけでは Knip の置換完了とはしません。未対応の構文とプラグイン、公開 API や生成物の扱い、実アプリの誤検出・見逃し、同じ入力での実行時間とメモリを確認します。実装言語は Rust のまま、Rust プロジェクト自体の解析は[既存ツールに任せます](../ROADMAP.md)。
 
 ## Node のツールと自己検査
+
+開発版では、ルートの `package.json` に対応する [npm のロックファイル](https://docs.npmjs.com/cli/v11/configuring-npm/package-lock-json/) を入口にします。`npm-shrinkwrap.json` を `package-lock.json` より優先し、入れ子の同名ファイルは一括で除外しません。ルートの `pnpm-lock.yaml` は従来どおり対象です。
+
+npm の lockfileVersion 2・3 では、直接依存の固定版がマニフェスト、ルートの記録、インストール先の記録で一致する場合に `bin` のコマンド名を照合します。複数の提供元が競合する場合は決め打ちしません。pnpm の `hasBin` だけから名前は推測せず、`unused-check` と `@ttokutake/unused-check` など既知の組を使います。スクリプトの引数やコメントだけでは使用扱いにしません。`--project --usage` で `script command` の根拠を確認できます。インストール済みの依存や PATH は調べません。
 
 引数が文字列リテラル1つの `import.meta.resolve("pkg/subpath")` は、呼び出し元の依存判定に使います。解決先のコードを実行したり、特定の export が読まれたと仮定したりしません。
 

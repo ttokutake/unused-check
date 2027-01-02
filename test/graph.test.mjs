@@ -965,3 +965,17 @@ test("SVG の style 内の @import は表示方法に依存する参照として
     assert.match(r.used["src/assets/palette.css"].at(-1).why,/SVG display-dependent/);
   }
 });
+
+test("npm の優先 lock と CLI の提供元を実行位置から判定する",async()=>{
+  const {analyzeDependencies}=await import("../src/dependency-analysis.mjs");
+  const devDependencies={"@demo/tools":"1.0.0","@other/probe":"1.0.0","@ttokutake/unused-check":"1.0.0"};
+  const lock=JSON.stringify({lockfileVersion:3,packages:{"":{devDependencies},
+    "node_modules/@demo/tools":{version:"1.0.0",bin:{probe:"index.js"}}}});
+  const f=fixture({"package.json":JSON.stringify({devDependencies,scripts:{check:"pnpm exec unused-check --files && probe"}}),
+    "package-lock.json":"{}","npm-shrinkwrap.json":lock,"nested/package-lock.json":lock});
+  const g=analyze(f.root,{tracked:f.tracked});
+  assert.deepEqual(g.candidates.sort(),["nested/package-lock.json","package-lock.json"]);
+  const result=analyzeDependencies(f.root,g,{observedDependencies:{}});
+  assert.deepEqual(result.unusedDependencyCandidates.map(x=>x.name),["@other/probe"]);
+  assert.deepEqual(result.unlistedBinaryCandidates,[]);
+});

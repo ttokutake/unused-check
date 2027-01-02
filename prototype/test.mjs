@@ -3148,3 +3148,54 @@ test("ローカル関数の固定セレクタは別の名前を保留にしな�
   put("app.js",'run(()=>{function select(s){page.locator(s)} select(".keep");pass(select)});');
   assert.equal(check(0,"--ci").cssDeferred.length,3);
 });
+
+test("CLI のコマンド位置だけを依存の根拠にし、別スコープや引数は保護しない",t=>{
+  const {put,check}=project(t);
+  const cli="@ttokutake/unused-check", other="@other/unused-check";
+  const pkg={devDependencies:{[cli]:"1.0.0",[other]:"1.0.0"},scripts:{}};
+  const script=cmd=>put("package.json",JSON.stringify({...pkg,scripts:{check:cmd}}));
+  put("pnpm-lock.yaml","lockfileVersion: '9.0'\n");
+  for(const cmd of ["unused-check --files","pnpm exec unused-check --files","npm exec -- unused-check","./node_modules/.bin/unused-check --project"]){
+    script(cmd);
+    const r=check(0,"--usage");
+    assert.deepEqual(r.staticImports.unusedDependencyCandidates.devDependencies,[other]);
+    assert.deepEqual(r.usage.dependencies.map(x=>[x.name,x.classification]),[[cli,"development"]]);
+    assert.deepEqual(check(1,"--ci").findings.map(x=>x.detail),[other]);
+    assert.deepEqual(check(0,"--files").findings,[]);
+  }
+  for(const cmd of ['echo unused-check','pnpm run unused-check','"unused-check --files"','node ./unused-check','echo ok # unused-check']){
+    script(cmd);
+    assert.deepEqual(check(1,"--ci").findings.map(x=>x.detail).sort(),[other,cli]);
+  }
+  pkg.devDependencies[cli]="npm:@other/tool@1.0.0";
+  script("unused-check");
+  assert.equal(check(1,"--ci").errors,2);
+});
+
+test("npm ルートの固定した直接依存の bin を照合し、競合・古い版・入れ子を除く",t=>{
+  const {put,check}=project(t);
+  const a="@fixture/tools",b="@other/probe",devDependencies={[a]:"1.0.0",[b]:"1.0.0"};
+  const entry=bin=>({version:"1.0.0",bin:{[bin]:"bin.js"}});
+  const packages={"":{devDependencies},["node_modules/"+a]:entry("probe"),["node_modules/"+b]:entry("other"),
+    "node_modules/transitive":entry("probe")};
+  const lock=(v=3)=>JSON.stringify({lockfileVersion:v,packages});
+  put("package.json",JSON.stringify({devDependencies,scripts:{check:"npm exec -- probe"}}));
+  put("nested/package-lock.json",lock());
+  for(const v of [2,3]){
+    put("package-lock.json",lock(v));
+    assert.deepEqual(check(1,"--files").findings.map(x=>x.file),["nested/package-lock.json"]);
+    const r=check(1,"--ci");
+    assert.deepEqual(r.findings.filter(x=>x.category==="devDependencies").map(x=>x.detail),[b]);
+  }
+  packages["node_modules/"+b]=entry("probe");
+  put("package-lock.json",lock());
+  assert.equal(check(1,"--ci").errors,3);
+  packages["node_modules/"+b]=entry("other");
+  packages["node_modules/"+a].version="0.9.0";
+  put("package-lock.json",lock());
+  assert.equal(check(1,"--ci").errors,3);
+  packages["node_modules/"+a]=entry("probe");
+  put("npm-shrinkwrap.json",lock());
+  assert.deepEqual(check(1,"--files").findings.map(x=>x.file).sort(),["nested/package-lock.json","package-lock.json"]);
+  assert.deepEqual(check(1).staticImports.unusedDependencyCandidates.devDependencies,[b]);
+});

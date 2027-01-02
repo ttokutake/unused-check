@@ -495,7 +495,10 @@ export function analyze(root, {
     }
   }
   const pkg="package.json";
-  if(files.has(pkg))rootFile(pkg,"package manifest");
+  if(files.has(pkg)){
+    rootFile(pkg,"package manifest");
+    rootFile(files.has("npm-shrinkwrap.json")?"npm-shrinkwrap.json":"package-lock.json","npm lockfile");
+  }
   for(const {file,dir,data} of model.packages.values()){
     rootFile(file,"workspace package manifest");
     if(dir!==".")for(const name of ["index.html","vite.config.ts","vite.config.js","vite.config.mjs","tsconfig.json","README.md"])rootFile(posix.join(dir,name),"workspace project entry");

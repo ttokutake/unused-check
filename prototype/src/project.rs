@@ -374,6 +374,7 @@ struct Graph {
     cloudflare: bool,
     modules: BTreeMap<String, super::modules::Facts>,
     packages: BTreeMap<String, String>,
+    npm_bins: BTreeMap<String, BTreeSet<String>>,
     aliases: BTreeMap<String, Vec<(String, String)>>,
     subpaths: BTreeSet<(String, String)>,
     catalogs: Value,
@@ -670,7 +671,7 @@ impl Graph {
                         for args in workspace::script_commands(line) {
                             let argv = workspace::command_args(&args);
                             if directory.is_some() {
-                                self.command_tools(&f, &argv.join(" "));
+                                self.command_tools(&f, argv);
                             }
                             if let Some((tool, rest)) = argv.split_first() {
                                 if matches!(tool.as_str(), "cd" | "pushd" | "popd") {
@@ -2009,6 +2010,7 @@ fn analyze(files: HashSet<String>, args: &[String], mode: Option<fix::Mode>) -> 
         cloudflare: !args.iter().any(|s| s == "--no-cloudflare"),
         modules: BTreeMap::new(),
         packages: BTreeMap::new(),
+        npm_bins: BTreeMap::new(),
         aliases: BTreeMap::new(),
         subpaths: BTreeSet::new(),
         catalogs: Value::Null,
