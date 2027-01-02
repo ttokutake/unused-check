@@ -4,7 +4,7 @@
 
 Rust 試作は [未使用のローカル宣言と import](prototype/README.md#local-bindings) も通常検査と CI で報告します。`--project --locals` で保留した名前と根拠を調べられます。宣言と import は自動削除しません。
 
-Rust 試作は `--project` と `--project --ci` で CSS のクラス・ID・カスタムプロパティ・キーフレームを検査します。未除外の具体的な候補があれば終了コード 1 です。判定保留だけなら成功し、定義の自動削除は行いません。`--project --css` で [全定義と参照元](prototype/README.md#css-definitions)を確認できます。JS 版にはこの判定を追加していません。
+Rust 試作は `--project` と `--project --ci` で CSS のクラス・ID・カスタムプロパティ・キーフレームを検査します。非公開アプリでは、HTML・JSX に残る固定クラス名も CSS や DOM 操作、E2E の利用箇所と照合します。未除外の具体的な候補があれば終了コード 1 です。判定保留だけなら成功し、定義の自動削除は行いません。`--project --css` で [全定義と参照元](prototype/README.md#css-definitions)を確認できます。JS 版にはこの判定を追加していません。
 
 Rust 試作の [CI 判定と理由付き除外](prototype/README.md#confidence-based-ci-preview)では、未除外の未使用候補や静的な未解決 import があれば失敗します。動的参照だけでは失敗しません。JS 版の終了条件は従来どおりです。
 

@@ -1331,6 +1331,19 @@ impl Graph {
         };
         let mut styles = css::Facts::default();
         let style_line = self.css.as_ref().map(|_| css::lines(s, 1));
+        if let Some(at) = &style_line {
+            for (spec, requests) in &record.requested_modules {
+                let path = spec.as_str();
+                if (path.ends_with(".css") && !targets.contains_key(path)
+                    || path.ends_with(".scss")
+                    || path.ends_with(".sass")
+                    || path.ends_with(".less"))
+                    && let Some(request) = requests.iter().find(|r| !r.is_type)
+                {
+                    styles.external_style(at(request.span.start as usize));
+                }
+            }
+        }
         for node in semantic.nodes().iter() {
             let span = node.kind().span();
             let line = || {
@@ -1343,6 +1356,8 @@ impl Graph {
                 && matches!(
                     node.kind(),
                     AstKind::JSXAttribute(_)
+                        | AstKind::StaticMemberExpression(_)
+                        | AstKind::JSXOpeningElement(_)
                         | AstKind::ExportDeclaration(_)
                         | AstKind::CallExpression(_)
                         | AstKind::AssignmentExpression(_)
