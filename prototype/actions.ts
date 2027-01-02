@@ -4,27 +4,52 @@ const categories=new Set(["files","uncertain","ignore","generated","unresolved",
   "dependencies","devDependencies","unlisted","optionalPeerDependencies","subpaths","catalog",
   "catalogReferences","exports","types","nsExports","nsTypes","enumMembers","namespaceMembers",
   "duplicates","binaries","local","localImport","cssClassToken","cssClass","cssId","cssProperty","cssKeyframes"]);
-const id=n=>Number.isSafeInteger(n)&&n>0;
-const validText=s=>typeof s==="string"&&s.length>0&&s.length<=4096;
+// イベントから参照する項目と、模擬 API でも検証する操作だけを記述する。
+type Repo = {owner:string;repo:string};
+type Issue = Repo & {issue_number:number};
+type Comment = {id:number;user?:{id:number;login:string}|null;body?:string};
+type Head = {repo?:{id:number}|null;sha:string};
+type Adapter = {
+  sourceWorkflowId?:number;
+  core:{summary:{addRaw(text:string):{write():Promise<unknown>}};warning(text:string):void};
+  context:{repo:Repo;eventName:string;payload:{
+    repository?:{id:number};
+    workflow_run?:{workflow_id:number;event:string;status:string;conclusion:string|null;
+      head_sha:string;head_repository?:{id:number}|null;pull_requests?:{number:number}[]};
+  }};
+  github:{rest:{
+    issues:{
+      listComments(input:Issue & {per_page:number;page:number}):Promise<{data:Comment[]}>;
+      updateComment(input:Repo & {comment_id:number;body:string}):Promise<unknown>;
+      createComment(input:Issue & {body:string}):Promise<unknown>;
+    };
+    pulls:{get(input:Repo & {pull_number:number}):Promise<{data:{state:string;head:Head}}>};
+  }};
+};
+
+const id=(n:unknown):n is number=>typeof n==="number"&&Number.isSafeInteger(n)&&n>0;
+const array=(x:unknown):x is unknown[]=>Array.isArray(x);
+const record=(x:unknown):x is Record<string,unknown>=>typeof x==="object"&&x!==null&&!Array.isArray(x);
+const validText=(s:unknown):s is string=>typeof s==="string"&&s.length>0&&s.length<=4096;
 
 // 日本語の理由を保ち、通知、リンク、制御文字や式の埋め込みを防ぐ。
-function safe(value,max=120){
+function safe(value:string,max=120){
   return value.slice(0,max).replace(/[^\p{L}\p{N} _./*?-]/gu,"?").replace(/\/{2,}/g,"/")+
     (value.length>max?"...":"");
 }
 
-function render(raw){
+function render(raw:unknown){
   if(typeof raw!=="string"||Buffer.byteLength(raw)>262144)return;
-  const data=JSON.parse(raw);
-  if(data?.schemaVersion!==2||!Array.isArray(data.findings)||data.findings.length>2000||
-     !Array.isArray(data.ignores)||data.ignores.length>1000||data.errors!==data.findings.length)return;
+  const data:unknown=JSON.parse(raw);
+  if(!record(data)||data.schemaVersion!==2||!array(data.findings)||data.findings.length>2000||
+     !array(data.ignores)||data.ignores.length>1000||data.errors!==data.findings.length)return;
   for(const f of data.findings){
-    if(!categories.has(f?.category)||!validText(f.file)||!validText(f.detail)||
-        !(f.line===null||id(f.line))||f.severity!=="error"||!["high","review"].includes(f.confidence))return;
+    if(!record(f)||!validText(f.category)||!categories.has(f.category)||!validText(f.file)||!validText(f.detail)||
+        !(f.line===null||id(f.line))||f.severity!=="error"||(f.confidence!=="high"&&f.confidence!=="review"))return;
   }
   const entries=[];
   for(const r of data.ignores){
-    if(!categories.has(r?.category)||!validText(r.file)||!id(r.line)||!validText(r.target)||
+    if(!record(r)||!validText(r.category)||!categories.has(r.category)||!validText(r.file)||!id(r.line)||!validText(r.target)||
       !(r.at===null||id(r.at))||!(r.name===null||validText(r.name))||
       !validText(r.reason)||!r.reason.trim()||!(r.matches===0||id(r.matches))||r.review!==(r.matches===0))return;
     const selector=r.category+(r.at?" L"+r.at:"")+(r.name?"="+safe(r.name,60):"");
@@ -41,8 +66,8 @@ function render(raw){
 }
 
 // PR 番号はイベントから取得する。信頼済みのワークフロー ID がなければサマリーだけに出す。
-export async function publishIgnores(raw,{github,context,core,sourceWorkflowId}){
-  let report;
+export async function publishIgnores(raw:unknown,{github,context,core,sourceWorkflowId}:Adapter){
+  let report:ReturnType<typeof render>;
   try{report=render(raw);}catch{ /* 入力エラーで既存コメントを解決済みにしない。 */ }
   const fallback=async()=>{
     const summary=report?.body??"unused-check のレポートを検証できません。";

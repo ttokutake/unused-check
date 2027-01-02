@@ -6,9 +6,17 @@ prototype/src/project.rs # Rust のモジュール接続は cargo-shear で検�
 prototype/src/finite.rs # Rust のモジュール接続は cargo-shear で検査
 prototype/src/modules.rs # Rust のモジュール接続は cargo-shear で検査
 prototype/src/project/workspace.rs # Rust のモジュール接続は cargo-shear で検査
-binaries=rustc prototype/test.mjs # CI の Rust ツールチェーンからホスト CPU を確認する外部コマンド
-binaries=unused-check prototype/test.mjs # 一時プロジェクトの node_modules/.bin から梱包済み CLI を起動する導入試験
-binaries=tar prototype/verify-archives.mjs # Ubuntu 標準の tar で各 npm アーカイブの内容を照合する
-binaries=tar prototype/archive.mjs # Ubuntu 標準の tar で梱包内容を読み取る
-binaries=gh scripts/publish.mjs # GitHub ホストの gh で同一リポジトリの API を読み取る
-binaries=unzip scripts/publish.mjs # Ubuntu 標準の unzip で検証済み ZIP の固定名だけを読み取る
+binaries=rustc prototype/test.ts # CI の Rust ツールチェーンからホスト CPU を確認する外部コマンド
+binaries=unused-check prototype/test.ts # 一時プロジェクトの node_modules/.bin から梱包済み CLI を起動する導入試験
+binaries=tar prototype/verify-archives.ts # Ubuntu 標準の tar で各 npm アーカイブの内容を照合する
+binaries=tar prototype/archive.ts # Ubuntu 標準の tar で梱包内容を読み取る
+binaries=gh scripts/publish.ts # GitHub ホストの gh で同一リポジトリの API を読み取る
+binaries=unzip scripts/publish.ts # Ubuntu 標準の unzip で検証済み ZIP の固定名だけを読み取る
+binaries=curl scripts/check-shear.ts # Ubuntu ランナーで固定版の cargo-shear を取得し SHA-256 を検証
+binaries=tar scripts/check-shear.ts # Ubuntu 標準の tar で検証済みの実行ファイルのみを展開
+binaries=cargo prototype/linux.ts # Rust ツールチェーンで依存を固定し Linux 版をビルド
+binaries=rustup prototype/linux.ts # Rust の musl ターゲットを未導入のランナーに追加
+binaries=docker prototype/linux.ts # Linux ランナーで隔離した Debian と Alpine を実行
+binaries=tar prototype/linux.ts # Linux ホストからコンテナへ検査用ファイルのみを渡す
+binaries=tar prototype/linux-fixture.ts # Debian の tar で検査対象の npm アーカイブを展開
+binaries=getconf prototype/linux-fixture.ts # Debian 内で glibc のバージョンを照合

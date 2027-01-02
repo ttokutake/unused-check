@@ -2,16 +2,16 @@ import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {readFileSync} from "node:fs";
 import {join} from "node:path";
-import {cli,targets,version,repository} from "./distribution.mjs";
+import {cli,targets,version,repository} from "./distribution.ts";
 
 // CI と公開直前で同じ規則を使う。アーカイブ内のコードは起動しない。
-export function inspect(dir,id){
+export function inspect(dir:string,id:string){
   const file=join(dir,id+".tgz");
   const list=execFileSync("tar",["-tzf",file],{encoding:"utf8"}).trim().split("\n");
   const extra=id==="cli"?["README.md","launcher.cjs"]:["THIRD_PARTY_NOTICES",id.startsWith("win32")?"probe.exe":"probe"];
   assert.deepEqual(list.sort(),["LICENSE","package.json",...extra].map(n=>"package/"+n).sort());
-  const get=name=>execFileSync("tar",["-xOf",file,"package/"+name],{maxBuffer:16*1024*1024});
-  const pkg=JSON.parse(get("package.json"));
+  const get=(name:string)=>execFileSync("tar",["-xOf",file,"package/"+name],{maxBuffer:16*1024*1024});
+  const pkg=JSON.parse(get("package.json").toString());
   assert.equal(pkg.name,id==="cli"?cli:cli+"-"+id);
   assert.equal(pkg.version,version);
   assert.equal(pkg.repository.url,repository);

@@ -37,20 +37,16 @@ jobs:
           fail-on-scopes: runtime, development, unknown
           license-check: false
           show-openssf-scorecard: false
-      - name: 公開判定のオフライン試験
-        run: node --test test/publish.test.mjs
+      - name: 公開判定と CI ツールのオフライン試験
+        run: |
+          node --test test/publish.test.ts
+          node --test test/ci.test.ts
       - name: Check Rust formatting
         run: cargo fmt --manifest-path prototype/Cargo.toml --check
       - name: Check Rust dependencies and module links
-        working-directory: prototype
-        run: |
-          archive=cargo-shear-x86_64-unknown-linux-gnu.tar.gz
-          curl --fail --silent --show-error --location --retry 3 "https://github.com/Boshen/cargo-shear/releases/download/v1.14.1/$archive" -o "$RUNNER_TEMP/$archive"
-          echo "282df08ba38e7fb2156d4e40bfd70bb9269c9c0563431d7865594ffcd422bb91  $RUNNER_TEMP/$archive" | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" cargo-shear
-          "$RUNNER_TEMP/cargo-shear" --locked --deny-warnings
-      - name: Check tracked files and ignore rules
-        run: pnpm --silent check --strict-assets
+        run: node scripts/check-shear.ts
+      - name: 開発用 TypeScript の型検査
+        run: pnpm typecheck
   test:
     env:
       UNUSED_CHECK_RELEASE: "1"
@@ -74,22 +70,20 @@ jobs:
           cache: pnpm
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      - name: Analyzer tests
-        run: pnpm test
       - name: 配布用ツールチェーンを固定
         run: rustup toolchain install 1.101.0 --profile minimal --component clippy
       - name: Debian 12 で Linux glibc 版をビルド
         if: runner.os == 'Linux'
-        run: bash prototype/build-gnu.sh
+        run: node prototype/linux.ts build-gnu
       - name: Build isolated Rust probe (release)
         if: runner.os != 'Linux'
         run: cargo build --release --locked --manifest-path prototype/Cargo.toml
+      - name: Rust 版の参照グラフ試験
+        run: pnpm test
       - name: Check the repository with the native analyzer
         if: matrix.os == 'ubuntu-24.04'
-        run: prototype/target/release/unused-check-probe --project --ci --format=markdown
-      - name: Compare reference fixtures with Knip and the native probe
-        env:
-          UNUSED_CHECK_NATIVE_PARITY: "1"
+        run: pnpm --silent check --format=markdown
+      - name: Knip と Rust 版の比較
         run: pnpm test:parity
       - name: Check Rust diagnostics
         run: cargo clippy --release --locked --all-targets --manifest-path prototype/Cargo.toml -- -D warnings
@@ -98,8 +92,8 @@ jobs:
           ARCHIVE_OUT: ${{ runner.temp }}/archives
           NATIVE_NOTICES: ${{ runner.temp }}/THIRD_PARTY_NOTICES
         run: |
-          node prototype/notices.mjs "${{ runner.temp }}/THIRD_PARTY_NOTICES"
-          node --test prototype/test.mjs
+          node prototype/notices.ts "${{ runner.temp }}/THIRD_PARTY_NOTICES"
+          node --test prototype/test.ts
       - name: macOS の対象とリンク先を確認
         if: runner.os == 'macOS'
         run: |
@@ -107,21 +101,14 @@ jobs:
           xcrun vtool -show-build prototype/target/release/unused-check-probe
       - name: Windows の依存 DLL を確認
         if: runner.os == 'Windows'
-        run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          $tool = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Host*\*\dumpbin.exe" | Sort-Object FullName | Select-Object -Last 1
-          & $tool.FullName /DEPENDENTS prototype/target/release/unused-check-probe.exe
+        run: node scripts/check-dll.ts
       - name: Linux の互換性と Alpine の導入試験
         env:
           ARCHIVE_OUT: ${{ runner.temp }}/archives
         if: runner.os == 'Linux'
         run: |
-          bash prototype/test-gnu.sh
-          target="$(uname -m)-unknown-linux-musl"
-          rustup target add "$target"
-          export PATH="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin:$PATH"
-          RUSTFLAGS="-C linker=rust-lld" cargo build --release --locked --manifest-path prototype/Cargo.toml --target "$target"
-          bash prototype/test-musl.sh "prototype/target/$target/release/unused-check-probe"
+          node prototype/linux.ts test-gnu
+          node prototype/linux.ts test-musl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packed-${{ matrix.os }}
@@ -145,10 +132,7 @@ jobs:
           merge-multiple: true
           path: archives
       - name: 全対象の内容と任意依存の選択を検証
-        run: |
-          node prototype/verify-archives.mjs archives
-          cd archives
-          sha256sum *.tgz | tee SHA256SUMS
+        run: node prototype/verify-archives.ts archives
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-candidate-${{ github.sha }}

@@ -5,7 +5,7 @@
 
 以下は開発用の入口指定モードです。入口をリポジトリ相対パスで指定し、`src/` 以下で Git が追跡する JS、JSX、TS、TSX、MJS、CJS、MTS、CTS を読み取ります。相対パスによる静的な ESM import（型を含む）と再公開を、完全一致、拡張子の補完、ディレクトリの index の順に解決します。ファイル間の参照と到達できないソースのパスを重複なく整列して返します。到達できないファイルがなければ終了コード 0、候補があれば 1、入力または構文解析のエラーは 2 です。信頼できる作業ツリーで、大文字・小文字が正しく、ファイル名が通常の UTF-8 で、リンクがないことを前提とします。
 
-全体解析の基準は既存の JS CLI です。この実験の比較用には TypeScript パーサーを使う小さな `reference.mjs` を用意しました。双方とも到達したファイルを1回ずつ解析します。Rust 側は Oxc のモジュール情報を読み、追跡パスをメモリ上に索引化して Oxc Resolver で解決します。共通の解決規則で対象を追跡パスに限定します。参照先の欠落、パッケージ、動的 import、CommonJS 呼び出し、TypeScript の別名、Vite の変換は範囲外です。この入口指定モードでは双方ともテスト・HTML・Worker の入口を自動検出せず、除外の解釈や Knip の他分類の報告もしません。結果だけでファイルを削除しないでください。
+プロジェクト解析は Rust に一本化しています。この実験の比較用には TypeScript パーサーを使う小さな `reference.ts` を用意しました。双方とも到達したファイルを1回ずつ解析します。Rust 側は Oxc のモジュール情報を読み、追跡パスをメモリ上に索引化して Oxc Resolver で解決します。共通の解決規則で対象を追跡パスに限定します。参照先の欠落、パッケージ、動的 import、CommonJS 呼び出し、TypeScript の別名、Vite の変換は範囲外です。この入口指定モードでは双方ともテスト・HTML・Worker の入口を自動検出せず、除外の解釈や Knip の他分類の報告もしません。結果だけでファイルを削除しないでください。
 
 <a id="reproduce"></a>
 ## 再現方法
@@ -13,12 +13,12 @@
 JS の依存をインストール後、プロジェクトのルートで以下を実行します。
 
 ```sh
-cargo build --locked --manifest-path prototype/Cargo.toml
-node --test prototype/test.mjs
 cargo build --release --locked --manifest-path prototype/Cargo.toml
+node --test prototype/test.ts
+
 repo=$PWD
 # src/main.ts を追跡する隔離した Git 作業ツリーのルートに移動してから実行
-node "$repo/prototype/reference.mjs" src/main.ts
+node "$repo/prototype/reference.ts" src/main.ts
 "$repo/prototype/target/release/unused-check-probe" src/main.ts
 ```
 
@@ -29,7 +29,7 @@ node "$repo/prototype/reference.mjs" src/main.ts
 
 Linux x64 で計測用に複製した JS CLI の全体解析を7件の隔離した作業ツリーで測りました。JSON 整形までの中央値は 2,110 ms、Node の起動とモジュール読み込みは 448 ms でした。工程ごとの中央値はアセットグラフ 514 ms、import 130 ms、export 231 ms、依存検査 15 ms、メンバーの意味解析 746 ms です。中央値は個別に求めています。明示的な TypeScript 呼び出しの内訳はソース生成 429 ms（125回、ファイル名文字列62種類）、プログラム生成 178 ms、解決 45 ms でした。計測対象の同期ファイル読み込みとメタデータ取得は計 40 ms でした。これらは工程の計測と重複し、コンパイラ内部の呼び出しは含みません。絶対パスと相対パスが同一ファイルを表す場合もあります。
 
-次の JS 比較実装では、安全な範囲で解析済みの不変ソースを再利用し、参照元とコンパイラ設定ごとに解決結果をキャッシュします。互換性のないプログラム間で束縛済みの可変ノードを共有しないようにします。TypeScript の型レベルの挙動は別途照合が必要です。
+当時の JS 比較実装の改善案では、安全な範囲で解析済みの不変ソースを再利用し、参照元とコンパイラ設定ごとに解決結果をキャッシュします。互換性のないプログラム間で束縛済みの可変ノードを共有しないようにします。TypeScript の型レベルの挙動は別途照合が必要です。
 
 <a id="measurement"></a>
 ## 計測
@@ -72,7 +72,7 @@ Git 追跡パスはすべて候補に含めます。ルートのメタデータ�
 <a id="comparison-with-the-full-js-cli"></a>
 ### JS CLI 全体との比較
 
-同じ7件の固定状態をオフラインで比較しました。ツール側の `node src/cli.mjs --strict-assets`（CLI を絶対パスで指定し、アプリ側を作業ディレクトリに設定）、ネイティブの `--project`、ローカルで梱包したランチャーを使いました。使い捨てコピーごとに、変更前、孤立した src/unused-check-probe.ts を新規追跡した後、実際の入口からそのファイルを import した後を検査しました。未使用の期待値は空、追加したファイルのみ、空で、終了コードは 0、1、0 です。さらに独立した Markdown ガイド、アイコン、JSON、バイナリを追跡し、次に README からガイドへ、ガイドから他の3件へリンクしました。期待する終了コードは 1、0 です。到達・未使用のパス集合と、重複を含む警告を比較します。個別の辺の説明には差があります。
+以下は旧 JS CLI 廃止前の記録です。同じ7件の固定状態をオフラインで比較しました。ツール側の 旧 JS CLI（CLI を絶対パスで指定し、アプリ側を作業ディレクトリに設定）、ネイティブの `--project`、ローカルで梱包したランチャーを使いました。使い捨てコピーごとに、変更前、孤立した src/unused-check-probe.ts を新規追跡した後、実際の入口からそのファイルを import した後を検査しました。未使用の期待値は空、追加したファイルのみ、空で、終了コードは 0、1、0 です。さらに独立した Markdown ガイド、アイコン、JSON、バイナリを追跡し、次に README からガイドへ、ガイドから他の3件へリンクしました。期待する終了コードは 1、0 です。到達・未使用のパス集合と、重複を含む警告を比較します。個別の辺の説明には差があります。
 
 | 入力 | 単一入口での追加候補 | JS の警告 | プロジェクトモードの警告 |
 | --- | ---: | ---: | ---: |
@@ -101,7 +101,7 @@ Git 追跡パスはすべて候補に含めます。ルートのメタデータ�
 <a id="knip-fixture-scope"></a>
 ## Knip 比較テストの範囲
 
-CI は `cargo build --release` でビルドし、`UNUSED_CHECK_RELEASE=1` と `UNUSED_CHECK_NATIVE_PARITY=1` を設定します。この環境で `pnpm test:parity` を実行すると、ネイティブの JSON を JS と Knip の期待値と比較できます。18分類すべてに代表例の検証があります。テスト例の網羅状況であり、機能全体の完成を示すものではありません。
+`pnpm test:parity` はビルド済みの Rust CLI と Knip を直接実行し、両者を共通の期待値と照合します。さらにファイル限定検査とプロジェクト検査の未使用パスも比較します。18分類の代表例が対象であり、すべての構文や設定での互換性を保証するものではありません。
 
 | テスト例 | 分類 | ネイティブ版の根拠と制約 |
 | --- | --- | --- |
@@ -119,7 +119,7 @@ CI は `cargo build --release` でビルドし、`UNUSED_CHECK_RELEASE=1` と `U
 
 [サブパスパターン](https://nodejs.org/api/packages.html#subpath-patterns)では、例えば `"#lib/*": "./src/*.js"` に対する `import "#lib/ui/button"` は `src/ui/button.js` だけを参照します。完全一致（`null` の遮断を含む）、`*` より前が長いキー、後ろが長いキーの順で優先し、選ばれたキーだけを使用済みにします。除外の `subpaths=#lib/* package.json # 外部ビルド用` はそのキー名にのみ一致します。
 
-JS と Rust の比較範囲は `import`、`require`、型専用の `types` と `default` です。宣言順を尊重し、型専用では `import` も有効です。Rust は追加の `--condition` にも対応します。未使用キーの検査は全分岐がローカルパスであるマップ（最大16段）に限定し、配列、外部転送、`null`、キーに複数の `*` を含むものは推定しません。これは未使用キーの判定範囲で、Oxc が解決できる構文の範囲とは異なります。複数の要求種別を同じファイルの同じキーに混在させる場合は要確認です。
+旧 JS と Rust を比較した範囲は `import`、`require`、型専用の `types` と `default` です。宣言順を尊重し、型専用では `import` も有効です。Rust は追加の `--condition` にも対応します。未使用キーの検査は全分岐がローカルパスであるマップ（最大16段）に限定し、配列、外部転送、`null`、キーに複数の `*` を含むものは推定しません。これは未使用キーの判定範囲で、Oxc が解決できる構文の範囲とは異なります。複数の要求種別を同じファイルの同じキーに混在させる場合は要確認です。
 
 プロジェクトモードはパーサーのモジュール情報と束縛を再利用します。ファイル別に小さくまとめた情報を保持し、名前付きとスターによる再公開を通じて利用状況を伝えます。`modules.issues` には空でないグループが入ります。export の位置は0始まりの UTF-8 バイト位置です。`modules.cycles` は整列した強連結成分です。未対応と判別したカタログ構文では `catalogs` は null です。`staticImports.withoutStaticImport` は単純な import 比較で、`staticImports.unusedDependencyCandidates` はスクリプト、型提供元、パッケージ解決の `evidence` も考慮します。通常モードではこれらの追加診断は参考情報で、終了コードに影響しません。静的参照がないだけでは削除の根拠になりません。
 
@@ -170,7 +170,7 @@ Linux リリース版の比較では40メンバーとルートに同じ依存と
 <a id="equal-scope-react-measurement"></a>
 ### React 版で解析範囲をそろえた計測
 
-7件それぞれで index.html の追跡対象 TSX を `prototype/reference.mjs` とリリース版の入口指定モードに渡し、JSON グラフ全体と終了コードを比較してから集計しました。双方とも参照辺134本、単一入口グラフ外25パスで、すべて終了状態が一致しました。25パスは他の入口があり得るためプロジェクト全体の検出には数えません。
+7件それぞれで index.html の追跡対象 TSX を `prototype/reference.ts` とリリース版の入口指定モードに渡し、JSON グラフ全体と終了コードを比較してから集計しました。双方とも参照辺134本、単一入口グラフ外25パスで、すべて終了状態が一致しました。25パスは他の入口があり得るためプロジェクト全体の検出には数えません。
 
 Linux x64 の初回の逐次実行では TypeScript 比較用が 4168.3 ms、Rust が 61.1 ms でした。その後、順序を変えて5回実行した合計時間の中央値は 4348.2 ms と 49.5 ms、プロセスごとの最大 RSS は 115.4 MiB と 4.5 MiB でした。毎回新しいプロセスで起動と Git を含め、ファイルシステムのキャッシュは消去していません。比較対象は src 以下の静的な相対 import と再公開だけで、プロジェクトモード、プラグイン、全診断は含みません。
 
@@ -293,7 +293,7 @@ JSON 形式は `schemaVersion` 2。未除外の件数は `errors`、各検出は
 
 ### GitHub への任意の報告
 
-[アダプター](actions.mjs)の `publishIgnores(raw, { context, github, core, sourceWorkflowId })` は、同じリポジトリ内の PR に対して専用のボットコメント1件を作成・更新する。除外の対象、理由、適用件数、見直し候補を最大40件示す。最後の除外がなくなれば既存コメントを更新する。内容が同じなら再投稿しない。fork、権限不足、古い SHA、不正なデータ、送信元 ID の未指定時などはジョブ概要または注釈に退避する。投稿用ワークフローや権限は追加していない。
+[アダプター](actions.ts)の `publishIgnores(raw, { context, github, core, sourceWorkflowId })` は、同じリポジトリ内の PR に対して専用のボットコメント1件を作成・更新する。除外の対象、理由、適用件数、見直し候補を最大40件示す。最後の除外がなくなれば既存コメントを更新する。内容が同じなら再投稿しない。fork、権限不足、古い SHA、不正なデータ、送信元 ID の未指定時などはジョブ概要または注釈に退避する。投稿用ワークフローや権限は追加していない。
 
 [GitHub の安全対策](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)に従う。解析は読み取り専用とし、Secrets や永続化した認証情報を渡さない。書き込みは既定ブランチの独立した `workflow_run` ジョブで行う。レビュー済みの固定コードとコミット SHA で固定した Actions だけを使い、PR ごとに直列化する。投稿には `pull-requests: write`、成果物を取得する場合だけ `actions: read` を使う。書き込み側で PR コードを取得・実行しない。`pull_request_target` で PR コードを実行しない。
 
@@ -307,24 +307,31 @@ JSON 形式は `schemaVersion` 2。未除外の件数は `errors`、各検出は
 <a id="local-npm-rehearsal-and-next-steps"></a>
 ## npm のローカル配布試験と今後の作業
 
-配布候補は `@ttokutake/unused-check` と、同じ名前に `-<対象>` を付けた7件です。[配布版と対象](distribution.mjs) は全パッケージで共通です。ランチャーの `optionalDependencies` は同一版に固定し、OS・CPU・Linux の libc に応じて1件だけ選択します。コマンド名は `unused-check` です。ルートの非公開 JS パッケージとは別です。
+配布候補は `@ttokutake/unused-check` と、同じ名前に `-<対象>` を付けた7件です。[配布版と対象](distribution.ts) は全パッケージで共通です。ランチャーの `optionalDependencies` は同一版に固定し、OS・CPU・Linux の libc に応じて1件だけ選択します。コマンド名は `unused-check` です。ルートの非公開 JS パッケージとは別です。
 
 ### npm リリース候補の判定表
 
 | 対象 | 実行検査 | 互換性の確認範囲 |
 |---|---|---|
-| linux-x64-gnu / linux-arm64-gnu | Ubuntu、同じ CPU の Debian 12 コンテナ | [Debian 12 でビルド](build-gnu.sh) し glibc 2.36 で起動。要求シンボルの WEAK は必須版と区別 |
+| linux-x64-gnu / linux-arm64-gnu | Ubuntu、同じ CPU の Debian 12 コンテナ | [Debian 12 でビルド](linux.ts) し glibc 2.36 で起動。要求シンボルの WEAK は必須版と区別 |
 | linux-x64-musl / linux-arm64-musl | 同じ CPU の Alpine コンテナ | 固定した Node イメージの範囲。glibc の代替として強制選択しない |
 | darwin-arm64 | macOS ランナー | vtool と otool で最低 OS とリンク先を記録 |
 | win32-x64 / win32-arm64 | Windows ランナー | dumpbin で DLL と CRT を確認。システム DLL は同梱しない |
 
-Intel Mac は非対応です。Apple Silicon では ARM64 版 Node.js を使ってください。Git と Node.js が必要です。上記より古い環境や各 OS の全バージョンでの動作は保証しません。CI のホストでは [梱包処理](stage.mjs) の出力を npm pack し、[オフライン試験](install-fixture.mjs) で実バイナリと他6対象の模擬メタデータを使います。Linux musl では [Alpine で同じ試験](test-musl.sh) を行います。導入スクリプトは実行しません。
+Intel Mac は非対応です。Apple Silicon では ARM64 版 Node.js を使ってください。Git と Node.js が必要です。上記より古い環境や各 OS の全バージョンでの動作は保証しません。CI のホストでは [梱包処理](stage.ts) の出力を npm pack し、[オフライン試験](install-fixture.ts) で実バイナリと他6対象の模擬メタデータを使います。Linux musl では [Alpine で同じ試験](linux-fixture.ts) を行います。導入スクリプトは実行しません。
 
-[告知生成](notices.mjs) は Cargo.lock の対象別依存（ビルド用を含む）を macOS 117件、Linux 120件、Windows 132件として照合します。MIT、Apache-2.0、Unicode、Zlib 等の本文と NOTICE を収録し、self_cell は Apache-2.0 を選びます。本文がない16件は .cargo_vcs_info.json のコミットを照合し、[Oxc](https://github.com/oxc-project/oxc/blob/244b7e9c5284e92882db919706cb9ab7bbe4c2ba/LICENSE)、[resolver](https://github.com/oxc-project/oxc-resolver/blob/7869b9f8d74e505ad432a066694feb05866bc9de/LICENSE)、[組み込みモジュール](https://github.com/oxc-project/nodejs-built-in-modules/blob/9117efa38fe088325e8a1036a8ddea7f3546c1ac/LICENSE) の許諾文で補います。実際の Rust ツールチェーンの COPYRIGHT-library.html と許諾文、静的リンクする [musl の COPYRIGHT](https://github.com/ifduyue/musl/blob/0784374d561435f7c787a555aeab8ede699ed298/COPYRIGHT) も含めます。ビルド条件の変更時は対象件数、上流の改変と告知義務を再確認します。
+配布・比較用の TS は [開発用 Node.js](../.node-version) の[標準の型除去](https://nodejs.org/api/typescript.html)で実行します。ESM の相対 import は拡張子を付け、型だけの import には `type` を使います。実行時に型検査は行われないため、`pnpm install --frozen-lockfile` の後に `pnpm typecheck` で [対象ファイル](../tsconfig.json) を検査します。結合テストも同じ型検査の対象です。
+
+- [ランチャーのソース](launcher.cts) は CommonJS としても実行できる構文に限定します。梱包時にそのまま `launcher.cjs` としてコピーし、構文と内容の一致を検査します。`node_modules` 内での型除去や利用側の TypeScript に依存しません。
+- [コンテナ内の導入試験](linux-fixture.ts) は最低対応版の Node.js でも動くように、CI ホストの既存の TypeScript で一時的な JS に変換します。生成した試験コードは配布しません。
+
+Linux の配布試験はリポジトリ直下で [CI](../.github/workflows/ci.yml) と同じ順に実行します。`node prototype/linux.ts build-gnu` で Debian 用にビルドし、告知生成と `node --test prototype/test.ts` で梱包します。同じ `ARCHIVE_OUT` を指定して `node prototype/linux.ts test-gnu` で起動を確認し、`node prototype/linux.ts test-musl` で Alpine 用のビルドから導入・診断までを検証します。コンテナには必要なファイルだけを渡し、ネットワークを無効にします。Rust 単体の `cargo build` に Node.js は不要です。
+
+[告知生成](notices.ts) は Cargo.lock の対象別依存（ビルド用を含む）を macOS 117件、Linux 120件、Windows 132件として照合します。MIT、Apache-2.0、Unicode、Zlib 等の本文と NOTICE を収録し、self_cell は Apache-2.0 を選びます。本文がない16件は .cargo_vcs_info.json のコミットを照合し、[Oxc](https://github.com/oxc-project/oxc/blob/244b7e9c5284e92882db919706cb9ab7bbe4c2ba/LICENSE)、[resolver](https://github.com/oxc-project/oxc-resolver/blob/7869b9f8d74e505ad432a066694feb05866bc9de/LICENSE)、[組み込みモジュール](https://github.com/oxc-project/nodejs-built-in-modules/blob/9117efa38fe088325e8a1036a8ddea7f3546c1ac/LICENSE) の許諾文で補います。実際の Rust ツールチェーンの COPYRIGHT-library.html と許諾文、静的リンクする [musl の COPYRIGHT](https://github.com/ifduyue/musl/blob/0784374d561435f7c787a555aeab8ede699ed298/COPYRIGHT) も含めます。ビルド条件の変更時は対象件数、上流の改変と告知義務を再確認します。
 
 ### 成果物を確認する
 
-1. [CI](../.github/workflows/ci.yml) の各ホストで検査したアーカイブを archives ジョブで集約します。ランチャーは Linux x64 glibc の1件を採用します。[統合試験](verify-archives.mjs) は実アーカイブ8個から npm の対象指定で7通りの選択を照合します。同じ実アーカイブで pnpm の check:files も確認します。このジョブで起動するのは Linux x64 glibc だけです。
+1. [CI](../.github/workflows/ci.yml) の各ホストで検査したアーカイブを archives ジョブで集約します。ランチャーは Linux x64 glibc の1件を採用します。[統合試験](verify-archives.ts) は実アーカイブ8個から npm の対象指定で7通りの選択を照合します。同じ実アーカイブで pnpm の check:files も確認します。このジョブで起動するのは Linux x64 glibc だけです。
 2. 公開候補には、承認・マージ後の main で全検査が成功した実行だけを使います。PR の成果物は検証用です。空ディレクトリで `gh run download RUN_ID -n npm-candidate-COMMIT_SHA` を実行し、`sha256sum -c SHA256SUMS` と実行ログを照合します。保持期間は14日間です。
 3. 各アーカイブに MIT LICENSE と package.json、CLI には launcher.cjs と README.md、ネイティブには probe（Windows は probe.exe）と THIRD_PARTY_NOTICES が入ります。バイナリと告知、リンク先、配布権限、名前・版の空きを最終確認します。
 4. 初回版は PC で公開済みです。次回からは [本人承認と Trusted Publishing の手順](../PUBLISH.md) に沿って、同じ成果物を再梱包せずに使います。通常の CI は公開しません。
