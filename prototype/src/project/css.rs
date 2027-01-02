@@ -1,6 +1,7 @@
 // HTML 入口の到達グラフから定義の候補を抽出する。ファイルの到達判定は変えない。
 mod keys;
 mod motion;
+mod tokens;
 use super::*;
 use oxc_ast::ast::{AssignmentTarget, ObjectPropertyKind};
 use oxc_semantic::Semantic;
@@ -10,6 +11,7 @@ use std::sync::LazyLock;
 type Name = (&'static str, String);
 #[derive(Default)]
 pub(super) struct Facts {
+    tokens: tokens::Tokens,
     keys: BTreeMap<String, (Vec<String>, usize)>,
     pending: Vec<keys::Pending>,
     definitions: BTreeSet<(Name, usize)>,
@@ -255,6 +257,7 @@ impl Facts {
     }
     // 実行時に DOM や規則を組み立てる場合は、対応し得る定義だけを保留する。
     pub(super) fn generated(&mut self, n: usize) {
+        self.tokens.unknown.insert(n);
         for kind in ["class", "id", "property", "keyframes"] {
             self.unknown.insert((kind, n));
         }
@@ -315,6 +318,23 @@ impl Facts {
         sem: &Semantic,
         line: impl Fn() -> usize,
     ) {
+        if let AstKind::JSXOpeningElement(tag) = node {
+            if matches!(&tag.name,oxc_ast::ast::JSXElementName::Identifier(i) if matches!(i.name.as_str(),"style"|"link"|"script"))
+            {
+                self.tokens.unknown.insert(line());
+            }
+            return;
+        }
+        if let AstKind::StaticMemberExpression(m) = node {
+            if m.property.name == "className"
+                && !matches!(sem.nodes().parent_kind(m.node_id.get()),AstKind::AssignmentExpression(a) if a.left.span()==m.span)
+                || m.property.name == "classList"
+                    && !matches!(sem.nodes().parent_kind(m.node_id.get()),AstKind::StaticMemberExpression(p) if matches!(p.property.name.as_str(),"add"|"contains"|"remove"|"toggle"|"replace"))
+            {
+                self.tokens.unknown.insert(line());
+            }
+            return;
+        }
         self.js_style(node, &line);
         match node {
             AstKind::AssignmentExpression(a)
@@ -363,6 +383,30 @@ impl Facts {
                     _ => return,
                 };
                 let n = line();
+                // コンポーネントやカスタム要素の独自プロパティは対象外。
+                if kind == "class"
+                    && let AstKind::JSXOpeningElement(tag) =
+                        sem.nodes().parent_kind(a.node_id.get())
+                    && matches!(&tag.name,oxc_ast::ast::JSXElementName::Identifier(i) if !i.name.contains('-'))
+                    && let Some(literal) = match &a.value {
+                        Some(JSXAttributeValue::StringLiteral(v)) => Some(v),
+                        Some(JSXAttributeValue::ExpressionContainer(c))
+                            if let JSXExpression::StringLiteral(v) = &c.expression =>
+                        {
+                            Some(v)
+                        }
+                        _ => None,
+                    }
+                    && let Some(text) = literal.value.as_str()
+                    && !literal.span.source_text(s).contains(['&', '\\'])
+                {
+                    self.tokens.assign(
+                        text,
+                        n + s[a.span.start as usize..literal.span.start as usize]
+                            .matches('\n')
+                            .count(),
+                    );
+                }
                 match &a.value {
                     Some(JSXAttributeValue::StringLiteral(v)) => {
                         self.reference(kind, v.value.as_str().unwrap_or("\0"), n, "JSX")
@@ -393,6 +437,7 @@ impl Facts {
             }
             AstKind::CallExpression(c) if let Expression::StaticMemberExpression(m) = &c.callee => {
                 let method = m.property.name.as_str();
+                self.tokens.call(c, method, sem, &line);
                 match method {
                     "write" | "writeln" if matches!(&m.object,Expression::Identifier(id) if id.name=="document") =>
                     {
@@ -506,6 +551,9 @@ impl Facts {
             }
         });
         let line = lines(s, start);
+        if clean.contains("@tailwind") || clean.contains("@unocss") {
+            self.tokens.unknown.insert(start);
+        }
         let mut pos = 0;
         for (end, delimiter) in clean.match_indices(['{', '}', ';']) {
             let segment = &clean[pos..end];
@@ -514,6 +562,12 @@ impl Facts {
                 if let Some(m) = KEY.captures(&motion[pos..end]) {
                     self.definitions
                         .insert((("keyframes", m[1].into()), at(m.get(1).unwrap().start())));
+                }
+                if !segment.trim_start().starts_with('@') {
+                    self.tokens.selector(
+                        &motion[pos..end],
+                        at(segment.len() - segment.trim_start().len()),
+                    );
                 }
                 if !segment.trim_start().starts_with('@') && !segment.contains('\\') {
                     for m in SEL.captures_iter(segment) {
@@ -545,6 +599,9 @@ impl Facts {
         }
     }
 
+    pub(super) fn external_style(&mut self, n: usize) {
+        self.tokens.unknown.insert(n);
+    }
     pub(super) fn html(&mut self, s: &str) {
         static TAG: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r#"(?is)<!--.*?-->|<template\b[^>]*>.*?</template\s*>|<textarea\b[^>]*>.*?</textarea\s*>|<(script|style)\b((?:[^"'>]|"[^"]*"|'[^']*')*)>(.*?)</(?:script|style)\s*>|<([a-z][\w:-]*)((?:[^"'>]|"[^"]*"|'[^']*')*)>"#).unwrap()
@@ -569,7 +626,12 @@ impl Facts {
                 let v = value.as_str();
                 let n = line(attrs.start() + value.start());
                 match a[1].to_ascii_lowercase().as_str() {
-                    "class" => self.reference("class", v, n, "HTML"),
+                    "class" => {
+                        if !name.contains('-') && !v.contains(['&', '{', '%']) {
+                            self.tokens.assign(v, n);
+                        }
+                        self.reference("class", v, n, "HTML")
+                    }
                     "id" => {
                         if !ids.insert(v) {
                             targets.remove(v);
@@ -659,7 +721,7 @@ pub(super) fn report(
             continue;
         }
         let Some(f) = facts.get(&file) else {
-            if script(&file) {
+            if script(&file) || file.ends_with(".scss") || file.ends_with(".less") {
                 skipped.insert(file);
             }
             continue;
@@ -759,8 +821,9 @@ pub(super) fn report(
             rows.push(row);
         }
     }
+    let tokens = tokens::check(g, facts, used, &seen, &skipped, &mut deferred, findings);
     if verbose {
-        report["css"] = json!({"definitions":rows,"incomplete":skipped});
+        report["css"] = json!({"definitions":rows,"incomplete":skipped,"classTokens":tokens});
     }
     if !deferred.is_empty() {
         report["cssDeferred"] = json!(deferred);

@@ -120,6 +120,7 @@ pub(in crate::project) fn parse(spec: &str, why: &str, line: usize) -> Result<Op
                 | "binaries"
                 | "local"
                 | "localImport"
+                | "cssClassToken"
                 | "cssClass"
                 | "cssId"
                 | "cssProperty"

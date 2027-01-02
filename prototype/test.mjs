@@ -3042,3 +3042,87 @@ test("外部コマンドの除外は呼び出し元と実行名に限定し、�
   put("app.mjs",'import "./second.mjs"');
   assert.equal(check(1,"--ci").ignores[0].review,true);
 });
+
+test("画面にだけ残る固定クラスを、CSS・DOM・テストの利用と区別する",t=>{
+  const files={
+    "package.json":JSON.stringify({private:true,scripts:{test:"vitest run tests"},devDependencies:{vitest:"1"}}),
+    "index.html":'<link rel="stylesheet" href="main.css"><script type="module" src="view.tsx"></script>\n<div class="center styled attr"></div>',
+    "main.css":'@import "./colors.css"; [class~="attr"]{color:red} /* .center{} */',
+    "colors.css":".styled{color:blue}",
+    "view.tsx":[
+      'const view=<main className="season-section no-stats">',
+      '<small className="shared"/>',
+      '<div className={"chapters"}/>',
+      '<button className="play watch read direct nested list"/>',
+      '<Widget className="component"/><x-panel class="custom"/>',
+      '<i className={active?"open":"closed"}/></main>;',
+      'consume(view,"chapters",item.shared);',
+      'el.classList.add("shared");el.classList.contains("read");',
+      'el.closest(".watch");document.getElementsByClassName("direct");',
+      'el.matches(".nested");el.classList.toggle("list");',
+    ].join("\n"),
+    "tests/player.test.ts":[
+      'page.addStyleTag({content:"html { font-size: 200% }"});',
+      'controls.querySelector(".play");',
+    ].join("\n"),
+  };
+  const {put,check,run,unchanged}=committed(t,files,false);
+  const report=check(1,"--css");
+  const expected=["center","chapters","no-stats","season-section","shared"];
+  assert.deepEqual(report.cssCandidates.map(x=>x.name).sort(),expected);
+  const play=report.css.classTokens.find(x=>x.name==="play");
+  assert.deepEqual(play.sources,[{file:"tests/player.test.ts",line:2}]);
+  const result=check(1,"--ci");
+  assert.equal(result.errors,5);
+  assert.ok(result.findings.every(x=>x.category==="cssClassToken"));
+  assert.deepEqual(result.findings.map(x=>x.detail).sort(),expected);
+  assert.equal(check(0,"--files").errors,0);
+  assert.match(run("--ci","--format=markdown").stdout,/cssClassToken .*index.html L2.*center/);
+  for(const flag of ["--preview","--autofix"]){
+    assert.equal(run(flag).status,2);
+    unchanged();
+  }
+  const rules=result.findings.map(x=>"cssClassToken:"+x.line+"="+x.detail+" "+x.file+" # 外部から操作");
+  put(".unused-check-ignore",rules.join("\n"));
+  assert.equal(check(0).cssIgnores.length,5);
+  assert.ok(check(0,"--ci").ignores.every(x=>x.matches===1));
+  put("main.css",files["main.css"]+"\n.center{}");
+  assert.equal(check(0,"--ci").ignores.filter(x=>x.review).length,1);
+  put(".unused-check-ignore","cssClassToken:1 view.tsx # 名前なし");
+  assert.ok(check(1,"--ci").findings.some(x=>x.category==="ignore"));
+});
+
+test("外部スタイル・生成 CSS・クラスを読み得る動的な式だけでは失敗させない",t=>{
+  for(const [html,js,extra,deps] of [
+    ['<link rel=stylesheet href="https://example.invalid/theme.css">'],
+    ['<style>@import "https://example.invalid/theme.css";</style>'],
+    ['<style>[class^="wi"]{}</style>'],
+    ['<script>document.querySelector(selector)</script>'],
+    ["",'import "./ui.module.css"',{"ui.module.css":".local{}"}],
+    ["",'import "theme/reset.css"',{},{theme:"1"}],
+    ["",'import "tailwindcss"',{},{tailwindcss:"1"}],
+    ["","el.classList.contains(key)"],
+    ["","document.querySelector(\`.\${key}\`)"],
+    ["","page.locator(selector)"],
+    ["","consume(el.className)"],
+    ["","page.addStyleTag({url:theme})"],
+  ]){
+    const {put,check}=project(t);
+    put("package.json",JSON.stringify({private:true,dependencies:deps}));
+    put("index.html",html+'<script type="module" src="view.tsx"></script>');
+    put("view.tsx",'const view=<i className="widget"/>;consume(view);'+(js??""));
+    for(const [file,text] of Object.entries(extra??{}))put(file,text);
+    assert.equal(check(0,"--ci").cssDeferred.some(r=>r.kind==="classToken"&&r.name==="widget"),true,html+js);
+    assert.equal(check(0,"--files").cssDeferred,undefined);
+  }
+});
+
+test("ローカル関数の固定セレクタは別の名前を保留にしない",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"private":true}');
+  put("index.html",'<main class="spare keep other"></main><script type=module src="app.js"></script>');
+  put("app.js",'run(()=>{function select(s){page.locator(s)} select(".keep");const show=k=>page.locator(`.row.${k}`);show("other")});');
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.detail),["spare"]);
+  put("app.js",'run(()=>{function select(s){page.locator(s)} select(".keep");pass(select)});');
+  assert.equal(check(0,"--ci").cssDeferred.length,3);
+});
