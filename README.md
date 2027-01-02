@@ -1,4 +1,22 @@
-# unused-check（試作）
+# unused-check
+
+## npm 版の導入（公開後）
+
+Git で追跡する JS・TS・CSS と Web 資材の未使用候補を静的に調べます。
+Git と Node.js が必要です。任意依存を有効にしてください。導入時にコンパイルやスクリプト実行は不要です。
+
+```sh
+pnpm add -D -E @ttokutake/unused-check@0.1.0
+pnpm exec unused-check --files
+pnpm exec unused-check --project --ci --format=markdown
+```
+
+最初はファイル検査だけを推奨します。通常検査は読み取り専用です。終了コードは成功 0、指摘あり 1、実行不能 2 です。
+詳細は [導入条件・理由付き除外と検査範囲](https://github.com/ttokutake/unused-check/blob/main/prototype/README.md) を参照してください。
+
+[配布対象・互換性・成果物の確認](prototype/README.md#npm-リリース候補の判定表)
+
+## 開発と比較試験
 
 [開発の優先順位と安全条件](ROADMAP.md) に、Biome との分担やテスト専用の参照、CSS 内の定義の扱いをまとめています。
 

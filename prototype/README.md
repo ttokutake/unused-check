@@ -299,40 +299,27 @@ JSON 形式は `schemaVersion` 2。未除外の件数は `errors`、各検出は
 <a id="local-npm-rehearsal-and-next-steps"></a>
 ## npm のローカル配布試験と今後の作業
 
-`stage.mjs` に現在のホスト用のネイティブ実行ファイル、作成済みの空の作業ディレクトリ、確認済みの第三者ライセンス告知ファイルを渡します。任意依存のバージョンを完全一致させた非公開の CLI とプラットフォーム別パッケージのディレクトリを作成します。試験用の CLI パッケージとコマンドは製品と同じ `unused-check`、任意依存は候補名 `@ttokutake/unused-check-<対象>` です。すべて `private: true` のままです。名前の取得やレジストリへの公開は行いません。本文で直接実行する `unused-check-probe` は Cargo のバイナリ名で、インストールした CLI では `unused-check --files` のように呼び出します。利用側に必要な Git と Node があれば、インストールフックやコンパイルは不要です。適合する任意依存がなければ終了コード2で停止し、ダウンロードしません。
-
-[導入試験](install-fixture.mjs) では、空の利用側に CLI だけを直接依存として指定します。CLI の任意依存は変更せず、利用側の `overrides` で取得元を `npm pack` 済みのローカルファイルに固定します。空のキャッシュと `--offline --ignore-scripts --no-audit --no-fund` 相当の設定を使い、ロックファイルに8件の任意依存が残り、実際にはホスト用の1件だけが入ることを検査します。各試験でホスト用は実際の release バイナリ、他の7件は OS・CPU・libc の選択用メタデータを模擬した空パッケージです。レジストリでの名前解決や公開済みパッケージの検証は含みません。
-
-CI では Windows、Linux glibc、macOS の x64 と arm64 で Node と Rust のホストをランナーのアーキテクチャと照合します。Linux の2環境では同じ CPU のネットワークを切った Alpine コンテナでも [musl 版の導入試験](test-musl.sh) を行います。導入後のバイナリを梱包前と比較し、npm のコマンドから未使用ファイルの有無で終了コードが変わることを検査します。試験用の告知は仮のもので配布できません。Linux のランチャーは glibc が見つからなければ musl と仮定します。
-
-ロック済みの Cargo メタデータで、第三者パッケージ138件に MIT、Apache-2.0、Unicode-3.0、Zlib の条件が含まれます。SVG の解析に追加した `roxmltree` は MIT または Apache-2.0 を選べます。デュアルライセンスのクレート1件は Apache-2.0 または GPL-2.0-only を選べます。再配布では Apache を選択します。ローカルのネイティブアーカイブには上流のライセンス本文と告知を含めました。ライセンスファイルがないクレートには、対応するリビジョンの Oxc、リゾルバー、組み込みモジュールの上流 MIT ライセンスを使いました。リリース前に対象別の告知、帰属表示、再配布義務を確認してください。
-
-再配布の確認では `cargo metadata --locked --format-version 1 --filter-platform <target>` の `resolve.nodes` から自分自身を除きます。今回のロックでは CPU ごとに macOS 117件、Linux glibc と musl 各120件、Windows 132件、8対象の和集合は136件です。ビルド用も含む調査範囲で、実行ファイルにリンクされた件数とは異なります。8対象のクレートごとに本文を照合し、配布元に本文のない16件は上流3リポジトリの該当コミットから補いました。今回のロックでは各 OS の x64 と arm64 で告知候補が一致し、Linux の glibc と musl のクレート分も一致しました。対象ごとに実際のビルド環境で標準ライブラリとランタイムの表示を確認してから配布してください。
-
-- `self_cell` は Apache-2.0 を選択し、`unicode-ident` と `unicode-id-start` は選択した許諾に加えて Unicode の表示を残します。MIT の著作権・許諾文、Apache のライセンス本文と該当する NOTICE・変更表示、Zlib の出所や改変に関する条件を確認します。
-- クレートに本文がなければ `.cargo_vcs_info.json` のコミットに対応する上流の本文を照合します。標準ライブラリは Cargo の依存一覧に出ないため、ビルドに使った Rust の `share/doc/rust/COPYRIGHT-library.html` と関連する許諾文も確認します。対象固有のランタイムやリンカー由来の条件は別途確認が必要です。
-- CI はインストール後の CLI とバイナリ両方の `LICENSE`、バイナリ側の `THIRD_PARTY_NOTICES` が元の内容と一致することを検査します。告知の内容自体はリリース前にレビューします。
+配布候補は `@ttokutake/unused-check` と、同じ名前に `-<対象>` を付けた8件です。すべて初回版 `0.1.0` です。ランチャーの `optionalDependencies` は同一版に固定し、OS・CPU・Linux の libc に応じて1件だけ選択します。コマンド名は `unused-check` です。ルートの非公開 JS パッケージとは別です。
 
 ### npm リリース候補の判定表
 
-[CI](../.github/workflows/ci.yml) の導入試験は release 版と試験用告知を使用します。告知案は全対象で Cargo の対象別依存と照合済みですが、標準ライブラリの照合元は Cloud の Linux x64 ホストです。各配布ビルドでの最終確認は未完了です。
+| 対象 | 実行検査 | 互換性の確認範囲 |
+|---|---|---|
+| linux-x64-gnu / linux-arm64-gnu | Ubuntu、同じ CPU の Debian 12 コンテナ | glibc 2.36 を目標に実行。要求シンボルの WEAK は必須版と区別 |
+| linux-x64-musl / linux-arm64-musl | 同じ CPU の Alpine コンテナ | 固定した Node イメージの範囲。glibc の代替として強制選択しない |
+| darwin-x64 / darwin-arm64 | macOS ランナー | vtool と otool で最低 OS とリンク先を記録 |
+| win32-x64 / win32-arm64 | Windows ランナー | dumpbin で DLL と CRT を確認。システム DLL は同梱しない |
 
-| 対象 | オフライン導入・診断 | release 版の確認済み範囲 | 未確認の最低環境・ランタイム | 最終告知 |
-| --- | --- | --- | --- | --- |
-| Linux glibc x64 | CI 成功 | Cloud で梱包、実行、動的依存、告知案と実行ファイルの同一性 | 最低 glibc 環境での起動、libgcc の条件 | 未確認 |
-| Linux glibc arm64 | CI 成功 | ホスト上で梱包・選択・実行 | 最低 glibc、ローダーと libgcc の依存 | 未確認 |
-| Linux musl x64 | Alpine で成功 | 同一 CPU のコンテナで梱包・選択・実行 | 最低 Alpine、musl と静的リンクの範囲 | 未確認 |
-| Linux musl arm64 | Alpine で成功 | 同一 CPU のコンテナで梱包・選択・実行 | 最低 Alpine、musl と静的リンクの範囲 | 未確認 |
-| macOS x64 | CI 成功 | ホスト上で梱包・選択・実行 | 最低 macOS、リンク先と起動 | 未確認 |
-| macOS arm64 | CI 成功 | ホスト上で梱包・選択・実行 | 最低 macOS、リンク先と起動 | 未確認 |
-| Windows x64 | CI 成功 | ホスト上で梱包・選択・実行 | 最低 Windows、依存 DLL と CRT | 未確認 |
-| Windows arm64 | CI 成功 | ホスト上で梱包・選択・実行 | 最低 Windows、依存 DLL と CRT | 未確認 |
+Git と Node.js が必要です。上記より古い環境や各 OS の全バージョンでの動作は保証しません。CI のホストでは [梱包処理](stage.mjs) の出力を npm pack し、[オフライン試験](install-fixture.mjs) で実バイナリと他7対象の模擬メタデータを使います。Linux musl では [Alpine で同じ試験](test-musl.sh) を行います。導入スクリプトは実行しません。
 
-公開の前提は、サポート下限を決め、全対象で同じ配布候補を使って下記の検証を終え、対象別の標準ライブラリ・リンクされたランタイムの告知を確定することです。通常の解析に必要な Git とランチャーの Node も最低環境に含めます。配布名とバージョンの確定後、実際の8アーカイブで任意依存の選択を再確認し、別途公開の承認を得ます。
+[告知生成](notices.mjs) は Cargo.lock の対象別依存（ビルド用を含む）を macOS 117件、Linux 120件、Windows 132件として照合します。MIT、Apache-2.0、Unicode、Zlib 等の本文と NOTICE を収録し、self_cell は Apache-2.0 を選びます。本文がない16件は .cargo_vcs_info.json のコミットを照合し、[Oxc](https://github.com/oxc-project/oxc/blob/244b7e9c5284e92882db919706cb9ab7bbe4c2ba/LICENSE)、[resolver](https://github.com/oxc-project/oxc-resolver/blob/7869b9f8d74e505ad432a066694feb05866bc9de/LICENSE)、[組み込みモジュール](https://github.com/oxc-project/nodejs-built-in-modules/blob/9117efa38fe088325e8a1036a8ddea7f3546c1ac/LICENSE) の許諾文で補います。実際の Rust ツールチェーンの COPYRIGHT-library.html と許諾文、静的リンクする [musl の COPYRIGHT](https://github.com/ifduyue/musl/blob/0784374d561435f7c787a555aeab8ede699ed298/COPYRIGHT) も含めます。ビルド条件の変更時は対象件数、上流の改変と告知義務を再確認します。
 
-配布候補の検証では、各対象で配布予定のバイナリそのものと告知の同一性を梱包前後で照合し、最小サポート環境でも導入・起動・診断を試します。Linux では `readelf -d` の必要ライブラリと `readelf -V` のバージョン要求を記録し、弱い参照（`WEAK`）の最大値だけでサポート下限を決めません。macOS では最低 OS とリンク先、Windows では依存 DLL とランタイムの配布条件も確認します。
+### 成果物を確認する
 
-移植中も JS CLI 全体と18分類の比較テストを残します。次はシェルと YAML の解析範囲を広げ、入れ子のメンバー参照を検証します。GitHub Actions と Cloudflare は独立して切り替えられるようにします。製品実装を決める前に、複数入口のあるアプリの判定一致、動的警告、メモリ、処理全体の時間を再確認します。
+1. [CI](../.github/workflows/ci.yml) の各ホストで検査したアーカイブを archives ジョブで集約します。ランチャーは Linux x64 glibc の1件を採用します。[統合試験](verify-archives.mjs) は実アーカイブ9個から npm の対象指定で8通りの選択を照合します。このジョブで起動するのは Linux x64 glibc だけです。
+2. 公開候補には、承認・マージ後の main で全検査が成功した実行だけを使います。PR の成果物は検証用です。空ディレクトリで `gh run download RUN_ID -n npm-candidate-COMMIT_SHA` を実行し、`sha256sum -c SHA256SUMS` と実行ログを照合します。保持期間は14日間です。
+3. 各アーカイブに MIT LICENSE と package.json、CLI には launcher.cjs と README.md、ネイティブには probe（Windows は probe.exe）と THIRD_PARTY_NOTICES が入ります。バイナリと告知、リンク先、配布権限、名前・版の空きを最終確認します。
+4. 公開は別承認です。本人のログイン・2FA 後、検査したネイティブ8件を先に公開し、全件の取得・整合性を確認してから cli.tgz を公開します。再梱包しません。CI には公開処理も認証情報も置きません。公開後に隔離環境で導入を試し、最後の公開から72時間以上経過後に1アプリでファイル検査だけを比較します。
 
 18分類の代表例での一致だけでは Knip の置換完了とはしません。未対応の構文とプラグイン、公開 API や生成物の扱い、実アプリの誤検出・見逃し、同じ入力での実行時間とメモリを確認します。実装言語は Rust のまま、Rust プロジェクト自体の解析は[既存ツールに任せます](../ROADMAP.md)。
 

@@ -1,7 +1,7 @@
 // unused-check:keep Native probe test entry in CI
 import assert from "node:assert/strict";
 import {execFileSync,spawnSync} from "node:child_process";
-import {linkSync,chmodSync,mkdirSync,mkdtempSync,writeFileSync,renameSync,rmSync,symlinkSync,utimesSync,readFileSync} from "node:fs";
+import {linkSync,chmodSync,copyFileSync,mkdirSync,mkdtempSync,writeFileSync,renameSync,rmSync,symlinkSync,utimesSync,readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {delimiter,dirname,join,resolve} from "node:path";
 import {fileURLToPath} from "node:url";
@@ -219,24 +219,34 @@ test("literal rows keep correlated suffixes, helper calls and tuple evidence",t=
   }
 });
 
-test("packed private platform and launcher install offline without scripts "+process.platform+"-"+process.arch,t=>{
+test("packed platform and launcher install offline without scripts "+process.platform+"-"+process.arch,t=>{
   const root=mkdtempSync(join(tmpdir(),"probe pack "));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const stage=join(root,"stage");
   mkdirSync(stage);
-  // 使い捨ての試験用代替ファイル。配布用の告知は別途照合する。
-  execFileSync(process.execPath,[join(here,"stage.mjs"),native,stage,join(here,"Cargo.toml")]);
+  const out=process.env.ARCHIVE_OUT;
+  const notices=process.env.NATIVE_NOTICES??join(here,"Cargo.toml");
+  if(out)assert.ok(process.env.NATIVE_NOTICES);
+  execFileSync(process.execPath,[join(here,"stage.mjs"),native,stage,notices]);
   execFileSync(process.execPath,[join(here,"install-fixture.mjs"),stage,root]);
   const pkg=JSON.parse(readFileSync(join(stage,"native","package.json"),"utf8"));
   const host=JSON.parse(readFileSync(join(root,"node_modules",pkg.name,"package.json"),"utf8"));
   assert.deepEqual(host.os,[process.platform]);
   const platformDir=join(root,"node_modules",host.name);
   assert.deepEqual(readFileSync(join(platformDir,process.platform==="win32"?"probe.exe":"probe")),readFileSync(native));
-  assert.deepEqual(readFileSync(join(platformDir,"THIRD_PARTY_NOTICES")),readFileSync(join(here,"Cargo.toml")));
-  for(const dir of [platformDir,join(root,"node_modules","unused-check")]){
+  assert.deepEqual(readFileSync(join(platformDir,"THIRD_PARTY_NOTICES")),readFileSync(notices));
+  for(const dir of [platformDir,join(root,"node_modules","@ttokutake","unused-check")]){
     assert.deepEqual(readFileSync(join(dir,"LICENSE")),readFileSync(join(here,"..","LICENSE")));
   }
   assert.deepEqual(host.cpu,[process.arch]);
+  if(out){
+    mkdirSync(out,{recursive:true});
+    const id=host.name.slice("@ttokutake/unused-check-".length);
+    if(id.endsWith("-gnu"))copyFileSync(join(root,"cli.tgz"),join(out,"host-cli.tar.gz"));
+    for(const file of id==="linux-x64-gnu"?[id,"cli"]:[id]){
+      copyFileSync(join(root,file+".tgz"),join(out,file+".tgz"));
+    }
+  }
   if(process.env.GITHUB_ACTIONS==="true"){
     assert.equal(process.arch,process.env.RUNNER_ARCH.toLowerCase());
     const rustHost=execFileSync("rustc",["-vV"],{encoding:"utf8"}).match(/^host: (\w+)-/m)[1];
@@ -246,7 +256,7 @@ test("packed private platform and launcher install offline without scripts "+pro
     process.report.excludeEnv=true;
     assert.deepEqual(host.libc,[process.report.getReport().header.glibcVersionRuntime?"glibc":"musl"]);
   }
-  const cli=JSON.parse(readFileSync(join(root,"node_modules","unused-check","package.json"),"utf8"));
+  const cli=JSON.parse(readFileSync(join(root,"node_modules","@ttokutake","unused-check","package.json"),"utf8"));
   for(const arch of ["x64","arm64"]){
     for(const target of ["win32-"+arch,"darwin-"+arch,"linux-"+arch+"-gnu","linux-"+arch+"-musl"]){
       assert.equal(cli.optionalDependencies["@ttokutake/unused-check-"+target],host.version);
