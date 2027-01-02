@@ -6,7 +6,7 @@ const [binary,dir,notices]=process.argv.slice(2);
 if(!binary || !dir || !notices)throw Error("usage: node stage.mjs NATIVE_BINARY EMPTY_DIR NOTICES");
 const {arch,platform}=process;
 const targets=["linux-x64-gnu","linux-x64-musl","linux-arm64-gnu","linux-arm64-musl",
-  "darwin-x64","darwin-arm64","win32-x64","win32-arm64"];
+  "darwin-arm64","win32-x64","win32-arm64"];
 if(platform==="linux")process.report.excludeEnv=true;
 const libc=platform==="linux"?(process.report.getReport().header.glibcVersionRuntime?"glibc":"musl"):null;
 const target=[platform,arch,...(libc?[libc==="glibc"?"gnu":"musl"]:[])].join("-");

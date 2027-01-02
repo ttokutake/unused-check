@@ -1,7 +1,11 @@
 #!/usr/bin/env node
-// unused-check:keep Staged npm executable for the local distribution rehearsal
+// unused-check:keep OS・CPU・libc が一致する任意依存だけを起動する
 const {spawnSync}=require("node:child_process");
 const {platform,arch}=process;
+if(platform==="darwin"&&arch==="x64"){
+  console.error("Intel Mac (macOS x64) は非対応です。Apple Silicon では ARM64 版 Node.js を使用してください。");
+  process.exit(2);
+}
 if(platform==="linux")process.report.excludeEnv=true;
 const libc=platform==="linux" ? (process.report.getReport().header.glibcVersionRuntime?"-gnu":"-musl") : "";
 const name="@ttokutake/unused-check-"+platform+"-"+arch+libc;

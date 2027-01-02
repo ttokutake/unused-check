@@ -299,7 +299,7 @@ JSON 形式は `schemaVersion` 2。未除外の件数は `errors`、各検出は
 <a id="local-npm-rehearsal-and-next-steps"></a>
 ## npm のローカル配布試験と今後の作業
 
-配布候補は `@ttokutake/unused-check` と、同じ名前に `-<対象>` を付けた8件です。すべて初回版 `0.1.0` です。ランチャーの `optionalDependencies` は同一版に固定し、OS・CPU・Linux の libc に応じて1件だけ選択します。コマンド名は `unused-check` です。ルートの非公開 JS パッケージとは別です。
+配布候補は `@ttokutake/unused-check` と、同じ名前に `-<対象>` を付けた7件です。すべて初回版 `0.1.0` です。ランチャーの `optionalDependencies` は同一版に固定し、OS・CPU・Linux の libc に応じて1件だけ選択します。コマンド名は `unused-check` です。ルートの非公開 JS パッケージとは別です。
 
 ### npm リリース候補の判定表
 
@@ -307,19 +307,19 @@ JSON 形式は `schemaVersion` 2。未除外の件数は `errors`、各検出は
 |---|---|---|
 | linux-x64-gnu / linux-arm64-gnu | Ubuntu、同じ CPU の Debian 12 コンテナ | [Debian 12 でビルド](build-gnu.sh) し glibc 2.36 で起動。要求シンボルの WEAK は必須版と区別 |
 | linux-x64-musl / linux-arm64-musl | 同じ CPU の Alpine コンテナ | 固定した Node イメージの範囲。glibc の代替として強制選択しない |
-| darwin-x64 / darwin-arm64 | macOS ランナー | vtool と otool で最低 OS とリンク先を記録 |
+| darwin-arm64 | macOS ランナー | vtool と otool で最低 OS とリンク先を記録 |
 | win32-x64 / win32-arm64 | Windows ランナー | dumpbin で DLL と CRT を確認。システム DLL は同梱しない |
 
-Git と Node.js が必要です。上記より古い環境や各 OS の全バージョンでの動作は保証しません。CI のホストでは [梱包処理](stage.mjs) の出力を npm pack し、[オフライン試験](install-fixture.mjs) で実バイナリと他7対象の模擬メタデータを使います。Linux musl では [Alpine で同じ試験](test-musl.sh) を行います。導入スクリプトは実行しません。
+Intel Mac は非対応です。Apple Silicon では ARM64 版 Node.js を使ってください。Git と Node.js が必要です。上記より古い環境や各 OS の全バージョンでの動作は保証しません。CI のホストでは [梱包処理](stage.mjs) の出力を npm pack し、[オフライン試験](install-fixture.mjs) で実バイナリと他6対象の模擬メタデータを使います。Linux musl では [Alpine で同じ試験](test-musl.sh) を行います。導入スクリプトは実行しません。
 
 [告知生成](notices.mjs) は Cargo.lock の対象別依存（ビルド用を含む）を macOS 117件、Linux 120件、Windows 132件として照合します。MIT、Apache-2.0、Unicode、Zlib 等の本文と NOTICE を収録し、self_cell は Apache-2.0 を選びます。本文がない16件は .cargo_vcs_info.json のコミットを照合し、[Oxc](https://github.com/oxc-project/oxc/blob/244b7e9c5284e92882db919706cb9ab7bbe4c2ba/LICENSE)、[resolver](https://github.com/oxc-project/oxc-resolver/blob/7869b9f8d74e505ad432a066694feb05866bc9de/LICENSE)、[組み込みモジュール](https://github.com/oxc-project/nodejs-built-in-modules/blob/9117efa38fe088325e8a1036a8ddea7f3546c1ac/LICENSE) の許諾文で補います。実際の Rust ツールチェーンの COPYRIGHT-library.html と許諾文、静的リンクする [musl の COPYRIGHT](https://github.com/ifduyue/musl/blob/0784374d561435f7c787a555aeab8ede699ed298/COPYRIGHT) も含めます。ビルド条件の変更時は対象件数、上流の改変と告知義務を再確認します。
 
 ### 成果物を確認する
 
-1. [CI](../.github/workflows/ci.yml) の各ホストで検査したアーカイブを archives ジョブで集約します。ランチャーは Linux x64 glibc の1件を採用します。[統合試験](verify-archives.mjs) は実アーカイブ9個から npm の対象指定で8通りの選択を照合します。同じ実アーカイブで pnpm の check:files も確認します。このジョブで起動するのは Linux x64 glibc だけです。
+1. [CI](../.github/workflows/ci.yml) の各ホストで検査したアーカイブを archives ジョブで集約します。ランチャーは Linux x64 glibc の1件を採用します。[統合試験](verify-archives.mjs) は実アーカイブ8個から npm の対象指定で7通りの選択を照合します。同じ実アーカイブで pnpm の check:files も確認します。このジョブで起動するのは Linux x64 glibc だけです。
 2. 公開候補には、承認・マージ後の main で全検査が成功した実行だけを使います。PR の成果物は検証用です。空ディレクトリで `gh run download RUN_ID -n npm-candidate-COMMIT_SHA` を実行し、`sha256sum -c SHA256SUMS` と実行ログを照合します。保持期間は14日間です。
 3. 各アーカイブに MIT LICENSE と package.json、CLI には launcher.cjs と README.md、ネイティブには probe（Windows は probe.exe）と THIRD_PARTY_NOTICES が入ります。バイナリと告知、リンク先、配布権限、名前・版の空きを最終確認します。
-4. 公開は別承認です。本人のログイン・2FA 後、検査したネイティブ8件を先に公開し、全件の取得・整合性を確認してから cli.tgz を公開します。再梱包しません。CI には公開処理も認証情報も置きません。公開後に隔離環境で導入を試し、最後の公開から72時間以上経過後に1アプリでファイル検査だけを比較します。
+4. 公開は別承認です。本人のログイン・2FA 後、検査したネイティブ7件を先に公開し、全件の取得・整合性を確認してから cli.tgz を公開します。再梱包しません。CI には公開処理も認証情報も置きません。公開後に隔離環境で導入を試し、最後の公開から72時間以上経過後に1アプリでファイル検査だけを比較します。
 
 18分類の代表例での一致だけでは Knip の置換完了とはしません。未対応の構文とプラグイン、公開 API や生成物の扱い、実アプリの誤検出・見逃し、同じ入力での実行時間とメモリを確認します。実装言語は Rust のまま、Rust プロジェクト自体の解析は[既存ツールに任せます](../ROADMAP.md)。
 

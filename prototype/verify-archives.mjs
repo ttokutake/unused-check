@@ -7,7 +7,7 @@ import {tmpdir} from "node:os";
 
 const dir=resolve(process.argv[2]);
 const ids=["linux-x64-gnu","linux-arm64-gnu","linux-x64-musl","linux-arm64-musl",
-  "darwin-x64","darwin-arm64","win32-x64","win32-arm64"];
+  "darwin-arm64","win32-x64","win32-arm64"];
 const cli="@ttokutake/unused-check";
 const names=ids.map(id=>cli+"-"+id);
 const tar=id=>"file:"+join(dir,id+".tgz");

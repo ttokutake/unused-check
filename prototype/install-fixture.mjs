@@ -1,4 +1,4 @@
-// unused-check:keep オフライン導入試験専用。対象外の7パッケージはメタデータだけを模擬する。
+// unused-check:keep オフライン導入試験専用。対象外の6パッケージはメタデータだけを模擬する。
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {mkdirSync,readFileSync,renameSync,writeFileSync} from "node:fs";
@@ -17,10 +17,10 @@ function pack(dir,id){
 const manifest=dir=>JSON.parse(readFileSync(join(stage,dir,"package.json"),"utf8"));
 const cli=manifest("cli"),host=manifest("native");
 const overrides={};
-assert.equal(Object.keys(cli.optionalDependencies).length,8);
+assert.equal(Object.keys(cli.optionalDependencies).length,7);
 for(const [name,version] of Object.entries(cli.optionalDependencies)){
   const id=name.slice("@ttokutake/unused-check-".length);
-  assert.match(id,/^(?:linux-(?:x64|arm64)-(?:gnu|musl)|(?:win32|darwin)-(?:x64|arm64))$/);
+  assert.match(id,/^(?:linux-(?:x64|arm64)-(?:gnu|musl)|win32-(?:x64|arm64)|darwin-arm64)$/);
   const [os,cpu,abi]=id.split("-");
   const dir=join(stage,name===host.name?"native":id);
   if(name!==host.name){

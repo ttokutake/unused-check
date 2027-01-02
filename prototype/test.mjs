@@ -219,6 +219,16 @@ test("literal rows keep correlated suffixes, helper calls and tuple evidence",t=
   }
 });
 
+test("macOS x64 は任意依存の不足と区別して起動を拒否する",()=>{
+  const result=spawnSync(process.execPath,["-e",`
+    Object.defineProperty(process,"platform",{value:"darwin"});
+    Object.defineProperty(process,"arch",{value:"x64"});
+    require("./launcher.cjs");
+  `],{cwd:here,encoding:"utf8"});
+  assert.equal(result.status,2);
+  assert.match(result.stderr,/Intel Mac .*非対応/);
+});
+
 test("packed platform and launcher install offline without scripts "+process.platform+"-"+process.arch,t=>{
   const root=mkdtempSync(join(tmpdir(),"probe pack "));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
@@ -257,8 +267,10 @@ test("packed platform and launcher install offline without scripts "+process.pla
     assert.deepEqual(host.libc,[process.report.getReport().header.glibcVersionRuntime?"glibc":"musl"]);
   }
   const cli=JSON.parse(readFileSync(join(root,"node_modules","@ttokutake","unused-check","package.json"),"utf8"));
+  assert.equal(cli.optionalDependencies["@ttokutake/unused-check-darwin-x64"],undefined);
+  assert.equal(cli.optionalDependencies["@ttokutake/unused-check-darwin-arm64"],host.version);
   for(const arch of ["x64","arm64"]){
-    for(const target of ["win32-"+arch,"darwin-"+arch,"linux-"+arch+"-gnu","linux-"+arch+"-musl"]){
+    for(const target of ["win32-"+arch,"linux-"+arch+"-gnu","linux-"+arch+"-musl"]){
       assert.equal(cli.optionalDependencies["@ttokutake/unused-check-"+target],host.version);
     }
   }
