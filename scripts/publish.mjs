@@ -95,7 +95,7 @@ async function get(url){
 }
 
 export async function published(item,request=get){
-  const info=await (await request(registry+item.name.replace("/","%2f"))).json();
+  const info=await (await request(registry+encodeURIComponent(item.name))).json();
   assert.equal(info.name,item.name);
   const latest=info["dist-tags"].latest;
   for(const v of [latest,version])assert.match(v,/^\d+\.\d+\.\d+$/);

@@ -76,7 +76,12 @@ test("同版の SRI と実体の一致が必要。通信失敗は未公開扱い
   const request=(sri,body)=>async url=>url===tarball?new Response(body):
     Response.json({name:cli,"dist-tags":{latest:version},
       versions:{[version]:{name:cli,version,dist:{integrity:sri,tarball}}}});
-  assert.equal(await published(item,request(integrity,"ok")),true);
+  const urls=[];
+  assert.equal(await published(item,url=>{
+    urls.push(url);
+    return request(integrity,"ok")(url);
+  }),true);
+  assert.deepEqual(urls,["https://registry.npmjs.org/%40ttokutake%2Funused-check",tarball]);
   await assert.rejects(published(item,request("other","ok")),/同じ版/);
   await assert.rejects(published(item,request(integrity,"wrong")),/取得内容/);
   await assert.rejects(published(item,async()=>{throw Error("HTTP 403")}),/403/);
