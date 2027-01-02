@@ -67,29 +67,82 @@ pub(super) fn vite_layout(text: &str) -> Option<(String, Option<String>)> {
     Some((root, dir))
 }
 
+// URL 内のコンマ（data URL 等）は区切らず、空白後の記述子か末尾のコンマで次へ進む。
+fn srcset_urls(mut text: &str) -> impl Iterator<Item = &str> {
+    static DESCRIPTOR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:[0-9]*[1-9][0-9]*w|(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?x)$",
+        )
+        .unwrap()
+    });
+    std::iter::from_fn(move || {
+        loop {
+            text = text.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+            if text.is_empty() {
+                return None;
+            }
+            let (url, rest) = text.split_at(
+                text.find(|c: char| c.is_ascii_whitespace())
+                    .unwrap_or(text.len()),
+            );
+            if url.ends_with(',') {
+                text = rest;
+                return Some(url.trim_end_matches(','));
+            }
+            let (descriptor, next) = rest.split_once(',').unwrap_or((rest, ""));
+            text = next;
+            let d = descriptor.trim_ascii();
+            if d.is_empty() || DESCRIPTOR.is_match(d) {
+                return Some(url);
+            }
+        }
+    })
+}
+
 // 明示参照と暗黙アイコンの判定で同じ属性を読む。ほかの属性値の中の href は拾わない。
 pub(super) fn html_references(html: &str) -> impl Iterator<Item = (&str, &str)> {
     static TAG: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)<(link|script|img|source)(\s(?:[^"'>]|"[^"]*"|'[^']*')*)>"#).unwrap()
+        Regex::new(r#"(?i)<(link|script|img|source|a)(\s(?:[^"'>]|"[^"]*"|'[^']*')*)>"#).unwrap()
     });
     static ATTR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"\s+([^\s"'=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#).unwrap()
     });
-    TAG.captures_iter(html).filter_map(|tag| {
+    TAG.captures_iter(html).flat_map(|tag| {
+        let image = tag[1].eq_ignore_ascii_case("img") || tag[1].eq_ignore_ascii_case("source");
+        let mut srcset = None;
         let link = tag[1].eq_ignore_ascii_case("link");
+        let anchor = tag[1].eq_ignore_ascii_case("a");
         let mut url = None;
         let mut rel = None;
-        for attr in ATTR.captures_iter(tag.get(2)?.as_str()) {
+        for attr in ATTR.captures_iter(tag.get(2).unwrap().as_str()) {
             let key = &attr[1];
-            let value = attr.iter().skip(2).flatten().next()?.as_str().trim();
-            if key.eq_ignore_ascii_case(if link { "href" } else { "src" }) {
+            let value = attr
+                .iter()
+                .skip(2)
+                .flatten()
+                .next()
+                .unwrap()
+                .as_str()
+                .trim();
+            if key.eq_ignore_ascii_case(if link || anchor { "href" } else { "src" }) {
                 url.get_or_insert(value);
+            } else if image && key.eq_ignore_ascii_case("srcset") {
+                srcset.get_or_insert(value);
             } else if link && key.eq_ignore_ascii_case("rel") {
                 rel.get_or_insert(value);
             }
         }
-        url.filter(|v| !v.is_empty())
-            .map(|v| (v, rel.unwrap_or("")))
+        // ページ内リンクや HTML 以外のダウンロード先へは入口を広げない。
+        url.filter(|v| {
+            !v.is_empty()
+                && (!anchor
+                    || v.split(['?', '#'])
+                        .next()
+                        .is_some_and(|path| path.ends_with(".html")))
+        })
+        .map(|v| (v, rel.unwrap_or("")))
+        .into_iter()
+        .chain(srcset.into_iter().flat_map(srcset_urls).map(|v| (v, "")))
     })
 }
 
@@ -128,6 +181,18 @@ pub(super) fn init<'a>(sem: &Semantic<'a>, id: &IdentifierReference) -> Option<&
         return None;
     }
     v.init.as_ref()
+}
+
+// init は利用位置より前の単純な const 宣言に限定する。別名をたどるたびに位置が戻る。
+pub(super) fn const_string<'a>(sem: &Semantic<'a>, id: &IdentifierReference) -> Option<&'a str> {
+    let mut value = init(sem, id)?;
+    while let Expression::Identifier(next) = value {
+        value = init(sem, next)?;
+    }
+    match value {
+        Expression::StringLiteral(lit) => lit.value.as_str(),
+        _ => None,
+    }
 }
 
 fn builtin(sem: &Semantic, c: &CallExpression, module: &str, name: &str) -> bool {
@@ -199,6 +264,49 @@ pub(super) fn web(s: &str) -> bool {
         LazyLock::new(|| Regex::new(r"^https?://(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/").unwrap());
     HTTP.is_match(s)
 }
+// 読み込み元のパッケージ名までが静的に確定した場合だけを扱う。
+// テンプレートの後半は実行せず、具体的なファイル名の解決とは分ける。
+pub(super) fn dependency_asset<'a>(arg: &'a Argument) -> Option<&'a str> {
+    let safe = |s: &str| !s.contains(['\\', '\0']) && !s.split('/').any(|part| part == "..");
+    let (path, dynamic) = match arg {
+        Argument::StringLiteral(s) => (s.value.as_str()?, false),
+        Argument::TemplateLiteral(t) => {
+            for part in t.quasis.iter().skip(1) {
+                if !safe(part.value.cooked?.as_str()?) {
+                    return None;
+                }
+            }
+            (
+                t.quasis.first()?.value.cooked?.as_str()?,
+                !t.expressions.is_empty(),
+            )
+        }
+        _ => return None,
+    };
+    let path = path
+        .strip_prefix("./")
+        .unwrap_or(path)
+        .strip_prefix("node_modules/")?;
+    if !safe(path) {
+        return None;
+    }
+    let (head, tail) = path.split_once('/')?;
+    let file = if head.starts_with('@') {
+        tail.split_once('/')?.1
+    } else {
+        tail
+    };
+    let name = &path[..path.len() - file.len() - 1];
+    if name
+        .split('/')
+        .any(|part| part.is_empty() || part.starts_with('.') || part == "@")
+        || (file.is_empty() && !dynamic)
+    {
+        return None;
+    }
+    Some(name)
+}
+
 pub(super) fn template(t: &TemplateLiteral) -> Option<&'static str> {
     let prefix = t.quasis.first()?.value.cooked?.as_str()?;
     if prefix.starts_with('#') {

@@ -5,16 +5,18 @@ import {readFileSync,readdirSync,writeFileSync} from "node:fs";
 import {dirname,join} from "node:path";
 
 const [out,requested]=process.argv.slice(2);
-const run=(cmd,...args)=>execFileSync(cmd,args,{encoding:"utf8",maxBuffer:16*1024*1024}).trim();
+const run=(cmd:string,...args:string[])=>execFileSync(cmd,args,{encoding:"utf8",maxBuffer:16*1024*1024}).trim();
 const compiler=run("rustc","-vV");
-const host=compiler.match(/^host: (\S+)/m)[1];
+const host=compiler.match(/^host: (\S+)/m)?.[1];
+assert.ok(host);
 const target=requested??host;
-const read=path=>{
+const read=(path:string|URL)=>{
   const text=readFileSync(path,"utf8");
   assert.ok(text.length>100,String(path));
   return text;
 };
-const cargo=JSON.parse(run("cargo","metadata","--locked","--format-version","1",
+type Crate={id:string;name:string;version:string;manifest_path:string;license:string|null;repository:string|null};
+const cargo:{resolve:{root:string;nodes:{id:string}[]};packages:Crate[]}=JSON.parse(run("cargo","metadata","--locked","--format-version","1",
   "--manifest-path","prototype/Cargo.toml","--filter-platform",target));
 const ids=new Set(cargo.resolve.nodes.map(n=>n.id));
 ids.delete(cargo.resolve.root);

@@ -983,11 +983,12 @@ impl Graph {
     fn css_refs(text: &str) -> impl Iterator<Item = &str> {
         static REF: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
             Regex::new(
-            r#"(?is)/\*.*?\*/|(?:url\(\s*["']?|@import\s+["'])([^"'\s)]+)|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'"#
-        ).unwrap()
+                r#"(?is)/\*.*?\*/|(?:\burl\(\s*|@import\s+)(?:"([^"]*)"|'([^']*)')|\burl\(\s*([^"'\s)]+)|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'"#
+            ).unwrap()
         });
+        // 閉じ引用符まで消費し、次の参照を文字列の一部と誤認しない。
         REF.captures_iter(text)
-            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .filter_map(|c| c.iter().skip(1).flatten().next().map(|m| m.as_str()))
     }
 
     // SVG を画像として表示する場合、外部ファイルの取得は制限され得る。
@@ -1404,7 +1405,8 @@ impl Graph {
                         }
                     } else {
                         if let Expression::Identifier(id) = &i.source
-                            && let Some(path) = constant(id)
+                            && let Some(path) =
+                                constant(id).or_else(|| proof::const_string(&semantic, id))
                             && path.starts_with(['.', '/'])
                         {
                             let connected = self.connect(f, f, path, "const import()");
@@ -1616,6 +1618,15 @@ impl Graph {
                     }
                     let op = binding.imported.span().source_text(s);
                     if matches!(op, "readFileSync" | "readFile" | "copyFileSync") {
+                        if !import.import_kind.is_type()
+                            && !binding.import_kind.is_type()
+                            && (op == "readFile"
+                                || matches!(import.source.value.as_str(), Some("fs" | "node:fs")))
+                            && let Some(name) = arg.and_then(proof::dependency_asset)
+                        {
+                            self.evidence
+                                .insert((f.into(), name.into(), "node_modules asset"));
+                        }
                         if arg
                             .and_then(Argument::as_expression)
                             .is_some_and(|e| proof::temporary(&semantic, e, 12))
@@ -1792,6 +1803,14 @@ impl Graph {
                         let text = v.span().source_text(s);
                         if text.starts_with('{') {
                             if let JSXAttributeValue::ExpressionContainer(c) = v {
+                                // ルートからの固定パスを実際に解決できた場合だけ使用済みにする。
+                                if let JSXExpression::Identifier(id) = &c.expression
+                                    && let Some(path) = proof::const_string(&semantic, id)
+                                    && path.starts_with('/')
+                                    && self.connect(f, "index.html", path, "const JSX")
+                                {
+                                    continue;
+                                }
                                 if let JSXExpression::TemplateLiteral(t) = &c.expression
                                     && let Some(kind) = proof::template(t)
                                 {

@@ -5,18 +5,18 @@ import {mkdirSync,readFileSync,renameSync,writeFileSync} from "node:fs";
 import {join,resolve} from "node:path";
 
 const [stage,root]=process.argv.slice(2).map(p=>resolve(p));
-function npm(cwd,...args){
+function npm(cwd:string,...args:string[]){
   return execFileSync("npm",args,{cwd,encoding:"utf8",shell:process.platform==="win32",
     env:{...process.env,npm_config_update_notifier:"false",npm_config_cache:join(root,"cache"),npm_config_offline:"true",npm_config_ignore_scripts:"true",npm_config_audit:"false",npm_config_fund:"false"}});
 }
-function pack(dir,id){
+function pack(dir:string,id:string){
   const [{filename}]=JSON.parse(npm(dir,"pack","--json"));
   renameSync(join(dir,filename),join(root,id+".tgz"));
   return "file:./"+id+".tgz";
 }
-const manifest=dir=>JSON.parse(readFileSync(join(stage,dir,"package.json"),"utf8"));
+const manifest=(dir:string)=>JSON.parse(readFileSync(join(stage,dir,"package.json"),"utf8"));
 const cli=manifest("cli"),host=manifest("native");
-const overrides={};
+const overrides:Record<string,string>={};
 assert.equal(Object.keys(cli.optionalDependencies).length,7);
 for(const [name,version] of Object.entries(cli.optionalDependencies)){
   const id=name.slice("@ttokutake/unused-check-".length);

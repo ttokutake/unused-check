@@ -56,7 +56,7 @@ jobs:
       - name: 公開計画の確認（書き込みなし）
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/publish.mjs --plan
+        run: node scripts/publish.ts --plan
 
   publish:
     needs: plan
@@ -74,4 +74,4 @@ jobs:
       - name: 承認後に再照合しネイティブ版から順に公開
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/publish.mjs --publish
+        run: node scripts/publish.ts --publish

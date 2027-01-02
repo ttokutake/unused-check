@@ -4,38 +4,26 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test test/graph.test.mjs",
-    "check": "node src/cli.mjs",
-    "compare:knip": "node scripts/compare-knip.mjs",
-    "test:parity": "node --test test/parity.test.mjs"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/graph.test.ts",
+    "check": "prototype/target/release/unused-check-probe --project --ci",
+    "compare:knip": "node scripts/compare-knip.ts",
+    "test:parity": "node --test test/parity.test.ts"
   },
   "engines": {
     "node": ">=22.12.0"
   },
   "packageManager": "pnpm@11.25.0",
-  "dependencies": {
-    "typescript": "6.0.3",
-    "postcss": "8.5.35",
-    "postcss-value-parser": "4.2.0",
-    "parse5": "8.1.1",
-    "yaml": "2.9.1",
-    "picomatch": "4.0.7"
-  },
   "devDependencies": {
-    "knip": "6.58.0"
+    "@types/node": "24.19.5",
+    "knip": "6.58.0",
+    "typescript": "6.0.3",
+    "yaml": "2.9.1"
   },
   "description": "Find unused files, assets, dependencies and exports in pnpm and Vite repositories",
   "license": "MIT",
-  "bin": {
-    "unused-check": "src/cli.mjs"
-  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ttokutake/unused-check.git"
-  },
-  "files": [
-    "src",
-    "README.md",
-    "LICENSE"
-  ]
+  }
 }

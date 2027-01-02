@@ -4,10 +4,10 @@
 
 ## 1. 版と成果物を確定する
 
-1. [配布定義](prototype/distribution.mjs) の `version` を新しい安定版（数字3組）に変更する PR をレビューしてマージする。ルートの非公開 JS パッケージは公開しない。
+1. [配布定義](prototype/distribution.ts) の `version` を新しい安定版（数字3組）に変更する PR をレビューしてマージする。ルートの非公開 JS パッケージは公開しない。
 2. 保護された main の [CI](.github/workflows/ci.yml) と3言語の CodeQL がすべて成功するまで待つ。CI は7環境でのビルド・実行、全8件の内容と npm の選択、pnpm の終了コードを検証する。対象ごとの告知と対応 OS は [判定表](prototype/README.md#npm-リリース候補の判定表) を確認する。
 3. main の先頭 SHA、CI の URL 末尾の実行 ID、同じ実行の `npm-candidate-<SHA>` の ZIP ダイジェストを記録する。個々の tgz のハッシュと区別する。例えば `gh api repos/ttokutake/unused-check/actions/runs/RUN_ID/artifacts --jq '.artifacts[] | [.name,.digest,.expired]'` で確認できる。
-4. Actions → **npm 配布** → **Run workflow** で main を選ぶ。`run_id`、`version`、`digest`（`sha256:` を除く小文字64桁）と `submitted` を入力し、**publish はオフ**で実行する。読み取り専用の計画を照合する。npm ログインや環境設定は不要。手元では ZIP を空のディレクトリに展開し、同じコミットのルートから Linux で `node scripts/publish.mjs --plan /path/to/archives` を実行できる。手元では GitHub 側の照合を行わない。
+4. Actions → **npm 配布** → **Run workflow** で main を選ぶ。`run_id`、`version`、`digest`（`sha256:` を除く小文字64桁）と `submitted` を入力し、**publish はオフ**で実行する。読み取り専用の計画を照合する。npm ログインや環境設定は不要。手元では ZIP を空のディレクトリに展開し、同じコミットのルートから Linux で `node scripts/publish.ts --plan /path/to/archives` を実行できる。手元では GitHub 側の照合を行わない。
 
 `submitted` は下記の一覧の先頭から、同じ版で一度でも送信を試みた件数。新しい版の初回は `0`。中断時は過去の公開ログの「送信開始」の最大番号を使い、結果不明の送信も数える。件数が分からなければ停止する。送信済みの範囲で1件でも同じ版・内容を取得できなければ再送しない。
 

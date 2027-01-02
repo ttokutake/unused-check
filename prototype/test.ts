@@ -1,16 +1,15 @@
-// unused-check:keep Native probe test entry in CI
 import assert from "node:assert/strict";
 import {execFileSync,spawnSync} from "node:child_process";
 import {linkSync,chmodSync,copyFileSync,mkdirSync,mkdtempSync,writeFileSync,renameSync,rmSync,symlinkSync,utimesSync,readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
-import {delimiter,dirname,join,resolve} from "node:path";
+import {delimiter,dirname,join} from "node:path";
 import {fileURLToPath} from "node:url";
-import test from "node:test";
+import test,{type TestContext} from "node:test";
+import type {Inputs,Report,Probe} from "./reports.ts";
+import {nativeBinary as native} from "../scripts/native.ts";
 
 const here=dirname(fileURLToPath(import.meta.url));
 const localEnv={...process.env,CI:undefined,GITHUB_ACTIONS:undefined};
-const native=resolve(process.env.CARGO_TARGET_DIR??join(here,"target"),process.env.UNUSED_CHECK_RELEASE==="1"?"release":"debug",
-  "unused-check-probe"+(process.platform==="win32"?".exe":""));
 
 test("native CLI, staged launcher and TypeScript control return identical graphs and statuses",t=>{
   const root=mkdtempSync(join(tmpdir(),"probe test "));
@@ -18,7 +17,7 @@ test("native CLI, staged launcher and TypeScript control return identical graphs
   const cwd=join(root,"project"), stage=join(root,"stage");
   mkdirSync(join(cwd,"src","lib"),{recursive:true});
   mkdirSync(stage);
-  const put=(name,text)=>writeFileSync(join(cwd,"src",name),text);
+  const put=(name:string,text:string)=>writeFileSync(join(cwd,"src",name),text);
   put("app.tsx",'import "./lib"; import type {T} from "./types"; const a:T=<div/>;');
   put("lib/index.ts",'export {v} from "../dep";');
   put("dep.ts",'export const v=1;import "./app";');
@@ -27,15 +26,18 @@ test("native CLI, staged launcher and TypeScript control return identical graphs
   put("untracked.ts","export {};");
   execFileSync("git",["init","-q"],{cwd});
   execFileSync("git",["add","src/app.tsx","src/lib","src/dep.ts","src/types.ts","src/unused.ts"],{cwd});
-  execFileSync(process.execPath,[join(here,"stage.mjs"),native,stage,join(here,"Cargo.toml")]);
+  execFileSync(process.execPath,[join(here,"stage.ts"),native,stage,join(here,"Cargo.toml")]);
   const manifest=JSON.parse(readFileSync(join(stage,"native","package.json"),"utf8"));
   const dest=join(stage,"cli","node_modules",manifest.name);
   mkdirSync(dirname(dest),{recursive:true});
   const launcher=join(stage,"cli","launcher.cjs");
+  // 配布用ランチャーは型除去に依存しない CommonJS のままにする。
+  execFileSync(process.execPath,["--check",launcher]);
+  assert.deepEqual(readFileSync(launcher),readFileSync(join(here,"launcher.cts")));
   assert.equal(spawnSync(process.execPath,[launcher,"src/app.tsx"],{cwd}).status,2);
   renameSync(join(stage,"native"),dest);
-  function check(entry,status,expected){
-    for(const [command,...args] of [[native],[process.execPath,launcher],[process.execPath,join(here,"reference.mjs")]]){
+  function check(entry:string,status:number,expected?:{edges:string[][];unused:string[]}){
+    for(const [command,...args] of [[native],[process.execPath,launcher],[process.execPath,join(here,"reference.ts")]]){
       const result=spawnSync(command,[...args,entry],{cwd,encoding:"utf8"});
       assert.equal(result.status,status,result.stderr||result.error?.message);
       if(expected)assert.deepEqual(JSON.parse(result.stdout),expected);
@@ -51,19 +53,19 @@ test("native CLI, staged launcher and TypeScript control return identical graphs
   check("src/app.tsx",2);
 });
 
-function project(t){
+function project(t:TestContext):{put:(file:string,text?:string|Uint8Array)=>void;check:Probe;inspect:Probe;cwd:string}{
   const cwd=mkdtempSync(join(tmpdir(),"probe project "));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));
   execFileSync("git",["init","-q"],{cwd});
-  function put(file,text=""){
+  function put(file:string,text:string|Uint8Array=""){
     mkdirSync(dirname(join(cwd,file)),{recursive:true});
     writeFileSync(join(cwd,file),text);
   }
-  function check(expected,...args){
+  function check(expected:number,...args:string[]){
     execFileSync("git",["add","."],{cwd});
     return inspect(expected,...args);
   }
-  function inspect(expected,...args){
+  function inspect(expected:number,...args:string[]){
     const result=spawnSync(native,["--project",...args],{cwd,encoding:"utf8",env:localEnv});
     assert.equal(result.status,expected,result.stderr||result.stdout);
     return JSON.parse(result.stdout);
@@ -223,7 +225,7 @@ test("macOS x64 は任意依存の不足と区別して起動を拒否する",()
   const result=spawnSync(process.execPath,["-e",`
     Object.defineProperty(process,"platform",{value:"darwin"});
     Object.defineProperty(process,"arch",{value:"x64"});
-    require("./launcher.cjs");
+    require("./launcher.cts");
   `],{cwd:here,encoding:"utf8"});
   assert.equal(result.status,2);
   assert.match(result.stderr,/Intel Mac .*非対応/);
@@ -237,8 +239,8 @@ test("packed platform and launcher install offline without scripts "+process.pla
   const out=process.env.ARCHIVE_OUT;
   const notices=process.env.NATIVE_NOTICES??join(here,"Cargo.toml");
   if(out)assert.ok(process.env.NATIVE_NOTICES);
-  execFileSync(process.execPath,[join(here,"stage.mjs"),native,stage,notices]);
-  execFileSync(process.execPath,[join(here,"install-fixture.mjs"),stage,root]);
+  execFileSync(process.execPath,[join(here,"stage.ts"),native,stage,notices]);
+  execFileSync(process.execPath,[join(here,"install-fixture.ts"),stage,root]);
   const pkg=JSON.parse(readFileSync(join(stage,"native","package.json"),"utf8"));
   const host=JSON.parse(readFileSync(join(root,"node_modules",pkg.name,"package.json"),"utf8"));
   assert.deepEqual(host.os,[process.platform]);
@@ -258,8 +260,8 @@ test("packed platform and launcher install offline without scripts "+process.pla
     }
   }
   if(process.env.GITHUB_ACTIONS==="true"){
-    assert.equal(process.arch,process.env.RUNNER_ARCH.toLowerCase());
-    const rustHost=execFileSync("rustc",["-vV"],{encoding:"utf8"}).match(/^host: (\w+)-/m)[1];
+    assert.equal(process.arch,process.env.RUNNER_ARCH?.toLowerCase());
+    const rustHost=execFileSync("rustc",["-vV"],{encoding:"utf8"}).match(/^host: (\w+)-/m)?.[1];
     assert.equal(rustHost,process.arch==="arm64"?"aarch64":"x86_64");
   }
   if(process.platform==="linux"){
@@ -281,17 +283,17 @@ test("packed platform and launcher install offline without scripts "+process.pla
   execFileSync("git",["add","index.html"],{cwd});
   // Windows のラッパーを含め、npm が導入したコマンドを実行する。
   const env={...process.env,PATH:join(root,"node_modules",".bin")+delimiter+process.env.PATH};
-  const stdout=execFileSync("unused-check",["--project"],{cwd,env,shell:process.platform==="win32"});
+  const stdout=execFileSync("unused-check",["--project"],{cwd,env,encoding:"utf8",shell:process.platform==="win32"});
   assert.deepEqual(JSON.parse(stdout).unused,[]);
-  const report=execFileSync("unused-check",["--project","--ci"],{cwd,env,shell:process.platform==="win32"});
+  const report=execFileSync("unused-check",["--project","--ci"],{cwd,env,encoding:"utf8",shell:process.platform==="win32"});
   assert.deepEqual(JSON.parse(report),{schemaVersion:2,errors:0,findings:[],ignores:[],possibleOutputs:[]});
-  const files=execFileSync("unused-check",["--files"],{cwd,env,shell:process.platform==="win32"});
+  const files=execFileSync("unused-check",["--files"],{cwd,env,encoding:"utf8",shell:process.platform==="win32"});
   assert.deepEqual(JSON.parse(files),{...JSON.parse(report),scope:"files"});
   writeFileSync(join(cwd,"spare.js"),"throw Error()");
   execFileSync("git",["add","spare.js"],{cwd});
-  const failed=spawnSync("unused-check",["--files"],{cwd,env,shell:process.platform==="win32"});
+  const failed=spawnSync("unused-check",["--files"],{cwd,env,encoding:"utf8",shell:process.platform==="win32"});
   assert.equal(failed.status,1);
-  assert.deepEqual(JSON.parse(failed.stdout).findings.map(x=>x.file),["spare.js"]);
+  assert.deepEqual((JSON.parse(failed.stdout) as Report).findings.map(x=>x.file),["spare.js"]);
 });
 
 test("native module evidence follows named re-exports and ignores shadowed member uses",t=>{
@@ -350,6 +352,55 @@ test("dependency evidence distinguishes type providers, executable aliases and u
   assert.deepEqual(r.staticImports.unusedDependencyCandidates.dependencies,["spare"]);
   assert.deepEqual(r.staticImports.unusedDependencyCandidates.devDependencies,["@vitest/coverage-v8","unused"]);
   assert.deepEqual(r.modules.issues.binaries,[{file:"app.js",name:"missing-tool"}]);
+});
+
+test("node_modules から読み込む配布資材は import と区別して依存の根拠にする",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({private:true,scripts:{build:"node scripts/build.ts"},
+    dependencies:{"pdfjs-dist":"1","@demo/fonts":"1"}}));
+  put("scripts/build.ts",[
+    'import {readFileSync as read,copyFileSync} from "node:fs";',
+    'for(const name of ["LICENSE","worker.js"]) read(`node_modules/pdfjs-dist/${name==="LICENSE"?"":"build/"}${name}`);',
+    'copyFileSync("./node_modules/@demo/fonts/font.woff2","out.woff2");'
+  ].join("\n"));
+  const r=check(0,"--usage");
+  assert.deepEqual(r.staticImports.withoutStaticImport.dependencies,["@demo/fonts","pdfjs-dist"]);
+  assert.deepEqual(r.staticImports.unusedDependencyCandidates.dependencies,[]);
+  assert.deepEqual(r.staticImports.evidence,["@demo/fonts","pdfjs-dist"].map(name=>["scripts/build.ts",name,"node_modules asset"]));
+  assert.deepEqual(r.usage.dependencies.map(x=>x.name).sort(),["@demo/fonts","pdfjs-dist"]);
+  assert.deepEqual(r.unresolved,[["scripts/build.ts",2,"dynamic readFileSync"]]);
+  assert.deepEqual(check(0,"--ci").findings,[]);
+  put("scripts/build.ts",'import {readFileSync} from "fs";readFileSync("node_modules/pdfjs-dist/worker.js")');
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.detail),["@demo/fonts"]);
+});
+
+test("未到達・同名関数・可変パッケージ名・別の階層は依存の根拠にしない",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({private:true,main:"app.ts",dependencies:{unused:"1","@demo/part":"1"}}));
+  put("app.ts",[
+    'import {readFileSync} from "node:fs";',
+    'function shadow(readFileSync){readFileSync("node_modules/unused/x")}',
+    'readFileSync(`node_modules/unused${suffix}/x`);readFileSync(`node_modules/@demo/part${suffix}/x`);',
+    'readFileSync("node_modules/unused/../other/x");readFileSync("other/node_modules/unused/x");',
+    'readFileSync("node_modules/unused-extra/x");readFileSync("node_modules/@demo/part-extra/x");',
+    'readFileSync(`node_modules/unused/${dir}/../x`);',
+    'console.log("node_modules/unused/x",shadow)'
+  ].join("\n"));
+  put("orphan.ts",'import {readFileSync} from "node:fs";readFileSync("node_modules/unused/x")');
+  const r=check(1);
+  assert.deepEqual(r.staticImports.unusedDependencyCandidates.dependencies,["@demo/part","unused"]);
+  assert.deepEqual(r.staticImports.unlisted,[]);
+  assert.deepEqual(check(1,"--files").findings.map(x=>x.file),["orphan.ts"]);
+});
+
+test("ワークスペースの資材読み込みはそのメンバーの依存だけを使用済みにする",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"workspaces":["packages/*"],"dependencies":{"assets":"1"}}');
+  put("packages/demo/package.json",'{"name":"demo","scripts":{"build":"node read.js"},"devDependencies":{"assets":"1"}}');
+  put("packages/demo/read.js",'import {readFile} from "node:fs/promises";await readFile("node_modules/assets/path")');
+  const r=check(0);
+  assert.deepEqual(r.staticImports.unusedDependencyCandidates.dependencies,["assets"]);
+  assert.deepEqual(r.workspaceImports["packages/demo/package.json"].unusedDependencyCandidates.devDependencies,[]);
 });
 
 test("a local Worker class is tied to its own Vite SSR output",t=>{
@@ -501,7 +552,7 @@ test("local const chains narrow enum usage while mutable, exported and dynamic a
   const {put,check}=project(t);
   put("package.json",'{"main":"main.ts"}');
   put("defs.ts","export enum Color {Green,Red}");
-  const use=body=>put("main.ts",'import {Color as C} from "./defs";'+body);
+  const use=(body:string)=>put("main.ts",'import {Color as C} from "./defs";'+body);
   use('const a=C;const b=a;console.log(b["Green"]);function f(b){return b.Red} consume(f);');
   assert.deepEqual(check(0).modules.issues.enumMembers,[{file:"defs.ts",owner:"Color",name:"Red"}]);
   for(const code of ["let a=C;a.Green","export const a=C;a.Green","const a=C;export {a as Palette};a.Green","const a=C;a[key]","const a=C;consume(a)"]){
@@ -515,7 +566,7 @@ test("object patterns consume original keys across const aliases and namespace i
   put("package.json",'{"main":"app.ts"}');
   put("colors.ts","export enum Color {Green,Red,Blue}");
   put("tools.ts","export const used=1,spare=2;");
-  const run=code=>{
+  const run=(code:string)=>{
     put("app.ts",'import {Color} from "./colors"; import * as tools from "./tools"; const c=Color; const {used:spare}=tools;consume(spare); '+code);
     const issues=check(0).modules.issues;
     assert.deepEqual(issues.exports.map(x=>x.name),["spare"]);
@@ -535,7 +586,7 @@ test("verify outputs inspects only metadata and never changes graph reachability
 
   put("build.mjs",'import {mkdirSync,writeFileSync} from "node:fs";mkdirSync("out");writeFileSync("out/data.js","export default 1");');
   const base=check(0);
-  const inspect=(status,extra={})=>{
+  const inspect=(status:string,extra={})=>{
     const report=readIndex(0,"--verify-outputs");
     assert.deepEqual(report.possibleOutputs,[{...base.possibleOutputs[0],status,...extra}]);
     assert.deepEqual({...report,possibleOutputs:base.possibleOutputs},base);
@@ -661,9 +712,8 @@ test("simple shell substitutions respect literal quotes and comments",t=>{
   assert.deepEqual(check(1).unused,["trap.js"]);
 });
 
-test("Actions directory precedence selects only the script executed by each step",async t=>{
-  const {analyze}=await import("../src/graph.mjs");
-  const {put,check,cwd}=project(t);
+test("Actions directory precedence selects only the script executed by each step",t=>{
+  const {put,check}=project(t);
   const paths=["app/check.mjs","check.mjs","job/check.mjs","wf/check.mjs"];
   for(const path of paths)put(path,'throw Error("fixture must never execute");');
   put("package.json","{}");
@@ -684,30 +734,25 @@ test("Actions directory precedence selects only the script executed by each step
       ...(workflow?["defaults:","  run:","    working-directory: ./wf"]:[])
     ].join("\n"));
     const unused=paths.filter(path=>path!==expected);
-    const rust=check(1),js=analyze(cwd);
+    const rust=check(1);
     assert.deepEqual(rust.unused,unused);
-    assert.deepEqual(js.unusedSuspects,unused);
     if(expected){
       assert.ok(rust.edges.some(([from,to])=>from===f&&to===expected));
     }else{
       assert.equal(rust.unresolved[0][2],"unknown workflow working-directory");
-      assert.equal(js.unresolved[0].reason,"unknown workflow working-directory");
     }
   }
   put(f,"on: push\njobs:\n  ci:\n    steps:\n      - working-directory: ./app\n        run: node check.mjs\n      - run: node ./check.mjs");
   assert.deepEqual(check(1).unused,["job/check.mjs","wf/check.mjs"]);
-  assert.deepEqual(analyze(cwd).unusedSuspects,["job/check.mjs","wf/check.mjs"]);
 });
 
-test("workspace npm scripts use the member directory for bare file paths",async t=>{
-  const {analyze}=await import("../src/graph.mjs");
-  const {put,check,cwd}=project(t);
+test("workspace npm scripts use the member directory for bare file paths",t=>{
+  const {put,check}=project(t);
   put("package.json",'{"workspaces":["app"]}');
   put("app/package.json",'{"name":"app","scripts":{"check":"node check.mjs"}}');
   put("app/check.mjs");
   put("check.mjs");
   assert.deepEqual(check(1).unused,["check.mjs"]);
-  assert.deepEqual(analyze(cwd).unusedSuspects,["check.mjs"]);
 });
 
 test("CI blocks both high confidence and review findings",t=>{
@@ -784,31 +829,31 @@ test("CI analysis failures have a distinct exit and hostile Markdown is bounded"
 });
 
 test("trusted Actions adapter updates one bot comment and resolves without publishing raw input",async()=>{
-  const {publishIgnores}=await import("./actions.mjs");
-  const comments=[],summaries=[],annotations=[];
+  const {publishIgnores}=await import("./actions.ts");
+  const comments:{id:number;user:{id:number;login:string};body:string}[]=[],summaries:string[]=[],annotations:string[]=[];
   const bot={id:41898282,login:"github-actions[bot]"};
   const sha="a".repeat(40);
   const run={workflow_id:8,event:"pull_request",head_repository:{id:7},head_sha:sha,status:"completed",
     conclusion:"success",pull_requests:[{number:42}]};
   const context={repo:{owner:"example",repo:"demo"},eventName:"workflow_run",payload:{workflow_run:run,repository:{id:7}}};
-  const core={summary:{addRaw:text=>({write:async()=>summaries.push(text)})},warning:text=>annotations.push(text)};
+  const core={summary:{addRaw:(text:string)=>({write:async()=>summaries.push(text)})},warning:(text:string)=>annotations.push(text)};
   let reads=0;
   const issues={
     listComments:async()=>{reads++;return {data:comments}},
-    createComment:async({issue_number,body})=>{assert.equal(issue_number,42);comments.push({id:9,user:bot,body})},
-    updateComment:async({comment_id,body})=>{assert.equal(comment_id,9);comments.find(c=>c.id===9).body=body}
+    createComment:async({issue_number,body}:{issue_number:number;body:string})=>{assert.equal(issue_number,42);comments.push({id:9,user:bot,body})},
+    updateComment:async({comment_id,body}:{comment_id:number;body:string})=>{assert.equal(comment_id,9);const c=comments.find(c=>c.id===9);assert.ok(c);c.body=body}
   };
   const pulls={get:async()=>({data:{state:"open",head:{repo:{id:7},sha}}})};
   const options={context,core,sourceWorkflowId:8,github:{rest:{issues,pulls}}};
   const hostile="@org `\n::warning::\n${{ secrets.X }} [click](https://example.invalid) <img>";
-  const raw=(n,file=hostile)=>JSON.stringify({schemaVersion:2,errors:0,findings:[],
+  const raw=(n:number,file=hostile)=>JSON.stringify({schemaVersion:2,errors:0,findings:[],
     ignores:Array.from({length:n},()=>({category:"files",line:3,file,target:file,at:null,name:null,
       reason:"外部利用 "+hostile,matches:0,review:true}))});
-  const send=data=>publishIgnores(data,options);
+  const send=(data:string)=>publishIgnores(data,options);
   assert.equal(await send(raw(0)),"clean");
   assert.equal(await send(raw(45)),"created");
   assert.doesNotMatch(comments[0].body,/@|::|https:|\$\{|<img>|\[click\]/);
-  assert.equal(comments[0].body.match(/^- [*][*]削除を検討/gm).length,40);
+  assert.equal(comments[0].body.match(/^- [*][*]削除を検討/gm)?.length,40);
   comments.unshift({...comments[0],id:10,user:{id:123,login:"github-actions[bot]"}});
   assert.equal(await send(raw(1,"src/file.js")),"updated");
   assert.equal(await send(raw(1,"src/file.js")),"unchanged");
@@ -862,11 +907,11 @@ test("CI admits a checker-only workflow and direct Node entries but rejects wide
   assert.ok(check(1,"--ci").findings.every(x=>x.confidence==="review"));
 });
 
-function committed(t,changes={},defaults=true){
+function committed(t:TestContext,changes:Inputs={},defaults=true){
   const p=project(t),{cwd,put}=p;
-  const git=(...args)=>execFileSync("git",args,{cwd,encoding:"utf8"});
+  const git=(...args:string[])=>execFileSync("git",args,{cwd,encoding:"utf8"});
   git("config","core.autocrlf","false");
-  const files=defaults?{
+  const files:Inputs=defaults?{
     "package.json":JSON.stringify({private:true,type:"module",main:"src/main.ts"}),
     "src/main.ts":'import {live} from "./lib.ts";',
     "src/lib.ts":"export const spare=1;export const live=2;",
@@ -876,7 +921,7 @@ function committed(t,changes={},defaults=true){
   for(const [f,v] of Object.entries(files))put(f,v);
   git("add",".");
   git("-c","user.name=Fixture","-c","user.email=test@example.invalid","commit","-qm","fixture");
-  const run=(...args)=>spawnSync(native,["--project",...args],{cwd,env:localEnv,encoding:"utf8"});
+  const run=(...args:string[])=>spawnSync(native,["--project",...args],{cwd,env:localEnv,encoding:"utf8"});
   const unchanged=()=>{for(const [f,v] of Object.entries(files))assert.deepEqual(readFileSync(join(cwd,f)),Buffer.from(v),f)};
   return {...p,run,git,unchanged};
 }
@@ -898,7 +943,7 @@ test("プレビューと明示した修正は一致し、宣言・使用中の�
 
 test("CI、動的参照、外部公開、生成物、ブラウザ資材、入力の変更がある場合は削除しない",t=>{
   const base={"src/lib.ts":"export const live=1;"};
-  for(const change of [
+  const cases:Inputs[]=[
     {"src/main.ts":'import(name);'},{"src/main.ts":'import "./missing.ts";'},
     {"package.json":'{"type":"module","main":"src/main.ts","private":false}'},
     {"public/favicon.ico":""},{"vite.config.ts":"export default {}"},
@@ -910,10 +955,11 @@ test("CI、動的参照、外部公開、生成物、ブラウザ資材、入力
     {"src/old.ts":"// generated\nexport const old=1;"},
     {".unused-check-ignore":"exports=old src/old.ts # external tool"},
     {".unused-check-ignore":"src/old.ts"}, {"src/old.ts":"export const old=run();"}
-  ]){
+  ];
+  for(const change of cases){
     const {run,unchanged}=committed(t,{...base,...change});
     const result=run("--autofix");
-    assert.ok([0,2].includes(result.status));
+    assert.ok(result.status===0 || result.status===2);
     unchanged();
   }
   const {run,unchanged,put,git,cwd}=committed(t,base);
@@ -962,7 +1008,7 @@ test("Vite の HTML と公開先を照合し、対応する明示リンクがな
   }
 });
 
-function viteClient(t){
+function viteClient(t:TestContext){
   const p=project(t);
   const pkg={private:true,type:"module",scripts:{dev:"vite",build:"vite build"},
     dependencies:{react:"^19","react-dom":"^19",extra:"1"},
@@ -1076,7 +1122,7 @@ test("CI records static JSX imports, fixed hosts and fragments without accepting
   put("src/view.tsx",code.join("\n"));
   const r=check(1,"--ci");
   assert.deepEqual(r.findings.map(x=>x.file),["src/old.svg"]);
-  assert.deepEqual(r.referenceEvidence.map(x=>x.kind),["asset-import","asset-import","imported-http","fragment","absolute-http"]);
+  assert.deepEqual(r.referenceEvidence?.map(x=>x.kind),["asset-import","asset-import","imported-http","fragment","absolute-http"]);
   put("src/view.tsx",[...code,'const dyn=<a href={`https://${host}/`}/>;',
     'const site=<a href={local}/>;','function shadow(a){return <img src={a}/>}',
     'import raw from "./b.svg?raw";const el=<img src={raw}/>;',
@@ -1096,7 +1142,7 @@ test("CI traces module-relative const URL and distinguishes object URLs from ove
     'const gone="./gone.png";new URL(gone,import.meta.url);'
   ].join("\n"));
   const r=check(0,"--ci");
-  assert.deepEqual(r.referenceEvidence.map(x=>x.kind),["module-url","object-url"]);
+  assert.deepEqual(r.referenceEvidence?.map(x=>x.kind),["module-url","object-url"]);
   assert.deepEqual(check(0).unresolved.map(x=>x[1]),[3,4,5,6]);
 });
 
@@ -1107,7 +1153,7 @@ test("CI recognizes newly allocated temp paths only through bound Node functions
     'import {tmpdir} from "node:os";import {join as j} from "node:path";',
     'const dir=mkdtempSync(j(tmpdir(),"trace-"));const file=j(dir,"out.json");read(file);'];
   put("main.js",code.join("\n"));
-  assert.equal(check(0,"--ci").referenceEvidence[0].kind,"mkdtemp");
+  assert.equal(check(0,"--ci").referenceEvidence?.[0].kind,"mkdtemp");
   put("main.js",[...code,'read(j(dir,"..","input.json"));','read(j(dir,name));',
     'function local(j){read(j(dir,"test"))}','function f(dir){read(j(dir,"x"))} consume(local,f);'].join("\n"));
   assert.deepEqual(check(0).unresolved.map(x=>x[1]),[4,5,6,7]);
@@ -1144,7 +1190,7 @@ test("CI only associates path-compatible dynamic references with actual candidat
   put("src/pages/side.ts","export const side=1;");
   const r=check(1,"--ci");
   assert.equal(r.errors,5);
-  const lines=f=>r.findings.find(x=>x.file===f).possibleReferences?.map(x=>x.line);
+  const lines=(f:string)=>r.findings.find(x=>x.file===f)?.possibleReferences?.map(x=>x.line);
   assert.deepEqual(lines("images/cat.png"),[3]);
   assert.deepEqual(lines("public/images/fox.png"),[4]);
   assert.equal(lines("images/cat.jpg"),undefined);
@@ -1166,10 +1212,10 @@ test("export preview and explicit application preserve internal type usage, runt
   const read=()=>readFileSync(join(cwd,file),"utf8");
   const typecheck=()=>execFileSync(process.execPath,[join(here,"../node_modules/typescript/bin/tsc"),
     "--noEmit","--skipLibCheck","--strict","--allowImportingTsExtensions","--module","nodenext","src/main.ts"],{cwd});
-  const fix="--fix-exports="+file;
-  const preview=check(0,"--preview-exports="+file);
+  const fix=`--fix-exports=${file}` as const;
+  const preview=check(0,`--preview-exports=${file}`);
   assert.equal(preview.applied,false);
-  assert.deepEqual(preview.edits.map(x=>[x.name,x.line]),[["EpisodePlayback",1],["hidden",3],["helper",4]]);
+  assert.deepEqual(preview.edits?.map(x=>[x.name,x.line]),[["EpisodePlayback",1],["hidden",3],["helper",4]]);
   const before=inspect(1,"--ci").findings;
   assert.deepEqual(before.filter(x=>x.category!=="local").map(x=>x.detail).sort(),["EpisodePlayback","helper","hidden"]);
   assert.equal(read(),text);
@@ -1189,7 +1235,7 @@ test("export fix refuses last TS marker, public APIs, re-exports, dynamic consum
   const src="src/lib.ts",option="--fix-exports="+src;
   const main='import {live} from "./lib.ts";';
   const safe='export const x=1;export const live=x;';
-  const reject=(...args)=>{
+  const reject=(...args:string[])=>{
     const before=readFileSync(join(cwd,src));
     const r=spawnSync(native,["--project",...args],{cwd,encoding:"utf8",env:localEnv});
     assert.equal(r.status,2,r.stdout);
@@ -1206,7 +1252,7 @@ test("export fix refuses last TS marker, public APIs, re-exports, dynamic consum
     [main,"export interface T{} export interface T{} export const live=1;",{}],
     [main+" import(path);",safe,{}],[main+" import.meta.glob('./*');",safe,{}],
     [main+" import * as ns from './lib.ts';",safe,{}],
-  ]){
+  ] as const){
     put("package.json",JSON.stringify({...pkg,...change}));put(src,lib);put("src/main.ts",entry);
     execFileSync("git",["add","."],{cwd});
     const error=reject(option);
@@ -1247,7 +1293,7 @@ test("生成予定の名前と実ファイルの状態を区別し、未解決 i
     'write(".worker/assets.js",`export const assets=new Map(${JSON.stringify(entries)});\\n`);'
   ].join("\n");
   put("scripts/build.mjs",writer);
-  const args=["--ci","--verify-outputs"];
+  const args=["--ci","--verify-outputs"] as const;
   const before=check(1,...args);
   const output=before.possibleOutputs[0];
   assert.deepEqual(output,{file:"server/worker.ts",specifier:"../.worker/assets",output:".worker/assets.js",
@@ -1286,12 +1332,12 @@ test("内部利用の行は同じ束縛だけを集計し、同名の引数や�
   put("lib.ts",["export type T=string;","export function reply(){}","const a:T='';",
     "function f(reply:()=>void){reply()}","reply();reply();","reply();"].join("\r\n"));
   const {findings}=check(1,"--ci");
-  assert.deepEqual(findings.find(x=>x.detail==="T").localUseLines,[3]);
-  assert.deepEqual(findings.find(x=>x.detail==="reply").localUseLines,[5,6]);
+  assert.deepEqual(findings.find(x=>x.detail==="T")?.localUseLines,[3]);
+  assert.deepEqual(findings.find(x=>x.detail==="reply")?.localUseLines,[5,6]);
 });
 
-test("引用符の有無にかかわらず明示されたアイコンだけを JS・Rust・CI で追跡する",t=>{
-  const {cwd,put,check,inspect}=project(t);
+test("引用符の有無にかかわらず明示されたアイコンだけを Rust・CI で追跡する",t=>{
+  const {put,check,inspect}=project(t);
   put("package.json",'{"scripts":{"build":"vite build"}}');
   for(const dir of ["public","static"]){
     for(const name of ["brand.png","spare.png","favicon.ico"])put(dir+"/"+name);
@@ -1302,16 +1348,11 @@ test("引用符の有無にかかわらず明示されたアイコンだけを J
       put("index.html",`<link rel=icon href=${quote}/brand.png${quote}>`);
       const graph=check(1);
       const ci=inspect(1,"--ci");
-      const js=spawnSync(process.execPath,[join(here,"../src/cli.mjs"),"--strict-assets"],{cwd,encoding:"utf8"});
-      assert.equal(js.status,1,js.stderr);
-      const assets=JSON.parse(js.stdout).assets;
       const expected=["public","static"].flatMap(d=>["brand.png","spare.png","favicon.ico"].map(n=>d+"/"+n))
         .filter(file=>file!==dir+"/brand.png").sort();
-      assert.deepEqual(assets.unusedSuspects,expected);
       assert.deepEqual(graph.unused,expected);
       assert.deepEqual(ci.findings.filter(x=>x.category==="files").map(x=>x.file).sort(),expected);
       if(dir){
-        assert.equal(assets.used[dir+"/brand.png"].at(-1).file,dir+"/brand.png");
         assert.ok(graph.edges.some(([from,to,why])=>from==="index.html" && to===dir+"/brand.png" && why==="HTML"));
       }
     }
@@ -1335,14 +1376,10 @@ test("Git の除外は追跡外の相対 import だけに適用し、未生成�
     'import "./out/required.js";','import "../.wroker/assets";','import "./local.js";'
   ].join("\n"));
   execFileSync("git",["add","."],{cwd});
-  const js=()=>{
-    const p=spawnSync(process.execPath,[join(here,"../src/cli.mjs"),"--strict-assets"],{cwd,encoding:"utf8"});
-    assert.equal(p.status,1,p.stderr);
-    return JSON.parse(p.stdout);
-  };
+
   const ignored=["../.worker/assets","./out/ignored file.js"].sort();
   const missing=["./out/required.js","../.wroker/assets","./local.js"].sort();
-  const names=items=>items.map(x=>x.specifier).sort();
+  const names=(items:{specifier:string}[])=>items.map(x=>x.specifier).sort();
   for(const present of [false,true]){
     if(present){
       put(".worker/assets.js","invalid JavaScript !");
@@ -1350,15 +1387,12 @@ test("Git の除外は追跡外の相対 import だけに適用し、未生成�
       put("server/local.js","export const local=1;");
     }
     const r=inspect(1,"--ci");
+    assert.ok(r.gitIgnoredImports);
     assert.deepEqual(names(r.gitIgnoredImports),ignored);
     assert.deepEqual(r.findings.filter(x=>x.category==="unresolved").map(x=>x.detail).sort(),missing);
     assert.ok(r.findings.some(x=>x.file==="server/old.ts" && x.category==="files"));
     const projectReport=inspect(1);
     assert.deepEqual(projectReport.staticImports.unresolved.map(x=>x[1]).sort(),missing);
-    const {assets,modules}=js();
-    assert.ok(assets.unusedSuspects.includes("server/old.ts"));
-    assert.deepEqual(names(modules.gitIgnoredImports),ignored);
-    assert.deepEqual(names(modules.unresolvedImportCandidates),missing);
   }
 });
 
@@ -1407,7 +1441,7 @@ test("非公開 Vite で内部の辞書に使う型だけを非公開にし、�
 });
 
 test("Vite の公開 API・最後のモジュール識別子・未確定の利用先・除外は変更しない",t=>{
-  for(const change of [
+  const cases:Inputs[]=[
     {"package.json":JSON.stringify({...vitePackage,private:false})},
     {"package.json":JSON.stringify({...vitePackage,exports:"./src/lib.ts"})},
     {"vite.config.ts":"export default {plugins:[custom()]};"},
@@ -1419,7 +1453,8 @@ test("Vite の公開 API・最後のモジュール識別子・未確定の利�
      "src/lib.ts":viteFiles["src/lib.ts"].slice(6)},
     {".unused-check-ignore":"types=Progress src/lib.ts # shared contract"},
     {"src/lib.ts":"// unused-check:ignore-file shared contract\n"+viteFiles["src/lib.ts"]}
-  ]){
+  ];
+  for(const change of cases){
     const {run,unchanged}=committed(t,{...viteFiles,...change});
     const r=run("--autofix");
     assert.ok(r.status===2 || (r.status===0 && !JSON.parse(r.stdout).applied),r.stdout);
@@ -1473,9 +1508,9 @@ test("React の静的入口から使う型別名だけを変更し、実行時�
 });
 
 test("React でも外部公開・未知の入力・除外・最後の識別子を保護する",t=>{
-  const manifest=changes=>({"package.json":JSON.stringify({...reactManifest,...changes})});
+  const manifest=(changes:object)=>({"package.json":JSON.stringify({...reactManifest,...changes})});
   const entry=reactApp["src/start.tsx"];
-  for(const change of [
+  const cases:Inputs[]=[
     manifest({private:false}),manifest({exports:"./src/state.ts"}),
     manifest({scripts:{...reactManifest.scripts,prebuild:"node generator.js"}}),
     manifest({devDependencies:{...reactManifest.devDependencies,transform:"1.0.0"}}),
@@ -1487,7 +1522,8 @@ test("React でも外部公開・未知の入力・除外・最後の識別子�
     {"src/state.ts":reactApp["src/state.ts"].replace("export function","function"),"src/start.tsx":entry.replace('import { read }','import').replace("read().size","0")},
     {".unused-check-ignore":"src/state.ts # 外部の型利用"},
     {"src/state.ts":reactApp["src/state.ts"]+"// unused-check:ignore-file 外部の型利用"}
-  ]){
+  ];
+  for(const change of cases){
     const {run,unchanged}=committed(t,{...reactApp,...change},false);
     const result=run("--autofix");
     if(result.status===0)assert.deepEqual(JSON.parse(result.stdout).changes,[]);
@@ -1514,7 +1550,7 @@ test("Vite の開発サーバー・出力フックと入力変換を区別する
     [config.replace("generateBundle","resolveId"),server,false],
     [config.replace('type:"asset"','type:"chunk"'),server,false],
     [config.replace("plugins:",'build:{lib:{}},plugins:'),server,false],
-  ]){
+  ] as const){
     const {run,unchanged}=committed(t,{...reactApp,"vite.config.ts":vite,"server/local.ts":plugin},false);
     const preview=run("--preview");
     assert.equal(preview.status,allowed?0:2,preview.stderr||preview.stdout);
@@ -1565,7 +1601,7 @@ test("設定とテストが使う関数を残し、内部で直接呼ぶ補助�
 
 test("同名の束縛・間接利用・外部公開・不明な入口を持つサーバー関数は変更しない",t=>{
   const file=helperApp[helperPath],config=helperApp["vite.config.ts"],unit=helperApp["server/check.test.ts"];
-  for(const change of [
+  const cases:Inputs[]=[
     {[helperPath]:file.replace("return valid","{ const valid = () => false; valid(); } return valid")},
     {[helperPath]:file.replace("return valid","const callback=valid; return callback")},
     {[helperPath]:file.replace("export async","async")},
@@ -1580,7 +1616,8 @@ test("同名の束縛・間接利用・外部公開・不明な入口を持つ�
     {"package.json":JSON.stringify({...JSON.parse(helperApp["package.json"]),exports:"./server/check.ts"})},
     {".unused-check-ignore":helperPath+" # 外部ツールが参照"},
     {[helperPath]:"// unused-check:ignore-file 外部利用\n"+file}
-  ]){
+  ];
+  for(const change of cases){
     const {run,unchanged}=committed(t,{...helperApp,...change},false);
     const result=run("--autofix");
     if(result.status===0)assert.deepEqual(JSON.parse(result.stdout).changes,[]);
@@ -1589,7 +1626,7 @@ test("同名の束縛・間接利用・外部公開・不明な入口を持つ�
   }
 });
 
-const workflowApp={
+const workflowApp:Record<string,string>={
   "package.json":JSON.stringify({type:"module",private:true}),
   "src/main.ts":"const ready=true;",
   "index.html":'<script type="module" src="/src/main.ts"></script>',
@@ -1604,7 +1641,7 @@ test("通常のワークフローとテストからたどれる別々の補助�
   assert.equal(inspect(1,"--ci").errors,2);
   const plan=inspect(0,"--preview");
   unchanged();
-  assert.deepEqual(plan.changes.map(c=>c.edits[0].name).sort(),["normalize","valid"]);
+  assert.deepEqual(plan.changes.map(c=>c.edits?.[0].name).sort(),["normalize","valid"]);
   assert.deepEqual(inspect(0,"--autofix"),{...plan,applied:true});
   for(const c of plan.changes){
     assert.equal(c.action,"remove-export");
@@ -1617,7 +1654,7 @@ test("通常のワークフローとテストからたどれる別々の補助�
 
 test("公開・動的な利用・除外・入口や束縛の不一致はワークフロー修正全体を止める",t=>{
   const cli=workflowApp["tools/run.mjs"],file="tools/lib/validate.mjs",source=workflowApp[file];
-  for(const change of [
+  const cases:Inputs[]=[
     {"package.json":JSON.stringify({private:true,type:"module",exports:"./tools/lib/validate.mjs"})},
     {"package.json":JSON.stringify({private:false,type:"module"})},
     {"tools/run.mjs":cli.replace("import.meta.main","true")},
@@ -1631,7 +1668,8 @@ test("公開・動的な利用・除外・入口や束縛の不一致はワー�
     {[file]:"// unused-check:ignore-file 外部から利用\n"+source},
     {".unused-check-ignore":file+" # 外部から利用"},
     {"vite.config.ts":"export default {plugins:[custom()]};"}
-  ]){
+  ];
+  for(const change of cases){
     const {run,unchanged}=committed(t,{...workflowApp,...change},false);
     const out=run("--autofix");
     if(out.status===0)assert.deepEqual(JSON.parse(out.stdout).changes,[]);
@@ -1661,7 +1699,7 @@ test("外部ツールのパス解決と動的なモジュール利用を区別�
 
 const workerPackage={...reactManifest,scripts:{build:"vite build && node scripts/pack.mjs",test:"vitest run tests",typecheck:"tsc --noEmit"},
   devDependencies:{...reactManifest.devDependencies,vitest:"1.0.0"}};
-const workerApp={
+const workerApp:Record<string,string>={
   ...reactApp,
   "src/state.ts":reactApp["src/state.ts"].slice(7),
   "package.json":JSON.stringify(workerPackage),
@@ -1705,7 +1743,7 @@ test("Worker とテストが生成するクラスの内部呼び出しと公開�
 
 test("Worker の生成契約、クラス外の利用、公開範囲、動的参照が不確かなら変更しない",t=>{
   const file="server/routes.ts",code=workerApp[file],pack=workerApp["scripts/pack.mjs"],vite=workerApp["vite.config.ts"];
-  for(const change of [
+  const cases:Inputs[]=[
     {"package.json":JSON.stringify({...workerPackage,exports:"./server/routes.ts"})},
     {"wrangler.jsonc":JSON.stringify({main:".output/other.mjs"})},
     {"scripts/pack.mjs":pack.replace("writeFileSync(\"","if(flag) writeFileSync(\"")},
@@ -1727,7 +1765,8 @@ test("Worker の生成契約、クラス外の利用、公開範囲、動的参�
     {"src/start.tsx":workerApp["src/start.tsx"]+"import(name);"},
     {"src/start.tsx":workerApp["src/start.tsx"]+'import.meta.glob("../server/*.ts");'},
     {".unused-check-ignore":file+" # 外部利用"}
-  ]){
+  ];
+  for(const change of cases){
     const {run,unchanged}=committed(t,{...workerApp,...change},false);
     const result=run("--autofix");
     if(result.status===0)assert.deepEqual(JSON.parse(result.stdout).changes,[]);
@@ -1783,7 +1822,7 @@ test("React の型専用ファイルを識別し、使用中の型を保護す�
 });
 test("型の外部利用や暗黙の入口、動的探索、除外が疑われる構成を保護する",t=>{
   const file="src/unused-record.ts",entry="src/start.tsx",start=isolatedTypes[entry];
-  for(const change of [
+  const cases:Inputs[]=[
     {"package.json":JSON.stringify({...reactManifest,private:false})},
     {"package.json":JSON.stringify({...reactManifest,types:file})},
     {"src/test.ts":isolatedTypes[file],[file]:"export type Placeholder = { key: number };"},
@@ -1798,10 +1837,11 @@ test("型の外部利用や暗黙の入口、動的探索、除外が疑われ�
     {[file]:"// generated\n"+isolatedTypes[file]},
     {[file]:"// unused-check:ignore-file external\n"+isolatedTypes[file]},
     {".unused-check-ignore":file+" # 別のツールで利用"}
-  ]){
+  ];
+  for(const change of cases){
     const {run,unchanged}=committed(t,{...isolatedTypes,...change},false);
     const result=run("--autofix");
-    assert.ok([0,2].includes(result.status),result.stderr);
+    assert.ok(result.status===0 || result.status===2,result.stderr);
     unchanged();
   }
 });
@@ -1840,7 +1880,7 @@ test("Vite の孤立した PNG と CSS だけを削除し、直接・間接・�
   assert.deepEqual(report.findings.filter(x=>x.category==="cssClass").map(x=>x.detail),["live"]);
   const plan=inspect(0,"--preview");
   assert.deepEqual(plan.changes.map(x=>x.file).sort(),files);
-  assert.ok(plan.changes.every(x=>x.action==="delete" && x.reason.includes("src/main.ts")));
+  assert.ok(plan.changes.every(x=>x.action==="delete" && x.reason?.includes("src/main.ts")));
   unchanged();
   assert.deepEqual(inspect(0,"--autofix"),{...plan,applied:true});
   assert.deepEqual(git("diff","--name-only").trim().split(/\r?\n/),files);
@@ -1862,7 +1902,7 @@ test("Vite の資材を参照に切り替えると削除案からも消える",t
 
 test("Vite の公開先・動的利用・依存・除外が不明なら資材をまとめて保護する",t=>{
   const entry="src/main.ts",start=assetProject[entry],style="src/assets/spare.css";
-  for(const changes of [
+  const cases:Inputs[]=[
     {"package.json":JSON.stringify({...vitePackage,private:false})},
     {"package.json":JSON.stringify({...vitePackage,exports:"./src/assets/spare.css"})},
     {"vite.config.ts":'export default {publicDir:"src/assets"}'},
@@ -1880,7 +1920,8 @@ test("Vite の公開先・動的利用・依存・除外が不明なら資材を
     {[style]:'@import "./live.css";'},
     {[style]:'/* unused-check:ignore-file 別のビルドで利用 */ .old { color: red; }'},
     {".unused-check-ignore":"src/assets/spare.png # 手動で利用"}
-  ]){
+  ];
+  for(const changes of cases){
     const {run,unchanged}=committed(t,{...assetProject,...changes},false);
     assert.equal(run("--autofix").status,2,JSON.stringify(changes));
     unchanged();
@@ -1937,7 +1978,7 @@ test("SVG の href と xlink:href、CSS の間接利用は残し、孤立した 
 
 test("複雑な SVG でも参照の根拠を残し、未知の参照・外部公開・除外では削除しない",t=>{
   const file="src/assets/old.svg",css="src/assets/live.css",config="vite.config.ts";
-  for(const change of [
+  const cases:Inputs[]=[
     {"src/assets/sprite.svg":sprites["src/assets/sprite.svg"].replace("</svg>",'<path fill="url(./paint.svg#ink)"/></svg>'),"src/assets/paint.svg":dotSvg},
     {[file]:'<svg><script>fetch(name)</script></svg>'},
     {[file]:'<svg><use href="./missing.svg#id"/></svg>'},
@@ -1954,7 +1995,8 @@ test("複雑な SVG でも参照の根拠を残し、未知の参照・外部公
     {[config]:'export default {publicDir:false,plugins:[custom()]};'},
     {"package.json":JSON.stringify({...vitePackage,exports:"./src/assets/old.svg"})},
     {".unused-check-ignore":file+" # 外部参照"}
-  ]){
+  ];
+  for(const change of cases){
     const {inspect,run,unchanged}=committed(t,{...sprites,...change},false);
     if(change["src/assets/paint.svg"])assert.ok(inspect(1).edges.some(([a,b])=>a==="src/assets/sprite.svg" && b==="src/assets/paint.svg"));
     assert.equal(run("--autofix").status,2,JSON.stringify(change));
@@ -1989,7 +2031,7 @@ test("--files はファイルと不正な除外だけで判定し、他分類の
   put("src/lib.ts","export const spare=1;");
   const full=check(1,"--ci");
   assert.deepEqual(full.findings.map(x=>x.category).sort(),["exports","unresolved"]);
-  function run(status,...args){
+  function run(status:number,...args:string[]){
     execFileSync("git",["add","."],{cwd});
     const result=spawnSync(native,["--files",...args],{cwd,encoding:"utf8",env:localEnv});
     assert.equal(result.status,status,result.stderr||result.stdout);
@@ -2000,7 +2042,7 @@ test("--files はファイルと不正な除外だけで判定し、他分類の
   put("src/orphan.ts","export const extra=1;");
   put("src/spare.png","asset");
   put(".unused-check-ignore","exports=spare src/lib.ts # 外部利用");
-  const files=JSON.parse(run(1));
+  const files:Report=JSON.parse(run(1));
   assert.equal(files.scope,"files");
   assert.equal(files.errors,2);
   assert.equal(files.ignores[0].matches,1);
@@ -2011,16 +2053,15 @@ test("--files はファイルと不正な除外だけで判定し、他分類の
   put("src/main.ts",'import "./lib"; import "./orphan"; import "./spare.png";');
   assert.equal(JSON.parse(run(0)).errors,0);
   put(".unused-check-ignore","src/lib.ts");
-  assert.deepEqual(JSON.parse(run(1)).findings.map(x=>x.category),["ignore"]);
+  assert.deepEqual((JSON.parse(run(1)) as Report).findings.map(x=>x.category),["ignore"]);
   put(".unused-check-ignore","src/lib.ts # 以前の入口");
   assert.equal(JSON.parse(run(0)).ignores[0].review,true);
   put("src/main.ts","const = ;");
   run(2);
 });
 
-test("ローカルの再利用ワークフローから複合アクションと Node 入口をたどる",async t=>{
-  const {analyze}=await import("../src/graph.mjs");
-  const {put,check,cwd}=project(t);
+test("ローカルの再利用ワークフローから複合アクションと Node 入口をたどる",t=>{
+  const {put,check}=project(t);
   const ci=".github/workflows/check.yml",reuse=".github/workflows/reuse.yaml";
   const composite=".github/actions/check/action.yml",dir=".github/actions/task/";
   put("package.json",'{"private":true}');
@@ -2044,14 +2085,13 @@ test("ローカルの再利用ワークフローから複合アクションと N
   const expected=[".github/actions/unused/action.yml",".github/workflows/unrelated.yml","dead.js","main.js"];
   const graph=check(1);
   assert.deepEqual(graph.unused,expected);
-  assert.deepEqual(analyze(cwd).unusedSuspects,expected);
   assert.deepEqual(check(1,"--files").findings.map(x=>x.file).sort(),expected);
   assert.ok(graph.edges.some(([from,to,why])=>from===ci&&to===reuse&&why==="workflow uses at line 4"));
   assert.ok(graph.edges.some(([from,to])=>from===composite&&to===dir+"action.yaml"));
   assert.ok(check(1,"--no-actions").unused.includes("mixed.js"));
   put(ci,"on: push\njobs:\n  check:\n    uses: ./../"+reuse);
   const detached=check(1).unused;
-  assert.deepEqual(detached,analyze(cwd).unusedSuspects);
+  assert.deepEqual(detached,[...expected,reuse,composite,dir+"action.yaml",dir+"pre.js",dir+"main.js",dir+"post.js","tools/check.mjs"].sort());
   for(const path of [reuse,composite,dir+"main.js","tools/check.mjs"])assert.ok(detached.includes(path));
 });
 
@@ -2071,9 +2111,8 @@ test("外部から呼び出せるワークフローは除外後も修正を許�
   }
 });
 
-test("Actions の cd はステップ内でだけ有効で、ジョブの既定から相対解決する",async t=>{
-  const {analyze}=await import("../src/graph.mjs");
-  const {put,check,cwd}=project(t);
+test("Actions の cd はステップ内でだけ有効で、ジョブの既定から相対解決する",t=>{
+  const {put,check}=project(t);
   const workflow=".github/workflows/ci.yml";
   put("package.json","{}");
   put(workflow,[
@@ -2087,14 +2126,12 @@ test("Actions の cd はステップ内でだけ有効で、ジョブの既定�
   for(const file of [...used,...unused])put(file,file.endsWith(".sh")?"exit 99":'throw Error("実行禁止")');
   const r=check(1);
   assert.deepEqual(r.unused,unused);
-  assert.deepEqual(analyze(cwd).unusedSuspects,unused);
   assert.deepEqual(check(1,"--files").findings.map(x=>x.file).sort(),unused);
   assert.ok(r.edges.some(([from,to,why])=>from===workflow&&to===used[0]&&why.includes("in app/tools")));
 });
 
-test("npm script の cd はパッケージ基準で、動的な移動や分岐でルートの同名ファイルを使わない",async t=>{
-  const {analyze}=await import("../src/graph.mjs");
-  const {put,check,cwd}=project(t);
+test("npm script の cd はパッケージ基準で、動的な移動や分岐でルートの同名ファイルを使わない",t=>{
+  const {put,check}=project(t);
   put("package.json",JSON.stringify({workspaces:["app"]}));
   put("app/package.json",JSON.stringify({name:"app",scripts:{
     run:"cd sub && cd tools && node check.js",
@@ -2104,12 +2141,10 @@ test("npm script の cd はパッケージ基準で、動的な移動や分岐�
   const unused=["app/check.js","app/check.sh","app/dead.js","check.js"];
   for(const file of [...unused,"app/sub/tools/check.js","tools/check.sh"])put(file);
   assert.deepEqual(check(1).unused,unused);
-  assert.deepEqual(analyze(cwd).unusedSuspects,unused);
   for(const cmd of ['cd "$RUNNER_TEMP" && node check.js',"cd ../escape && node check.js","cd app || node check.js","cd /tmp && node check.js","cd app; node check.js","cd app && node check.js || node check.js"]){
     put(".github/workflows/check.yml","on: push\njobs:\n  test:\n    steps:\n      - run: "+cmd);
     const r=check(1);
     assert.deepEqual(r.unused,unused,cmd);
-    assert.deepEqual(analyze(cwd).unusedSuspects,unused,cmd);
     assert.ok(r.unresolved.some(x=>x[2]==="unknown shell directory"),cmd);
   }
 });
@@ -2130,47 +2165,39 @@ test("動的な cd 単独は失敗にせず修正の根拠にも使わない",t=
   }
 });
 
-test("動的な作業場所と未解決の別名は単独で失敗せず、候補にだけ参照元を示す",async t=>{
-  const {analyze}=await import("../src/graph.mjs");
+test("動的な作業場所と未解決の別名は単独で失敗せず、候補にだけ参照元を示す",t=>{
   const workflow=".github/workflows/check.yml",target="tools/check.mjs";
   for(const [step,line,reason] of [
     ['run: cd "$TARGET_DIR" && node ./check.mjs',6,"unknown shell directory"],
     ['working-directory: ${{ env.TARGET_DIR }}\n        run: node check.mjs',7,"unknown workflow working-directory"],
     ['run: *missing',6,"unresolved workflow run alias"]
   ]){
-    const {cwd,put,check}=project(t);
+    const {put,check}=project(t);
     put("package.json",'{"private":true,"type":"module"}');
     put(workflow,"on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - "+step);
     assert.deepEqual(check(0).unresolved,[[workflow,line,reason]]);
     assert.deepEqual(check(0,"--ci").findings,[]);
     assert.deepEqual(check(0,"--files").findings,[]);
-    assert.deepEqual(analyze(cwd).unusedSuspects,[]);
     put(target,'throw Error("実行禁止");');
     const refs=step==="run: *missing"?undefined:[{file:workflow,line,kind:"script"}];
     const graph=check(1);
     assert.deepEqual(graph.unused,[target]);
     assert.deepEqual(graph.possibleReferences?.[target],refs);
-    for(const flag of ["--ci","--files"]){
+    for(const flag of ["--ci","--files"] as const){
       const {findings}=check(1,flag);
       assert.equal(findings.length,1);
       assert.equal(findings[0].file,target);
       assert.equal(findings[0].confidence,"review");
       assert.deepEqual(findings[0].possibleReferences,refs);
     }
-    const js=analyze(cwd);
-    assert.deepEqual(js.unusedSuspects,[target]);
-    assert.equal(js.possibleDynamicReferences[target]?.[0].line,refs?.[0].line);
-    assert.equal(js.possibleDynamicReferences[target]?.[0].file,refs?.[0].file);
     put(".unused-check-ignore",target+" # 動的な起動を確認済み");
     assert.deepEqual(check(0).diagnostics,[]);
-    assert.deepEqual(analyze(cwd).unusedSuspects,[]);
-    for(const flag of ["--ci","--files"])assert.equal(check(0,flag).ignores[0].matches,1);
+    for(const flag of ["--ci","--files"] as const)assert.equal(check(0,flag).ignores[0].matches,1);
     put("tools/uncheck.mjs","");
     put(target,'import "./uncheck.mjs";');
     put(".unused-check-ignore","files "+target+" # 動的な起動を確認済み");
     assert.deepEqual(check(1).unused,["tools/uncheck.mjs"]);
-    assert.deepEqual(analyze(cwd).unusedSuspects,["tools/uncheck.mjs"]);
-    for(const flag of ["--ci","--files"]){
+    for(const flag of ["--ci","--files"] as const){
       const {findings}=check(1,flag);
       assert.deepEqual(findings.map(x=>x.file),["tools/uncheck.mjs"]);
       assert.equal(findings[0].possibleReferences,undefined);
@@ -2200,27 +2227,23 @@ test("静的な作業場所は入口となり、動的な場合は除外後も�
   }
 });
 
-test("理由付きのパターンは対象候補だけに効き、無効な全件除外は拒否する",async t=>{
-  const {analyze}=await import("../src/graph.mjs");
-  const {put,check,cwd}=project(t);
+test("理由付きのパターンは対象候補だけに効き、無効な全件除外は拒否する",t=>{
+  const {put,check}=project(t);
   put("package.json","{}");
   put("tools/task.mjs","");
   put("spare.png","");
   put(".unused-check-ignore","** # すべて");
   assert.equal(check(1).diagnostics.length,1);
   assert.equal(check(1,"--ci").findings.length,3);
-  assert.deepEqual(analyze(cwd).unusedSuspects,["spare.png","tools/task.mjs"]);
   put(".unused-check-ignore","files tools/*.mjs # 外部処理\nuncertain:6 .github/workflows/ci.yml # 旧設定");
   assert.deepEqual(check(1).unused,["spare.png"]);
   const ci=check(1,"--ci");
   assert.deepEqual(ci.findings.map(x=>x.file),["spare.png"]);
   assert.deepEqual(ci.ignores.map(r=>r.review),[false,true]);
-  assert.deepEqual(analyze(cwd).unusedSuspects,["spare.png"]);
 });
 
-test("Docker アクションの定義だけを参照し、リモート画像や未到達の設定は使わない",async t=>{
-  const {analyze}=await import("../src/graph.mjs");
-  const {put,check,cwd}=project(t);
+test("Docker アクションの定義だけを参照し、リモート画像や未到達の設定は使わない",t=>{
+  const {put,check}=project(t);
   const workflow=".github/workflows/ci.yml",dir=".github/actions/build/",action=dir+"action.yaml";
   put("package.json",'{"private":true}');
   put(workflow,"on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/build");
@@ -2230,12 +2253,11 @@ test("Docker アクションの定義だけを参照し、リモート画像や�
     ["Dockerfile",paths[1]],["'./sub/Dockerfile.test' # 別の定義",paths[2]],
     ["docker://example.invalid/Dockerfile",null],["${{ inputs.image }}",null],
     ["../../../../Dockerfile",null],["entry.sh",null]
-  ]){
+  ] as const){
     put(action,"runs:\n  using: docker\n  image: "+image+"\n  entrypoint: entry.sh");
     const expected=paths.filter(f=>f!==target).sort();
     const r=check(1);
     assert.deepEqual(r.unused,expected,image);
-    assert.deepEqual(analyze(cwd).unusedSuspects,expected,image);
     assert.deepEqual(check(1,"--files").findings.map(x=>x.file).sort(),expected,image);
     if(target)assert.ok(r.edges.some(([from,to,why])=>from===action&&to===target&&why==="action Dockerfile at line 3"));
   }
@@ -2243,12 +2265,10 @@ test("Docker アクションの定義だけを参照し、リモート画像や�
   put(workflow,"on: push\njobs:\n  test:\n    steps:\n      - run: echo test");
   const detached=[action,...paths].sort();
   assert.deepEqual(check(1).unused,detached);
-  assert.deepEqual(analyze(cwd).unusedSuspects,detached);
 });
 
-test("ローカルアクションの定義がない場合だけ Dockerfile を直接たどる",async t=>{
-  const {analyze}=await import("../src/graph.mjs");
-  const {cwd,inspect,run,unchanged}=committed(t,{
+test("ローカルアクションの定義がない場合だけ Dockerfile を直接たどる",t=>{
+  const {inspect,run,unchanged}=committed(t,{
     "package.json":'{"private":true}',
     ".github/workflows/ci.yml":"on: push\njobs:\n  test:\n    steps:\n      - uses: ./.github/actions/build\n      - uses: ./.github/actions/second",
     ".github/actions/build/Dockerfile":"FROM scratch\nCOPY start.sh /start.sh",
@@ -2256,18 +2276,15 @@ test("ローカルアクションの定義がない場合だけ Dockerfile を�
     ".github/actions/second/dockerfile":"FROM scratch"
   },false);
   assert.deepEqual(inspect(0,"--ci").findings,[]);
-  assert.deepEqual(analyze(cwd).unusedSuspects,[]);
   assert.equal(inspect(1,"--no-actions").unused.length,4);
-  assert.equal(analyze(cwd,{githubActions:false}).unusedSuspects.length,4);
   for(const flag of ["--preview","--autofix"]){
     assert.equal(run(flag).status,2);
     unchanged();
   }
 });
 
-test("Docker アクションはビルド元の固定ファイルだけを COPY / ADD で参照する",async t=>{
-  const {analyze}=await import("../src/graph.mjs");
-  const {put,check,cwd}=project(t);
+test("Docker アクションはビルド元の固定ファイルだけを COPY / ADD で参照する",t=>{
+  const {put,check}=project(t);
   const dir=".github/actions/build/",base=dir+"sub/",docker=base+"Dockerfile.test";
   put("package.json",'{"private":true}');
   put(".github/workflows/ci.yml","on: push\njobs:\n  test:\n    steps:\n      - uses: ./.github/actions/build");
@@ -2278,9 +2295,8 @@ test("Docker アクションはビルド元の固定ファイルだけを COPY /
   const source=["FROM scratch","COPY ./run.sh /bin/run","add data.txt /data",
     "COPY --from=build stage /","ADD https://example.invalid/remote /","COPY $dynamic /","# COPY spare /"].join("\n");
   put(docker,source);
-  const compare=expected=>{
+  const compare=(expected:string[])=>{
     const report=check(1);
-    assert.deepEqual(analyze(cwd).unusedSuspects,expected);
     assert.deepEqual(report.unused,expected);
     assert.deepEqual(check(1,"--ci").findings.map(x=>x.file).sort(),expected);
   };
@@ -2293,9 +2309,8 @@ test("Docker アクションはビルド元の固定ファイルだけを COPY /
   compare([...inputs,...spare].sort());
 });
 
-test("npm と Actions の条件分岐では各枝のコマンドを追い、引用やコメントは追わない",async t=>{
-  const {analyze}=await import("../src/graph.mjs");
-  const {put,check,cwd}=project(t);
+test("npm と Actions の条件分岐では各枝のコマンドを追い、引用やコメントは追わない",t=>{
+  const {put,check}=project(t);
   const workflow=".github/workflows/ci.yml";
   put("package.json",JSON.stringify({private:true,scripts:{
     check:'if node test.mjs; then MODE=ci node ok.mjs; elif node retry.mjs; then bash retry.sh; else node fail.mjs; fi',
@@ -2310,26 +2325,22 @@ test("npm と Actions の条件分岐では各枝のコマンドを追い、引�
   for(const f of [...spare,"done.mjs","poll.mjs","ready.mjs","wait.sh","test.mjs","ok.mjs","retry.mjs","retry.sh","fail.mjs","first.mjs","second.mjs"])put(f,f.endsWith(".sh")?"exit 99":"throw Error()");
   const report=check(1);
   assert.deepEqual(report.unused,spare);
-  assert.deepEqual(analyze(cwd).unusedSuspects,spare);
   assert.ok(report.edges.some(([from,to])=>from===workflow&&to==="second.mjs"));
   put(".unused-check-ignore","files quoted.mjs # 例示用");
   assert.deepEqual(check(1,"--ci").findings.map(x=>x.file),["unused.mjs"]);
-  assert.deepEqual(analyze(cwd).unusedSuspects,["unused.mjs"]);
 });
 
-test("条件分岐の途中で移動先が不明なら同名ファイルを使用済みにせず修正も止める",async t=>{
+test("条件分岐の途中で移動先が不明なら同名ファイルを使用済みにせず修正も止める",t=>{
   const workflow=".github/workflows/check.yml";
   const cmd='if [ "$CI" ]; then cd "$TARGET" && node check.mjs; fi';
   for(const candidate of [false,true]){
-    const {cwd,run,inspect,unchanged}=committed(t,{...workflowApp,
+    const {run,inspect,unchanged}=committed(t,{...workflowApp,
       [workflow]:"on: push\njobs:\n  test:\n    steps:\n      - run: "+cmd,
       ...(candidate?{"tools/check.mjs":"throw Error()"}:{})
     },false);
     const r=inspect(candidate?1:0,"--files");
-    const {analyze}=await import("../src/graph.mjs");
-    assert.deepEqual(analyze(cwd).unusedSuspects,candidate?["tools/check.mjs"]:[]);
     assert.deepEqual(r.findings.map(x=>x.file),candidate?["tools/check.mjs"]:[]);
-    if(candidate)assert.equal(r.findings[0].possibleReferences[0].file,workflow);
+    if(candidate)assert.equal(r.findings[0].possibleReferences?.[0].file,workflow);
     for(const flag of ["--preview","--autofix"]){
       const result=run(flag);
       assert.equal(result.status,2);
@@ -2339,9 +2350,8 @@ test("条件分岐の途中で移動先が不明なら同名ファイルを使�
   }
 });
 
-test("条件付き imports は宣言順・要求種別・未使用キーを分けて判定する",async t=>{
-  const {analyze}=await import("../src/graph.mjs");
-  const {put,check,cwd}=project(t);
+test("条件付き imports は宣言順・要求種別・未使用キーを分けて判定する",t=>{
+  const {put,check}=project(t);
   const imports={
     "#a":{import:{development:"./dev.js",default:"./a.js"},default:"./other.js"},
     "#b":{default:"./b.js",import:"./other.js"},
@@ -2356,31 +2366,26 @@ test("条件付き imports は宣言順・要求種別・未使用キーを分�
   for(const f of ["a.js","b.js","c.cjs","other.js","dev.js"])put(f);
   put("d.d.ts","export type D=number;");
   const expected=["dev.js","other.js"];
-  const r=check(1),js=analyze(cwd);
+  const r=check(1);
   assert.deepEqual(r.unused,expected);
-  assert.deepEqual(js.unusedSuspects,expected);
   assert.deepEqual(r.staticImports.subpaths,["#unused"]);
-  assert.deepEqual(js.unusedSubpaths.map(x=>x.name),["#unused"]);
   assert.deepEqual(check(1,"--ci").findings.filter(x=>x.category==="subpaths").map(x=>x.detail),["#unused"]);
   put(".unused-check-ignore","subpaths=#unused package.json # 外部ビルド用");
   assert.deepEqual(check(1,"--ci").findings.map(x=>x.file).sort(),expected);
 });
 
-test("ワークスペースの条件付きキーをルートと混同せず別条件のファイルを変更しない",async t=>{
-  const {analyze}=await import("../src/graph.mjs");
+test("ワークスペースの条件付きキーをルートと混同せず別条件のファイルを変更しない",t=>{
   const imports={"#env":{development:"./dev.js",default:"./prod.js"}};
-  const {cwd,inspect,run,unchanged}=committed(t,{
+  const {inspect,run,unchanged}=committed(t,{
     "package.json":JSON.stringify({private:true,type:"module",main:"index.js",imports,workspaces:["packages/*"]}),
     "index.js":'import "#env";',"dev.js":"export const spare=1;","prod.js":"",
     "packages/lib/package.json":JSON.stringify({name:"lib",imports,main:"main.js"}),
     "packages/lib/main.js":'import "./prod.js";',"packages/lib/prod.js":"","packages/lib/dev.js":""
   },false);
-  const report=inspect(1),js=analyze(cwd);
+  const report=inspect(1);
   assert.deepEqual(report.staticImports.subpaths,[]);
   assert.deepEqual(report.workspaceImports["packages/lib/package.json"].subpaths,["#env"]);
-  assert.deepEqual(js.unusedSubpaths.map(x=>x.file),["packages/lib/package.json"]);
   assert.deepEqual(report.unused,["dev.js","packages/lib/dev.js"]);
-  assert.deepEqual(js.unusedSuspects,report.unused);
   assert.deepEqual(inspect(1,"--condition=development").unused,["packages/lib/dev.js","prod.js"]);
   for(const flag of ["--preview","--autofix"]){
     assert.equal(run(flag).status,2);
@@ -2388,12 +2393,11 @@ test("ワークスペースの条件付きキーをルートと混同せず別�
   }
 });
 
-test("imports は完全一致と最も具体的なパターンを優先し、選ばれなかったキーだけを報告する",async t=>{
-  const {analyze}=await import("../src/graph.mjs");
+test("imports は完全一致と最も具体的なパターンを優先し、選ばれなかったキーだけを報告する",t=>{
   const imports={"#lib/*":"./wide/*.js","#lib/ui/*":"./ui/*.js",
     "#lib/ui/*.js":{import:"./src/*.js",default:"./other/*.js"},"#lib/ui/exact.js":"./exact.js",
     "#lib/ui/blocked.js":null};
-  const {cwd,inspect,run,unchanged,put,check}=committed(t,{
+  const {inspect,run,unchanged,put,check}=committed(t,{
     "package.json":JSON.stringify({type:"module",private:true,main:"index.js",imports}),
     "index.js":'import "#lib/ui/nested/x.js";import "#lib/ui/exact.js";',
     "exact.js":"","src/nested/x.js":"","src/exact.js":"","src/blocked.js":"",
@@ -2401,11 +2405,9 @@ test("imports は完全一致と最も具体的なパターンを優先し、選
   },false);
   const keys=["#lib/*","#lib/ui/*"];
   const files=["other/nested/x.js","src/blocked.js","src/exact.js","ui/nested/x.js.js","wide/ui/nested/x.js.js"];
-  const r=inspect(1),js=analyze(cwd);
+  const r=inspect(1);
   assert.deepEqual(r.unused,files);
-  assert.deepEqual(js.unusedSuspects,files);
   assert.deepEqual(r.staticImports.subpaths,keys);
-  assert.deepEqual(js.unusedSubpaths.map(x=>x.name),keys);
   for(const flag of ["--preview","--autofix"]){
     assert.equal(run(flag).status,2);
     unchanged();
@@ -2417,7 +2419,6 @@ test("imports は完全一致と最も具体的なパターンを優先し、選
   put("index.js",'import "#lib/ui/blocked.js";');
   const blocked=check(1);
   assert.ok(blocked.unused.includes("src/blocked.js"));
-  assert.ok(analyze(cwd).unusedSuspects.includes("src/blocked.js"));
   assert.equal(blocked.staticImports.unresolved[0][1],"#lib/ui/blocked.js");
 });
 
@@ -2438,33 +2439,35 @@ test("参照元を調べてもテスト利用は未使用にならず、内部�
   const {inspect,run,unchanged,put,check}=committed(t,files,false);
   const {usage,...ordinary}=inspect(0,"--usage");
   assert.deepEqual(ordinary,inspect(0));
-  const classes=items=>Object.fromEntries(items.map(x=>[x.name,x.classification]));
+  const classes=(items:{name:string;classification:string}[])=>Object.fromEntries(items.map(x=>[x.name,x.classification]));
   assert.deepEqual(classes(usage.exports),{prod:"production",Gateway:"shared",memoryGateway:"testOnly"});
   const mock=usage.exports.find(x=>x.name==="memoryGateway");
+  assert.ok(mock);
   assert.equal(mock.line,4);
   assert.deepEqual(mock.sources,[{file:"tests/api.test.ts",line:2,roles:["test"]}]);
   assert.deepEqual(classes(usage.dependencies),{live:"production",mock:"testOnly",common:"shared",builder:"development",vitest:"testOnly"});
-  assert.equal(usage.dependencies.find(x=>x.name==="mock").group,"dependencies");
+  assert.equal(usage.dependencies.find(x=>x.name==="mock")?.group,"dependencies");
   assert.deepEqual(inspect(0,"--ci").findings,[]);
   for(const mode of ["--ci","--files","--preview","--autofix"])assert.equal(run("--usage",mode).status,2);
   for(const mode of ["--preview","--autofix"])assert.equal(run(mode).status,2);
   unchanged();
   put("server/api.ts",files["server/api.ts"]+"\nmemoryGateway();");
   const internal=check(0,"--usage").usage.exports.find(x=>x.name==="memoryGateway");
+  assert.ok(internal);
   assert.deepEqual(internal.importRoles,["test"]);
   assert.deepEqual(internal.localUseLines,[5]);
   assert.equal(internal.classification,"shared");
   put("server/api.ts","export "+files["server/api.ts"]+"\nexport const dead=1;");
   const {findings}=check(1,"--ci");
   assert.deepEqual(findings.map(x=>x.detail).sort(),["dead","reply"]);
-  assert.deepEqual(findings.find(x=>x.detail==="reply").localUseLines,[2]);
+  assert.deepEqual(findings.find(x=>x.detail==="reply")?.localUseLines,[2]);
   put("app.ts",files["app.ts"]+'function f(memoryGateway){memoryGateway()} consume(f);');
   assert.equal(classes(check(0,"--usage").usage.exports).memoryGateway,"testOnly");
 });
 
 test("公開・間接参照や用途不明の入口からテスト専用と推定しない",t=>{
   const files=usageFixture();
-  for(const changes of [
+  const cases:Inputs[]=[
     {"package.json":JSON.stringify({...JSON.parse(files["package.json"]),private:false})},
     {"package.json":JSON.stringify({private:true,scripts:{start:"node tests/api.test.ts",test:"vitest run tests"}})},
     {"app.ts":files["app.ts"]+'import * as api from "./server/api";api.memoryGateway()'},
@@ -2472,9 +2475,10 @@ test("公開・間接参照や用途不明の入口からテスト専用と推�
     {"app.ts":files["app.ts"]+'void import("./server/api")'},
     {"package.json":JSON.stringify({...JSON.parse(files["package.json"]),bin:"app.ts"})},
     {"index.html":"", "package.json":JSON.stringify({...JSON.parse(files["package.json"]),main:"app.ts"})}
-  ]){
+  ];
+  for(const changes of cases){
     const {inspect}=committed(t,{...files,...changes},false);
-    assert.equal(inspect(0,"--usage").usage.exports.find(x=>x.name==="memoryGateway").classification,"unknown");
+    assert.equal(inspect(0,"--usage").usage.exports.find(x=>x.name==="memoryGateway")?.classification,"unknown");
   }
 });
 
@@ -2488,9 +2492,9 @@ test("Worker の生成先とビルドが一致しても再公開の可能性を�
   put("api.ts","export class Gateway{}");
   put("tests/api.test.ts",'import {Gateway} from "../api";import {Store} from "../worker";new Store();new Gateway()');
   const {usage}=check(0,"--usage");
-  assert.equal(usage.entries.find(x=>x.writer==="build.mjs").file,"worker.ts");
-  assert.equal(usage.exports.find(x=>x.name==="Gateway").classification,"shared");
-  assert.equal(usage.exports.find(x=>x.name==="Store").classification,"unknown");
+  assert.equal(usage.entries.find(x=>x.writer==="build.mjs")?.file,"worker.ts");
+  assert.equal(usage.exports.find(x=>x.name==="Gateway")?.classification,"shared");
+  assert.equal(usage.exports.find(x=>x.name==="Store")?.classification,"unknown");
   manifest.scripts.build="node other.mjs";
   put("package.json",JSON.stringify(manifest));
   assert.ok(!check(1,"--usage").usage.entries.some(x=>x.writer));
@@ -2528,8 +2532,8 @@ const ui=<section className={panel ? "compact" : "methods"} id={"panel"}>
   assert.deepEqual(rows.filter(x=>x.status==="candidate").map(x=>[x.kind,x.name]),[["class","stale"],["id","later"],["id","stale"]]);
   assert.deepEqual(rows.filter(x=>x.status==="referenced").map(x=>x.name).sort(),
     "methods compact done soon news-notice empty panel added second removed checked base mode-a mode-b starter two-way embedded top direct app".split(" ").sort());
-  assert.deepEqual(rows.find(x=>x.name==="compact").sources[0],{file:"main.tsx",line:2,via:"classList"});
-  assert.equal(rows.find(x=>x.name==="embedded").line,2);
+  assert.deepEqual(rows.find(x=>x.name==="compact")?.sources[0],{file:"main.tsx",line:2,via:"classList"});
+  assert.equal(rows.find(x=>x.name==="embedded")?.line,2);
   for(const mode of ["--autofix","--preview","--ci","--files"])assert.equal(run("--css",mode).status,2);
   unchanged();
   put("other.html",'<div class="stale" id="later"></div>');
@@ -2538,7 +2542,7 @@ const ui=<section className={panel ? "compact" : "methods"} id={"panel"}>
   assert.deepEqual(other.css,css);
   assert.ok(other.unused.includes("unused.css"));
   put("main.tsx",files["main.tsx"]+';el.classList.add("stale");');
-  assert.equal(check(1,"--css").css.definitions.find(x=>x.name==="stale"&&x.kind==="class").status,"referenced");
+  assert.equal(check(1,"--css").css.definitions.find(x=>x.name==="stale"&&x.kind==="class")?.status,"referenced");
 });
 
 test("CSS の動的な補間と外部参照は保留し、ファイル除外と CI は独立させる",t=>{
@@ -2554,7 +2558,7 @@ test("CSS の動的な補間と外部参照は保留し、ファイル除外と 
   put("main.css",'@import "https://example.invalid/reset.css";.known,#external{}');
   const external=check(0,"--css").css;
   assert.deepEqual(external.incomplete,["main.css"]);
-  assert.equal(external.definitions.find(x=>x.name==="external").status,"unknown");
+  assert.equal(external.definitions.find(x=>x.name==="external")?.status,"unknown");
   put("app.tsx",'import styles from "./panel.module.css";const ui=<p className={styles.title}/>;consume(ui);');
   put("panel.module.css",".title{}");
   put("main.css",".fallback{}");
@@ -2577,8 +2581,8 @@ test("CSS カスタムプロパティはインライン SVG と setProperty の�
   put("today.css",'div{zoom:var(--ratio);content:"var(--old)"} /* var(--old) */');
   const {definitions}=check(1,"--css").css;
   assert.deepEqual(definitions.filter(x=>x.name==="--accent"&&x.sources[0].file==="app.tsx").map(x=>x.line),[1,2,3,4,5]);
-  assert.equal(definitions.find(x=>x.name==="--old").status,"candidate");
-  assert.deepEqual(definitions.find(x=>x.name==="--ratio").sources,[{file:"today.css",line:1,via:"var"}]);
+  assert.equal(definitions.find(x=>x.name==="--old")?.status,"candidate");
+  assert.deepEqual(definitions.find(x=>x.name==="--ratio")?.sources,[{file:"today.css",line:1,via:"var"}]);
 });
 
 test("別の SVG 文書とテンプレート、テスト、文字列用の CSS は画面に混ぜない",t=>{
@@ -2611,9 +2615,9 @@ function Row(props:Props){
 } consume(Row);`;
   put("row.tsx",row);
   const read=(code=1)=>check(code,"--css").css.definitions;
-  const status=(code)=>Object.fromEntries(read(code).map(r=>[r.name,r.status]));
+  const status=(code=1)=>Object.fromEntries(read(code).map(r=>[r.name,r.status]));
   assert.deepEqual(status(),{base:"referenced",busy:"referenced",failed:"referenced",ready:"candidate",old:"candidate"});
-  assert.deepEqual(read().find(r=>r.name==="busy").sources,[{file:"row.tsx",line:5,via:"JSX keyof",typeFile:"labels.ts",typeLine:2,type:"State"}]);
+  assert.deepEqual(read().find(r=>r.name==="busy")?.sources,[{file:"row.tsx",line:5,via:"JSX keyof",typeFile:"labels.ts",typeLine:2,type:"State"}]);
   put("row.tsx",row.replace('mode !== "ready" && ',''));
   assert.equal(status().ready,"referenced");
   put("row.tsx",row.replace('return mode &&','void mode;return (mode:string) => mode &&'));
@@ -2646,7 +2650,7 @@ body{animation: 1s ease ease, normal 1s normal}`);
   const rows=css.definitions.filter(x=>x.kind==="keyframes");
   assert.deepEqual(rows.filter(x=>x.status==="referenced").map(x=>x.name),[...names.slice(0,7),"title"].sort());
   assert.deepEqual(rows.filter(x=>x.status==="candidate").map(x=>x.name),names.slice(7).sort());
-  assert.deepEqual(rows.find(x=>x.name==="download").sources,[{file:"main.css",line:3,via:"animation"}]);
+  assert.deepEqual(rows.find(x=>x.name==="download")?.sources,[{file:"main.css",line:3,via:"animation"}]);
 });
 
 test("キーフレームは動的な JS や var で保留し、再参照時に静的な根拠を示す",t=>{
@@ -2671,14 +2675,14 @@ test("CSS の具体候補だけを通常と CI で検出し、ファイル単位
   put("index.html",'<link href="app.css" rel=stylesheet><main id="root"></main>');
   const style='.old,#old,#root{}\n:root{--spare:red}\n@keyframes idle{}\n.old{}';
   put("app.css",style);
-  const md=code=>{
+  const md=(code:number)=>{
     const r=spawnSync(native,["--project","--ci","--format=markdown"],{cwd,encoding:"utf8"});
     assert.equal(r.status,code,r.stderr);
     return r.stdout;
   };
   const normal=check(1);
   assert.deepEqual(normal.unused,[]);
-  assert.equal(normal.cssCandidates.length,5);
+  assert.equal(normal.cssCandidates?.length,5);
   const errors=check(1,"--ci");
   assert.deepEqual(errors.findings.map(x=>x.category).sort(),["cssClass","cssClass","cssId","cssKeyframes","cssProperty"]);
   assert.ok(errors.findings.every(x=>x.file==="app.css"&&x.confidence==="review"));
@@ -2689,16 +2693,16 @@ test("CSS の具体候補だけを通常と CI で検出し、ファイル単位
   const rules=["orphan.css # 手動で読み込む","cssClass:1=old app.css # 埋め込み表示"];
   put(".unused-check-ignore",rules.join("\n"));
   assert.deepEqual(check(1,"--ci").findings.filter(x=>x.category==="cssClass").map(x=>x.line),[4]);
-  assert.equal(check(1).cssCandidates.length,4);
+  assert.equal(check(1).cssCandidates?.length,4);
   rules.push("cssClass:4=old app.css # 別の表示","cssId=old app.css # 外部リンク","cssProperty=--spare app.css # 外部テーマ","cssKeyframes=idle app.css # 外部アニメーション");
   put(".unused-check-ignore",rules.join("\n"));
-  assert.equal(check(0).cssIgnores.length,5);
+  assert.equal(check(0).cssIgnores?.length,5);
   assert.ok(check(0,"--ci").ignores.every(x=>x.matches===1&&!x.review));
   assert.ok(check(0,"--files").ignores.every(x=>x.matches===1));
   assert.match(md(0),/active .*cssClass:1=old app.css.*埋め込み表示/);
   put("app.css",style+"\nbody{animation:idle 1s}");
-  assert.equal(check(0).cssIgnores.at(-1).review,true);
-  assert.equal(check(0,"--ci").ignores.at(-1).matches,0);
+  assert.equal(check(0).cssIgnores?.at(-1)?.review,true);
+  assert.equal(check(0,"--ci").ignores.at(-1)?.matches,0);
   assert.match(md(0),/recheck .*cssKeyframes=idle/);
   for(const bad of ["cssClass=old app.css","cssClass:1 app.css # 同じ行の別名まで除外","cssId=old *.css # 広すぎる"]){
     put(".unused-check-ignore",rules.concat(bad).join("\n"));
@@ -2715,11 +2719,11 @@ test("実行時生成は保留し、ファイル除外で定義や他の分類�
   put(".unused-check-ignore","app.css # 外部公開");
   put("main.ts",'el.className="old"; el.setAttribute("id","item"); getComputedStyle(el).getPropertyValue("--tone");');
   assert.deepEqual(check(1,"--ci").findings.map(x=>x.detail),["wave"]);
-  assert.equal(check(1).cssCandidates.length,1);
+  assert.equal(check(1).cssCandidates?.length,1);
   for(const code of ["el.innerHTML=html","sheet.insertRule(rule)","el.insertAdjacentHTML(position,html)"]){
     put("main.ts",code);
     const out=check(0,"--ci");
-    assert.equal(out.cssDeferred.length,4);
+    assert.equal(out.cssDeferred?.length,4);
     assert.deepEqual(out.findings,[]);
     assert.deepEqual(check(0).cssDeferred,out.cssDeferred);
     assert.equal(check(0,"--files").cssDeferred,undefined);
@@ -2741,11 +2745,11 @@ test("固定の属性展開と XML の書き込みで CSS の未使用を隠さ�
   put("view.tsx",'const attrs=()=>({disabled:true}); const v=<button {...attrs()} style={ok?{visibility:"hidden"}:undefined}/>;parser.write(xml);');
   assert.equal(check(1,"--ci").errors,4);
   put("view.tsx","const v=<button {...props}/>;");
-  assert.equal(check(0,"--ci").cssDeferred.length,4);
+  assert.equal(check(0,"--ci").cssDeferred?.length,4);
   put("view.tsx",'const v=<button style={{color:"var(--unused)"}}/>');
   assert.deepEqual(check(1,"--ci").findings.map(x=>x.category).sort(),["cssClass","cssId","cssKeyframes"]);
   put("view.tsx","document.write(markup);");
-  assert.equal(check(0,"--ci").cssDeferred.length,4);
+  assert.equal(check(0,"--ci").cssDeferred?.length,4);
 });
 
 test("ローカル関数の分割代入と属性の再転送を区別する",t=>{
@@ -2755,7 +2759,7 @@ test("ローカル関数の分割代入と属性の再転送を区別する",t=>
   put("view.tsx",'function Card({title}){return <p id={title}>{title}</p>} const ui=<Card {...props}/>;');
   const result=check(1,"--ci");
   assert.equal(result.errors,3);
-  assert.deepEqual(result.cssDeferred.map(x=>x.kind),["id"]);
+  assert.deepEqual(result.cssDeferred?.map(x=>x.kind),["id"]);
   for(const component of [
     "function Card({title,...attrs}){return <p {...attrs}/>}",
     "function Card({title}){return <p {...arguments[0]}/>}",
@@ -2764,7 +2768,7 @@ test("ローカル関数の分割代入と属性の再転送を区別する",t=>
     "const Card=external;",
   ]){
     put("view.tsx",component+" const ui=<Card {...props}/>;");
-    assert.equal(check(0,"--ci").cssDeferred.length,4);
+    assert.equal(check(0,"--ci").cssDeferred?.length,4);
   }
 });
 
@@ -2776,25 +2780,25 @@ test("追跡できる定数 import 先の利用と不明な読み込みを区別
   put("lazy.js",'el.classList.add("used");');
   assert.deepEqual(check(1,"--ci").findings.map(x=>x.detail),["old"]);
   put("lazy.js",'el.className=runtime;');
-  assert.equal(check(0,"--ci").cssDeferred.length,2);
+  assert.equal(check(0,"--ci").cssDeferred?.length,2);
   for(const expr of ['runtime','"/not-tracked.js"']){
     put("main.js",'import "./lazy.js"; const target='+expr+'; import(target);');
     put("lazy.js",'el.classList.add("used");');
-    assert.equal(check(0,"--ci").cssDeferred[0].name,"old");
+    assert.equal(check(0,"--ci").cssDeferred?.[0].name,"old");
   }
 });
 
 test("通常要素への固定文表示と数値の百分率だけでは CSS を保留しない",t=>{
   const {put,check}=project(t);
   put("package.json",'{"private":true}');
-  const page=(target,script)=>put("index.html",'<style>.old{--unused:1}</style>'+target+'<script>'+script+'</script><script type=module src="app.tsx"></script>');
+  const page=(target:string,script:string)=>put("index.html",'<style>.old{--unused:1}</style>'+target+'<script>'+script+'</script><script type=module src="app.tsx"></script>');
   const write='document.getElementById("note").textContent="fixed";';
   const paragraph='<p id="note"></p>';
   page(paragraph,'if(location.protocol==="file:") '+write);
   put("app.tsx",'const ui=<i style={{width:`${amount * 100}%`}}/>');
   assert.equal(check(1,"--ci").errors,2);
   put("app.tsx",'const ui=<i style={{width:`${amount}%`}}/>');
-  assert.equal(check(1,"--ci").cssDeferred[0].kind,"property");
+  assert.equal(check(1,"--ci").cssDeferred?.[0].kind,"property");
   for(const [target,script] of [
     ['<style id="note"></style>',write],
     [paragraph,write+"render()"],
@@ -2803,7 +2807,7 @@ test("通常要素への固定文表示と数値の百分率だけでは CSS を
     ["",write],
   ]){
     page(target,script);
-    assert.equal(check(0,"--ci").cssDeferred.length,2);
+    assert.equal(check(0,"--ci").cssDeferred?.length,2);
   }
 });
 
@@ -2814,14 +2818,14 @@ test("固定の二択と ID の前後を照合し、動的なクラスの空白�
   put("app.tsx",'const key=ok?"a":"b";\nconst ui=<p id={`${key}-name`} className={`pre-${raw}`}/>;\nconst item=<div id={`user-${raw}-end`}/>;');
   const out=check(1,"--ci");
   assert.deepEqual(out.findings.map(x=>x.detail).sort(),["other-name","user-x"]);
-  assert.deepEqual(out.cssDeferred.map(x=>[x.name,x.sources[0].line]),[["other",2],["user-x-end",3]]);
+  assert.deepEqual(out.cssDeferred?.map(x=>[x.name,x.sources[0].line]),[["other",2],["user-x-end",3]]);
   assert.deepEqual(check(0,"--files").findings,[]);
   put(".unused-check-ignore","cssId=other-name index.html # 外部リンク\ncssId=user-x index.html # 別画面");
   assert.equal(check(0,"--ci").errors,0);
   put(".unused-check-ignore","");
   for(const expr of ['<Card id={`user-${raw}`}/>','<i id={raw}/>','<i id={`${one}-${two}`}/>']){
     put("app.tsx",'const ui='+expr+';const other=<i className="other"/>;');
-    assert.equal(check(0,"--ci").cssDeferred.length,5);
+    assert.equal(check(0,"--ci").cssDeferred?.length,5);
   }
 });
 
@@ -2829,15 +2833,15 @@ test("長さの数値演算と可変文字列、var の参照を区別する",t=
   const {put,check}=project(t);
   put("package.json",'{"private":true}');
   put("index.html",'<style>body{--unused:1;--used:2}</style><script type=module src="app.tsx"></script>');
-  const ui=init=>put("app.tsx",'const width='+init+'; const ui=<i style={{height:ok?`${width}%`:"0%",width:`min(44px, calc(${width}% + 16px))`,color:"var(--used)"}}/>;');
+  const ui=(init:string)=>put("app.tsx",'const width='+init+'; const ui=<i style={{height:ok?`${width}%`:"0%",width:`min(44px, calc(${width}% + 16px))`,color:"var(--used)"}}/>;');
   ui("(100 * start) / total");
   assert.deepEqual(check(1,"--ci").findings.map(x=>x.detail),["--unused"]);
   for(const expr of ["compute()","prefix + value","external"]){
     ui(expr);
-    assert.deepEqual(check(0,"--ci").cssDeferred.map(x=>x.name),["--unused"]);
+    assert.deepEqual(check(0,"--ci").cssDeferred?.map(x=>x.name),["--unused"]);
   }
   put("app.tsx",'const width=a/b;const ui=<i style={{height:`calc(var(--used) + ${width}%)`}}/>;');
-  assert.deepEqual(check(0,"--ci").cssDeferred.map(x=>x.name),["--unused"]);
+  assert.deepEqual(check(0,"--ci").cssDeferred?.map(x=>x.name),["--unused"]);
 });
 
 test("ローカル調査は束縛単位で読み取り・書き込み・自己参照を区別し、既存の判定を変えない",t=>{
@@ -2910,7 +2914,7 @@ test("同名の型と値、typeof、宣言マージ、公開 API とスコープ
   const rows=check(1,"--locals").locals;
   const found=rows.filter(x=>x.status==="candidate");
   assert.deepEqual(found.map(x=>[x.name,x.kind,x.line]),[["A","type",1],["B","variable",2],["C","type",3],["exposed","variable",7]]);
-  assert.equal(found.at(-1).scope,"nested");
+  assert.equal(found.at(-1)?.scope,"nested");
   assert.deepEqual(rows.filter(x=>x.status==="deferred").map(x=>x.reason).sort(),["direct-eval","merged-declaration","script-global"]);
 });
 
@@ -2928,16 +2932,16 @@ test("ローカル名の検査は通常・CI・Markdown で一致し、名前と
   const normal=check(1);
   const ci=check(1,"--ci");
   assert.equal(ci.errors,5);
-  assert.deepEqual(normal.localCandidates.map(x=>x.detail).sort(),ci.findings.map(x=>x.detail).sort());
+  assert.deepEqual(normal.localCandidates?.map(x=>x.detail).sort(),ci.findings.map(x=>x.detail).sort());
   const byName=Object.fromEntries(ci.findings.map(x=>[x.detail,x]));
   assert.equal(byName.unused.category,"localImport");
-  assert.equal(byName.unused.binding.from,"lib");
-  assert.equal(byName.result.binding.hasInitializer,true);
-  assert.equal(byName.stale.binding.reason,"write-only");
-  assert.equal(byName.recurse.binding.reason,"self-only");
-  assert.equal(byName.Spare.binding.kind,"type");
+  assert.equal(byName.unused.binding?.from,"lib");
+  assert.equal(byName.result.binding?.hasInitializer,true);
+  assert.equal(byName.stale.binding?.reason,"write-only");
+  assert.equal(byName.recurse.binding?.reason,"self-only");
+  assert.equal(byName.Spare.binding?.kind,"type");
   assert.equal(check(0,"--files").errors,0);
-  const md=code=>{
+  const md=(code:number)=>{
     const p=spawnSync(native,["--project","--ci","--format=markdown"],{cwd,encoding:"utf8"});
     assert.equal(p.status,code,p.stderr);
     return p.stdout;
@@ -2946,13 +2950,13 @@ test("ローカル名の検査は通常・CI・Markdown で一致し、名前と
   assert.match(md(1),/write-only/);
   const rules=ci.findings.map(x=>x.category+":"+x.line+"="+x.detail+" app.ts # 検証用に保持");
   put(".unused-check-ignore",rules.join("\n"));
-  assert.equal(check(0).localIgnores.length,5);
+  assert.equal(check(0).localIgnores?.length,5);
   assert.equal(check(0,"--locals").locals.length,5);
-  for(const mode of ["--ci","--files"])assert.ok(check(0,mode).ignores.every(x=>x.matches===1&&!x.review));
+  for(const mode of ["--ci","--files"] as const)assert.ok(check(0,mode).ignores.every(x=>x.matches===1&&!x.review));
   assert.match(md(0),/active .*localImport:1=unused/);
   put("app.ts",src+'\nconsume(unused,stale,recurse,result);export type Live=Spare;');
   assert.ok(check(0,"--ci").ignores.every(x=>x.matches===0&&x.review));
-  assert.ok(check(0).localIgnores.every(x=>x.review));
+  assert.ok(check(0).localIgnores?.every(x=>x.review));
   assert.match(md(0),/recheck .*localImport:1=unused/);
   for(const rule of ["local=stale app.ts # 行なし","local:2 app.ts # 名前なし","local:2=stale *.ts # 広すぎる","local:2=stale app.ts"]){
     put(".unused-check-ignore",rule);
@@ -2977,10 +2981,10 @@ test("同じ行の別スコープ、公開 API、暗黙の契約と副作用を�
   assert.equal(out.errors,2);
   const [a,b]=out.findings;
   assert.notEqual(a.detail,b.detail);
-  assert.ok(out.findings.every(x=>x.binding.name==="x"&&x.line===2));
+  assert.ok(out.findings.every(x=>x.binding?.name==="x"&&x.line===2));
   put(".unused-check-ignore","local:2="+a.detail+" app.ts # 片方のみ");
   assert.deepEqual(check(1,"--ci").findings,[b]);
-  assert.deepEqual(check(1).localCandidates.map(x=>x.detail),[b.detail]);
+  assert.deepEqual(check(1).localCandidates?.map(x=>x.detail),[b.detail]);
   put("app.ts",'import "./start.js";export function one(_arg){const {_skip,keep}=data; return keep}');
   assert.equal(check(0,"--ci").errors,0);
   assert.equal(check(0).localCandidates,undefined);
@@ -2991,28 +2995,29 @@ test("同じ行の別スコープ、公開 API、暗黙の契約と副作用を�
   assert.equal(check(0).localCandidates,undefined);
   assert.equal(check(0,"--ci").errors,0);
   put("app.ts",'import "./orphan.ts";import "./start.js";');
-  assert.equal(check(1).localCandidates[0].name,"dead");
+  assert.equal(check(1).localCandidates?.[0].name,"dead");
   assert.equal(check(1,"--ci").findings[0].detail,"dead");
 });
 
 test("使用状況が入れ替わっても同じ行の別スコープへ除外を引き継がない",t=>{
   const {put,check}=project(t);
   put("package.json",'{"private":true,"main":"app.ts"}');
-  const source=(a,b)=>`export function one(){const x=1;return ${a}} export function two(){const x=2;return ${b}}`;
+  const source=(a:string,b:string)=>`export function one(){const x=1;return ${a}} export function two(){const x=2;return ${b}}`;
   const original=source("0","x");
   put("app.ts",original);
   const first="x@"+original.indexOf("x=1");
   const second="x@"+original.indexOf("x=2");
-  assert.equal(check(1).localCandidates[0].detail,first);
+  assert.equal(check(1).localCandidates?.[0].detail,first);
   assert.equal(check(1,"--ci").findings[0].detail,first);
   put(".unused-check-ignore","local:1="+first+" app.ts # one だけ保持");
-  assert.equal(check(0).localIgnores[0].matches,1);
+  assert.equal(check(0).localIgnores?.[0].matches,1);
   assert.equal(check(0,"--ci").ignores[0].matches,1);
   put("app.ts",source("x","0"));
   const normal=check(1),ci=check(1,"--ci");
-  assert.deepEqual(normal.localCandidates.map(x=>x.detail),[second]);
+  assert.deepEqual(normal.localCandidates?.map(x=>x.detail),[second]);
   assert.deepEqual(ci.findings.map(x=>x.detail),[second]);
-  for(const rule of [normal.localIgnores[0],ci.ignores[0]]){
+  for(const rule of [normal.localIgnores?.[0],ci.ignores[0]]){
+    assert.ok(rule);
     assert.equal(rule.matches,0);
     assert.equal(rule.review,true);
   }
@@ -3091,8 +3096,9 @@ test("画面にだけ残る固定クラスを、CSS・DOM・テストの利用�
   const {put,check,run,unchanged}=committed(t,files,false);
   const report=check(1,"--css");
   const expected=["center","chapters","no-stats","season-section","shared"];
-  assert.deepEqual(report.cssCandidates.map(x=>x.name).sort(),expected);
+  assert.deepEqual(report.cssCandidates?.map(x=>x.name).sort(),expected);
   const play=report.css.classTokens.find(x=>x.name==="play");
+  assert.ok(play);
   assert.deepEqual(play.sources,[{file:"tests/player.test.ts",line:2}]);
   const result=check(1,"--ci");
   assert.equal(result.errors,5);
@@ -3106,7 +3112,7 @@ test("画面にだけ残る固定クラスを、CSS・DOM・テストの利用�
   }
   const rules=result.findings.map(x=>"cssClassToken:"+x.line+"="+x.detail+" "+x.file+" # 外部から操作");
   put(".unused-check-ignore",rules.join("\n"));
-  assert.equal(check(0).cssIgnores.length,5);
+  assert.equal(check(0).cssIgnores?.length,5);
   assert.ok(check(0,"--ci").ignores.every(x=>x.matches===1));
   put("main.css",files["main.css"]+"\n.center{}");
   assert.equal(check(0,"--ci").ignores.filter(x=>x.review).length,1);
@@ -3128,13 +3134,13 @@ test("外部スタイル・生成 CSS・クラスを読み得る動的な式だ�
     ["","page.locator(selector)"],
     ["","consume(el.className)"],
     ["","page.addStyleTag({url:theme})"],
-  ]){
+  ] as const){
     const {put,check}=project(t);
     put("package.json",JSON.stringify({private:true,dependencies:deps}));
     put("index.html",html+'<script type="module" src="view.tsx"></script>');
     put("view.tsx",'const view=<i className="widget"/>;consume(view);'+(js??""));
     for(const [file,text] of Object.entries(extra??{}))put(file,text);
-    assert.equal(check(0,"--ci").cssDeferred.some(r=>r.kind==="classToken"&&r.name==="widget"),true,html+js);
+    assert.equal(check(0,"--ci").cssDeferred?.some(r=>r.kind==="classToken"&&r.name==="widget"),true,html+js);
     assert.equal(check(0,"--files").cssDeferred,undefined);
   }
 });
@@ -3146,14 +3152,14 @@ test("ローカル関数の固定セレクタは別の名前を保留にしな�
   put("app.js",'run(()=>{function select(s){page.locator(s)} select(".keep");const show=k=>page.locator(`.row.${k}`);show("other")});');
   assert.deepEqual(check(1,"--ci").findings.map(x=>x.detail),["spare"]);
   put("app.js",'run(()=>{function select(s){page.locator(s)} select(".keep");pass(select)});');
-  assert.equal(check(0,"--ci").cssDeferred.length,3);
+  assert.equal(check(0,"--ci").cssDeferred?.length,3);
 });
 
 test("CLI のコマンド位置だけを依存の根拠にし、別スコープや引数は保護しない",t=>{
   const {put,check}=project(t);
   const cli="@ttokutake/unused-check", other="@other/unused-check";
   const pkg={devDependencies:{[cli]:"1.0.0",[other]:"1.0.0"},scripts:{}};
-  const script=cmd=>put("package.json",JSON.stringify({...pkg,scripts:{check:cmd}}));
+  const script=(cmd:string)=>put("package.json",JSON.stringify({...pkg,scripts:{check:cmd}}));
   put("pnpm-lock.yaml","lockfileVersion: '9.0'\n");
   for(const cmd of ["unused-check --files","pnpm exec unused-check --files","npm exec -- unused-check","./node_modules/.bin/unused-check --project"]){
     script(cmd);
@@ -3175,8 +3181,9 @@ test("CLI のコマンド位置だけを依存の根拠にし、別スコープ�
 test("npm ルートの固定した直接依存の bin を照合し、競合・古い版・入れ子を除く",t=>{
   const {put,check}=project(t);
   const a="@fixture/tools",b="@other/probe",devDependencies={[a]:"1.0.0",[b]:"1.0.0"};
-  const entry=bin=>({version:"1.0.0",bin:{[bin]:"bin.js"}});
-  const packages={"":{devDependencies},["node_modules/"+a]:entry("probe"),["node_modules/"+b]:entry("other"),
+  const entry=(bin:string)=>({version:"1.0.0",bin:{[bin]:"bin.js"}});
+  const tools=entry("probe");
+  const packages={"":{devDependencies},["node_modules/"+a]:tools,["node_modules/"+b]:entry("other"),
     "node_modules/transitive":entry("probe")};
   const lock=(v=3)=>JSON.stringify({lockfileVersion:v,packages});
   put("package.json",JSON.stringify({devDependencies,scripts:{check:"npm exec -- probe"}}));
@@ -3191,11 +3198,94 @@ test("npm ルートの固定した直接依存の bin を照合し、競合・�
   put("package-lock.json",lock());
   assert.equal(check(1,"--ci").errors,3);
   packages["node_modules/"+b]=entry("other");
-  packages["node_modules/"+a].version="0.9.0";
+  tools.version="0.9.0";
   put("package-lock.json",lock());
   assert.equal(check(1,"--ci").errors,3);
   packages["node_modules/"+a]=entry("probe");
   put("npm-shrinkwrap.json",lock());
   assert.deepEqual(check(1,"--files").findings.map(x=>x.file).sort(),["nested/package-lock.json","package-lock.json"]);
   assert.deepEqual(check(1).staticImports.unusedDependencyCandidates.devDependencies,[b]);
+});
+
+test("ローカル HTML への遷移だけが次のページとその資材を到達可能にする",t=>{
+  const {put,check}=project(t);
+  put("index.html",'<a href="next.html?q=1#top" rel="icon">次へ</a><a href="https://example.invalid/old.html">外部</a><!-- <a href="old.html"> -->');
+  put("next.html",'<img src="/card.png"><a href="./index.html">先頭</a>');
+  put("old.html",'<img src="/old.png">');
+  put("public/card.png");put("public/old.png");
+  assert.deepEqual(check(1).unused,["old.html","public/old.png"]);
+  put("index.html",'<a data-href="next.html">リンクなし</a>');
+  assert.deepEqual(check(1).unused,["next.html","old.html","public/card.png","public/old.png"]);
+});
+
+test("JSX では同名引数と区別してルート相対の固定画像を追う",t=>{
+  const {put,check}=project(t);
+  put("index.html",'<script src="main.tsx"></script>');
+  put("main.tsx",[
+    'const img="/live.svg";const view=<img src={img}/>;',
+    'const path="/spare.svg";function App(path){return <img src={path}/>}',
+    'const external="https://example.invalid/spare.svg";const x=<img src={external}/>;'
+  ].join("\n"));
+  put("public/live.svg","<svg/>");put("public/spare.svg","<svg/>");
+  const r=check(1);
+  assert.deepEqual(r.unused,["public/spare.svg"]);
+  assert.ok(r.unresolved.some(([f,line])=>f==="main.tsx"&&line===2));
+});
+
+test("npm script の cat のデータ行とコメントを除き、その後の実行行を残す",t=>{
+  const {put,check}=project(t);
+  const cmd=["cat <<-'DOC'","\tnode false.js","\tDOC","echo ok # node false.js",
+    "node live.js","cat <<END","node false.js","END","node tail.js"].join("\n");
+  put("package.json",JSON.stringify({scripts:{check:cmd}}));
+  for(const name of ["live","false","tail"])put(name+".js");
+  assert.deepEqual(check(1).unused,["false.js"]);
+  put("package.json",JSON.stringify({scripts:{check:"echo 'cat <<END'\nnode false.js\n# end"}}));
+  assert.deepEqual(check(1).unused,["live.js","tail.js"]);
+});
+
+test("候補画像の srcset は src と併用し、data URL と無関係な属性は区別する",t=>{
+  const {put,check}=project(t);
+  put("index.html",`<picture>
+    <source SRCSET='/wide.png 800w, /full.png 1600w'>
+    <img src="/fallback.png" srcset="data:image/png;base64,AA 1x, /two.png?v=1 2x, /three.png 3x">
+    </picture><img srcset=/solo.png><img srcset="/a,b.png 1.5x, /bare.png, /next.png">
+    <img data-srcset="/old.png" alt='srcset="/old.png"'>
+    <!-- <img srcset="/old.png"> --><div srcset="/old.png"></div>
+    <img srcset="/invalid.png invalid, /empty.png 0w, https://example.invalid/old.png 1x"> `);
+  for(const id of ["wide","full","fallback","two","three","solo","a,b","bare","next","old","invalid","empty"])
+    put("public/"+id+".png");
+  assert.deepEqual(check(1).unused,["public/empty.png","public/invalid.png","public/old.png"]);
+  put("index.html",'<img srcset="/old.png 1x, /empty.png 2x, /invalid.png 3x">');
+  assert.deepEqual(check(1,"--files").findings.map(x=>x.file).sort(),
+    ["a,b","bare","fallback","full","next","solo","three","two","wide"].map(n=>"public/"+n+".png"));
+});
+
+test("CSS の閉じ引用符の直後も @import と url を追跡し、文字列とコメントを除く",t=>{
+  const {put,check}=project(t);
+  put("index.html",'<link rel="stylesheet" href="/src/root.css">');
+  put("src/root.css",`@import "./nested.css"; @import url('./more.css');
+    body{background:url("./bg.png?x=1"),url('./other.png#id'),url(plain.png)}
+    b::after{content:'url("stale.png")'} /* url(stale.png) */`);
+  put("src/nested.css",'a{background:url("nested.png")}');
+  put("src/more.css","a{mask:url('mask.svg')}");
+  for(const path of ["bg.png","other.png","plain.png","nested.png","mask.svg","stale.png"])put("src/"+path);
+  assert.deepEqual(check(1).unused,["src/stale.png"]);
+  put("src/root.css",'@import "./nested.css";body{background:url("stale.png")}');
+  assert.deepEqual(check(1).unused,["src/bg.png","src/mask.svg","src/more.css","src/other.png","src/plain.png"]);
+});
+
+test("動的 import は参照位置の const 別名だけをたどり、再代入・同名引数・循環は推測しない",t=>{
+  const {put,check}=project(t);
+  put("index.html",'<script type="module" src="/entry.js"></script>');
+  put("entry.js",`const path="./used.js", target=path; import(target);
+    const base="./nested.js", link=base, end=link;import(end);
+    const input="./shadow.js";function f(input){const alias=input;import(alias)}
+    let mutable="./mutable.js";mutable=other;const changed=mutable;import(changed);
+    const a=b,b=a;import(a);`);
+  for(const id of ["used","nested","shadow","mutable","old"])put(id+".js","export {}");
+  const r=check(1);
+  assert.deepEqual(r.unused,["mutable.js","old.js","shadow.js"]);
+  assert.deepEqual(r.unresolved,[3,4,5].map(n=>["entry.js",n,"dynamic import"]));
+  put("entry.js",'const a="./used.js",b=a;import(b);import("./nested.js");import("./shadow.js");import("./mutable.js");import("./old.js")');
+  assert.deepEqual(check(0,"--files").findings,[]);
 });
