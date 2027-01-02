@@ -27,8 +27,8 @@ if(ABI==="gnu"){
   mkdirSync("stage");
   mkdirSync("consumer");
   const stdio:["ignore",number,number]=["ignore",2,2];
-  execFileSync(process.execPath,["prototype/stage.ts","probe","stage","notices"],{stdio});
-  execFileSync(process.execPath,["prototype/install-fixture.ts","stage","consumer"],{stdio});
+  execFileSync(process.execPath,["scripts/stage.ts","probe","stage","notices"],{stdio});
+  execFileSync(process.execPath,["scripts/install-fixture.ts","stage","consumer"],{stdio});
   const installed=join("consumer",platform);
   accessSync(join(installed,"probe"),constants.X_OK);
   for(const [name,source] of [["THIRD_PARTY_NOTICES","notices"],["probe","probe"],["LICENSE","LICENSE"]]){

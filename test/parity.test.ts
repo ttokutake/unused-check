@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { execFileSync,spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {nativeBinary} from "../scripts/native.ts";
-import type {Result as Native} from "../prototype/reports.ts";
+import type {Result as Native} from "./reports.ts";
 // Knip と Rust 版が返す JSON のうち、ここで比較する項目だけを扱う。
 type Named={name:string};
 type IssueKey="files"|"exports"|"types"|"nsExports"|"nsTypes"|"enumMembers"|"namespaceMembers"|

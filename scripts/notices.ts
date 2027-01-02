@@ -17,7 +17,7 @@ const read=(path:string|URL)=>{
 };
 type Crate={id:string;name:string;version:string;manifest_path:string;license:string|null;repository:string|null};
 const cargo:{resolve:{root:string;nodes:{id:string}[]};packages:Crate[]}=JSON.parse(run("cargo","metadata","--locked","--format-version","1",
-  "--manifest-path","prototype/Cargo.toml","--filter-platform",target));
+  "--filter-platform",target));
 const ids=new Set(cargo.resolve.nodes.map(n=>n.id));
 ids.delete(cargo.resolve.root);
 const entries=cargo.packages.filter(p=>ids.has(p.id));
@@ -36,10 +36,10 @@ for(const p of entries){
     const revision=JSON.parse(readFileSync(join(dir,".cargo_vcs_info.json"),"utf8")).git.sha1;
     parts.push(revision);
     if(revision==="9117efa38fe088325e8a1036a8ddea7f3546c1ac"){
-      parts.push(read(new URL("./legal/nodejs.txt",import.meta.url)));
+      parts.push(read(new URL("../npm/legal/nodejs.txt",import.meta.url)));
     }else{
       assert.ok(["244b7e9c5284e92882db919706cb9ab7bbe4c2ba","7869b9f8d74e505ad432a066694feb05866bc9de"].includes(revision),p.name);
-      parts.push(read(new URL("./legal/oxc.txt",import.meta.url)));
+      parts.push(read(new URL("../npm/legal/oxc.txt",import.meta.url)));
     }
   }
 }
@@ -51,7 +51,7 @@ for(const file of ["MIT","Apache-2.0","LLVM-exception","Unicode-3.0"]){
 if(target.endsWith("-musl")){
   // Rust の src/ci/docker/scripts/musl.sh に対応する COPYRIGHT。
   assert.match(compiler,/^rustc 1\.101\.0 /);
-  parts.push("musl 1.2.5",read(new URL("./legal/musl.txt",import.meta.url)));
+  parts.push("musl 1.2.5",read(new URL("../npm/legal/musl.txt",import.meta.url)));
 }
 writeFileSync(out,parts.join("\n\n"),{flag:"wx"});
 console.log(target,entries.length);

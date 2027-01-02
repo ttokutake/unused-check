@@ -4,7 +4,7 @@ import {existsSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import test from "node:test";
-import {targets} from "../prototype/distribution.ts";
+import {targets} from "../scripts/distribution.ts";
 import {selectDumpbin} from "../scripts/check-dll.ts";
 
 test("dumpbin は実行可能なホストを優先し、同じ CPU では新しい版を選ぶ",()=>{
@@ -25,7 +25,7 @@ test("アーカイブが不足・破損した場合に公開用の SHA256SUMS �
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   writeFileSync(join(dir,"cli.tgz"),"incomplete");
   function rejects(reason:RegExp){
-    const result=spawnSync(process.execPath,["prototype/verify-archives.ts",dir],{encoding:"utf8"});
+    const result=spawnSync(process.execPath,["scripts/verify-archives.ts",dir],{encoding:"utf8"});
     assert.equal(result.status,1);
     assert.match(result.stderr,reason);
     assert.equal(existsSync(join(dir,"SHA256SUMS")),false);

@@ -5,14 +5,14 @@ import {tmpdir} from "node:os";
 import {delimiter,dirname,join} from "node:path";
 import {fileURLToPath} from "node:url";
 import test,{type TestContext} from "node:test";
-import type {Inputs,Report,Probe} from "./reports.ts";
+import type {Inputs,Report,RunCheck} from "./reports.ts";
 import {nativeBinary as native} from "../scripts/native.ts";
 
 const here=dirname(fileURLToPath(import.meta.url));
 const localEnv={...process.env,CI:undefined,GITHUB_ACTIONS:undefined};
 
 test("native CLI, staged launcher and TypeScript control return identical graphs and statuses",t=>{
-  const root=mkdtempSync(join(tmpdir(),"probe test "));
+  const root=mkdtempSync(join(tmpdir(),"native test "));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const cwd=join(root,"project"), stage=join(root,"stage");
   mkdirSync(join(cwd,"src","lib"),{recursive:true});
@@ -26,14 +26,14 @@ test("native CLI, staged launcher and TypeScript control return identical graphs
   put("untracked.ts","export {};");
   execFileSync("git",["init","-q"],{cwd});
   execFileSync("git",["add","src/app.tsx","src/lib","src/dep.ts","src/types.ts","src/unused.ts"],{cwd});
-  execFileSync(process.execPath,[join(here,"stage.ts"),native,stage,join(here,"Cargo.toml")]);
+  execFileSync(process.execPath,[join(here,"../scripts/stage.ts"),native,stage,join(here,"../Cargo.toml")]);
   const manifest=JSON.parse(readFileSync(join(stage,"native","package.json"),"utf8"));
   const dest=join(stage,"cli","node_modules",manifest.name);
   mkdirSync(dirname(dest),{recursive:true});
   const launcher=join(stage,"cli","launcher.cjs");
   // 配布用ランチャーは型除去に依存しない CommonJS のままにする。
   execFileSync(process.execPath,["--check",launcher]);
-  assert.deepEqual(readFileSync(launcher),readFileSync(join(here,"launcher.cts")));
+  assert.deepEqual(readFileSync(launcher),readFileSync(join(here,"../npm/launcher.cts")));
   assert.equal(spawnSync(process.execPath,[launcher,"src/app.tsx"],{cwd}).status,2);
   renameSync(join(stage,"native"),dest);
   function check(entry:string,status:number,expected?:{edges:string[][];unused:string[]}){
@@ -53,8 +53,8 @@ test("native CLI, staged launcher and TypeScript control return identical graphs
   check("src/app.tsx",2);
 });
 
-function project(t:TestContext):{put:(file:string,text?:string|Uint8Array)=>void;check:Probe;inspect:Probe;cwd:string}{
-  const cwd=mkdtempSync(join(tmpdir(),"probe project "));
+function project(t:TestContext):{put:(file:string,text?:string|Uint8Array)=>void;check:RunCheck;inspect:RunCheck;cwd:string}{
+  const cwd=mkdtempSync(join(tmpdir(),"native project "));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));
   execFileSync("git",["init","-q"],{cwd});
   function put(file:string,text:string|Uint8Array=""){
@@ -225,22 +225,22 @@ test("macOS x64 は任意依存の不足と区別して起動を拒否する",()
   const result=spawnSync(process.execPath,["-e",`
     Object.defineProperty(process,"platform",{value:"darwin"});
     Object.defineProperty(process,"arch",{value:"x64"});
-    require("./launcher.cts");
+    require("../npm/launcher.cts");
   `],{cwd:here,encoding:"utf8"});
   assert.equal(result.status,2);
   assert.match(result.stderr,/Intel Mac .*非対応/);
 });
 
 test("packed platform and launcher install offline without scripts "+process.platform+"-"+process.arch,t=>{
-  const root=mkdtempSync(join(tmpdir(),"probe pack "));
+  const root=mkdtempSync(join(tmpdir(),"native pack "));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const stage=join(root,"stage");
   mkdirSync(stage);
   const out=process.env.ARCHIVE_OUT;
-  const notices=process.env.NATIVE_NOTICES??join(here,"Cargo.toml");
+  const notices=process.env.NATIVE_NOTICES??join(here,"../Cargo.toml");
   if(out)assert.ok(process.env.NATIVE_NOTICES);
-  execFileSync(process.execPath,[join(here,"stage.ts"),native,stage,notices]);
-  execFileSync(process.execPath,[join(here,"install-fixture.ts"),stage,root]);
+  execFileSync(process.execPath,[join(here,"../scripts/stage.ts"),native,stage,notices]);
+  execFileSync(process.execPath,[join(here,"../scripts/install-fixture.ts"),stage,root]);
   const pkg=JSON.parse(readFileSync(join(stage,"native","package.json"),"utf8"));
   const host=JSON.parse(readFileSync(join(root,"node_modules",pkg.name,"package.json"),"utf8"));
   assert.deepEqual(host.os,[process.platform]);
@@ -829,7 +829,7 @@ test("CI analysis failures have a distinct exit and hostile Markdown is bounded"
 });
 
 test("trusted Actions adapter updates one bot comment and resolves without publishing raw input",async()=>{
-  const {publishIgnores}=await import("./actions.ts");
+  const {publishIgnores}=await import("../scripts/actions.ts");
   const comments:{id:number;user:{id:number;login:string};body:string}[]=[],summaries:string[]=[],annotations:string[]=[];
   const bot={id:41898282,login:"github-actions[bot]"};
   const sha="a".repeat(40);

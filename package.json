@@ -6,7 +6,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --test test/graph.test.ts",
-    "check": "prototype/target/release/unused-check-probe --project --ci",
+    "check": "target/release/unused-check --project --ci",
     "compare:knip": "node scripts/compare-knip.ts",
     "test:parity": "node --test test/parity.test.ts"
   },

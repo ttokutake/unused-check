@@ -1,4 +1,4 @@
-import type {Result,Report} from "../prototype/reports.ts";
+import type {Result,Report} from "./reports.ts";
 import test,{type TestContext} from "node:test";
 import assert from "node:assert/strict";
 import {execFileSync,spawnSync} from "node:child_process";
