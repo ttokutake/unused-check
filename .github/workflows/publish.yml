@@ -14,6 +14,10 @@ on:
         description: CI の npm-candidate ZIP の SHA-256（64桁）
         type: string
         required: true
+      submitted:
+        description: 先頭から送信を試みた件数（初回は0、結果不明も含める）
+        type: string
+        required: true
       publish:
         description: 照合後に環境承認を求め、承認後に npm へ公開する
         type: boolean
@@ -32,6 +36,7 @@ env:
   CI_RUN: ${{ inputs.run_id }}
   RELEASE_VERSION: ${{ inputs.version }}
   ZIP_SHA256: ${{ inputs.digest }}
+  SUBMITTED: ${{ inputs.submitted }}
   PUBLISH_REQUESTED: ${{ inputs.publish }}
 
 jobs:
