@@ -5,31 +5,14 @@ import {mkdtempSync,readFileSync,readdirSync,writeFileSync,rmSync,statSync} from
 import {join,resolve} from "node:path";
 import {tmpdir} from "node:os";
 
+import {targets as ids,cli} from "./distribution.mjs";
+import {inspect} from "./archive.mjs";
+
 const dir=resolve(process.argv[2]);
-const ids=["linux-x64-gnu","linux-arm64-gnu","linux-x64-musl","linux-arm64-musl",
-  "darwin-arm64","win32-x64","win32-arm64"];
-const cli="@ttokutake/unused-check";
 const names=ids.map(id=>cli+"-"+id);
 const tar=id=>"file:"+join(dir,id+".tgz");
 assert.deepEqual(readdirSync(dir).sort(),[...ids,"cli"].map(id=>id+".tgz").sort());
-for(const id of [...ids,"cli"]){
-  const file=join(dir,id+".tgz");
-  const list=execFileSync("tar",["-tzf",file],{encoding:"utf8"}).trim().split("\n");
-  const extra=id==="cli"?["README.md","launcher.cjs"]:["THIRD_PARTY_NOTICES",id.startsWith("win32")?"probe.exe":"probe"];
-  assert.deepEqual(list.sort(),["LICENSE","package.json",...extra].map(n=>"package/"+n).sort());
-  const get=name=>execFileSync("tar",["-xOf",file,"package/"+name],{maxBuffer:16*1024*1024});
-  const pkg=JSON.parse(get("package.json"));
-  assert.equal(pkg.name,id==="cli"?cli:cli+"-"+id);
-  assert.equal(pkg.version,"0.1.0");
-  assert.equal(pkg.license,"MIT");
-  assert.ok(!pkg.private&&!pkg.scripts);
-  assert.deepEqual(get("LICENSE").toString().replaceAll("\r\n","\n"),readFileSync("LICENSE","utf8"));
-  if(id!=="cli"){
-    const text=get("THIRD_PARTY_NOTICES").toString();
-    assert.ok(text.includes("Rust Standard Library")&&text.includes("oxc_parser "));
-    assert.equal(text.includes("musl 1.2.5\n"),id.endsWith("-musl"));
-  }
-}
+for(const id of [...ids,"cli"])inspect(dir,id);
 const overrides=Object.fromEntries(ids.map((id,i)=>[names[i],tar(id)]));
 for(const [index,id] of ids.entries()){
   const cwd=mkdtempSync(join(tmpdir(),"all-archives-"));

@@ -4,7 +4,7 @@ Git で追跡する JS・TS・CSS と Web 資材の未使用候補を静的に�
 Git と Node.js が必要です。macOS は Apple Silicon と ARM64 版 Node.js が必要です。Intel Mac は非対応です。任意依存を有効にしてください。導入時にコンパイルやスクリプト実行は不要です。
 
 ```sh
-pnpm add -D -E @ttokutake/unused-check@0.1.0
+pnpm add -D -E @ttokutake/unused-check
 pnpm exec unused-check --files
 pnpm exec unused-check --project --ci --format=markdown
 ```

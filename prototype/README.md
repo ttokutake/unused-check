@@ -299,7 +299,7 @@ JSON 形式は `schemaVersion` 2。未除外の件数は `errors`、各検出は
 <a id="local-npm-rehearsal-and-next-steps"></a>
 ## npm のローカル配布試験と今後の作業
 
-配布候補は `@ttokutake/unused-check` と、同じ名前に `-<対象>` を付けた7件です。すべて初回版 `0.1.0` です。ランチャーの `optionalDependencies` は同一版に固定し、OS・CPU・Linux の libc に応じて1件だけ選択します。コマンド名は `unused-check` です。ルートの非公開 JS パッケージとは別です。
+配布候補は `@ttokutake/unused-check` と、同じ名前に `-<対象>` を付けた7件です。[配布版と対象](distribution.mjs) は全パッケージで共通です。ランチャーの `optionalDependencies` は同一版に固定し、OS・CPU・Linux の libc に応じて1件だけ選択します。コマンド名は `unused-check` です。ルートの非公開 JS パッケージとは別です。
 
 ### npm リリース候補の判定表
 
@@ -319,7 +319,7 @@ Intel Mac は非対応です。Apple Silicon では ARM64 版 Node.js を使っ�
 1. [CI](../.github/workflows/ci.yml) の各ホストで検査したアーカイブを archives ジョブで集約します。ランチャーは Linux x64 glibc の1件を採用します。[統合試験](verify-archives.mjs) は実アーカイブ8個から npm の対象指定で7通りの選択を照合します。同じ実アーカイブで pnpm の check:files も確認します。このジョブで起動するのは Linux x64 glibc だけです。
 2. 公開候補には、承認・マージ後の main で全検査が成功した実行だけを使います。PR の成果物は検証用です。空ディレクトリで `gh run download RUN_ID -n npm-candidate-COMMIT_SHA` を実行し、`sha256sum -c SHA256SUMS` と実行ログを照合します。保持期間は14日間です。
 3. 各アーカイブに MIT LICENSE と package.json、CLI には launcher.cjs と README.md、ネイティブには probe（Windows は probe.exe）と THIRD_PARTY_NOTICES が入ります。バイナリと告知、リンク先、配布権限、名前・版の空きを最終確認します。
-4. 公開は別承認です。本人のログイン・2FA 後、検査したネイティブ7件を先に公開し、全件の取得・整合性を確認してから cli.tgz を公開します。再梱包しません。CI には公開処理も認証情報も置きません。公開後に隔離環境で導入を試し、最後の公開から72時間以上経過後に1アプリでファイル検査だけを比較します。
+4. 初回版は PC で公開済みです。次回からは [本人承認と Trusted Publishing の手順](../PUBLISH.md) に沿って、同じ成果物を再梱包せずに使います。通常の CI は公開しません。
 
 18分類の代表例での一致だけでは Knip の置換完了とはしません。未対応の構文とプラグイン、公開 API や生成物の扱い、実アプリの誤検出・見逃し、同じ入力での実行時間とメモリを確認します。実装言語は Rust のまま、Rust プロジェクト自体の解析は[既存ツールに任せます](../ROADMAP.md)。
 

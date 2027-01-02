@@ -1,12 +1,12 @@
 # unused-check
 
-## npm 版の導入（公開後）
+## npm 版の導入
 
 Git で追跡する JS・TS・CSS と Web 資材の未使用候補を静的に調べます。
 Git と Node.js が必要です。macOS は Apple Silicon と ARM64 版 Node.js が必要です。Intel Mac は非対応です。任意依存を有効にしてください。導入時にコンパイルやスクリプト実行は不要です。
 
 ```sh
-pnpm add -D -E @ttokutake/unused-check@0.1.0
+pnpm add -D -E @ttokutake/unused-check
 pnpm exec unused-check --files
 pnpm exec unused-check --project --ci --format=markdown
 ```
@@ -15,6 +15,8 @@ pnpm exec unused-check --project --ci --format=markdown
 詳細は [導入条件・理由付き除外と検査範囲](https://github.com/ttokutake/unused-check/blob/main/prototype/README.md) を参照してください。
 
 [配布対象・互換性・成果物の確認](prototype/README.md#npm-リリース候補の判定表)
+
+[メンテナー向け公開手順](PUBLISH.md)
 
 ## 開発と比較試験
 
