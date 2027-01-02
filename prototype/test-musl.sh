@@ -17,7 +17,7 @@ dir=$(mktemp -d)
 cp "$1" "$dir/probe"
 mkdir -p "${ARCHIVE_OUT:-$dir}"
 node prototype/notices.mjs "$dir/notices" "$(uname -m)-unknown-linux-musl"
-tar -cf - LICENSE prototype/{stage.mjs,install-fixture.mjs,launcher.cjs,package-readme.md} -C "$dir" probe notices |
+tar -cf - LICENSE prototype/{stage.mjs,distribution.mjs,install-fixture.mjs,launcher.cjs,package-readme.md} -C "$dir" probe notices |
 docker run --rm -i --network none --user node --cap-drop ALL --security-opt no-new-privileges \
   -e HOME=/tmp -e ARCH="$arch" unused-check-test-musl sh -eu -c '
   exec 3>&1 1>&2

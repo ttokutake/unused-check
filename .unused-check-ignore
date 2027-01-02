@@ -9,3 +9,6 @@ prototype/src/project/workspace.rs # Rust のモジュール接続は cargo-shea
 binaries=rustc prototype/test.mjs # CI の Rust ツールチェーンからホスト CPU を確認する外部コマンド
 binaries=unused-check prototype/test.mjs # 一時プロジェクトの node_modules/.bin から梱包済み CLI を起動する導入試験
 binaries=tar prototype/verify-archives.mjs # Ubuntu 標準の tar で各 npm アーカイブの内容を照合する
+binaries=tar prototype/archive.mjs # Ubuntu 標準の tar で梱包内容を読み取る
+binaries=gh scripts/publish.mjs # GitHub ホストの gh で同一リポジトリの API を読み取る
+binaries=unzip scripts/publish.mjs # Ubuntu 標準の unzip で検証済み ZIP の固定名だけを読み取る

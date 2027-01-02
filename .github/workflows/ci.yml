@@ -37,6 +37,8 @@ jobs:
           fail-on-scopes: runtime, development, unknown
           license-check: false
           show-openssf-scorecard: false
+      - name: 公開判定のオフライン試験
+        run: node --test test/publish.test.mjs
       - name: Check Rust formatting
         run: cargo fmt --manifest-path prototype/Cargo.toml --check
       - name: Check Rust dependencies and module links
