@@ -6,15 +6,23 @@ import {mkdtempSync,readFileSync,writeFileSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {parse} from "yaml";
-import {candidate,checkEnvironment,checkRun,inspectAll,published,release} from "../scripts/publish.mjs";
+import {candidate,checkEnvironment,checkRun,checkRecovery,inspectAll,published,release,submittedCount} from "../scripts/publish.mjs";
 import {cli,targets,version} from "../prototype/distribution.mjs";
 
 const items=[...targets.map(t=>cli+"-"+t),cli].map(name=>({name}));
+
+const source="c1a3b7024b6629992ff07d23c467182d4be94673";
+const digest="362ad52089946b9f848c0cd2fa2dfb141fa8cb4100c39bbe53ebebd0da00495f";
+const checks=["actions","javascript-typescript","rust"].map(l=>({
+  name:"Analyze ("+l+")",app:{slug:"github-actions"},conclusion:"success"
+}));
 
 test("手動実行だけを許可し、公開ジョブにだけ環境と OIDC 権限を付与する",()=>{
   const wf=parse(readFileSync(".github/workflows/publish.yml","utf8"));
   assert.deepEqual(Object.keys(wf.on),["workflow_dispatch"]);
   assert.equal(wf.on.workflow_dispatch.inputs.publish.default,false);
+  assert.equal(wf.on.workflow_dispatch.inputs.submitted.required,true);
+  assert.equal(wf.env.SUBMITTED,"${{ inputs.submitted }}");
   assert.ok(!wf.permissions["id-token"]);
   assert.ok(!wf.jobs.plan.permissions);
   assert.equal(wf.jobs.publish.permissions["id-token"],"write");
@@ -32,23 +40,45 @@ test("手動実行だけを許可し、公開ジョブにだけ環境と OIDC �
 
 test("異なる SHA・版・起動元・失敗した CI と未完了 CodeQL を拒否する",()=>{
   const env={GITHUB_EVENT_NAME:"workflow_dispatch",GITHUB_REPOSITORY:"ttokutake/unused-check",
-    GITHUB_REF:"refs/heads/main",GITHUB_REF_PROTECTED:"true",GITHUB_SHA:"head",RELEASE_VERSION:version};
-  const run={head_repository:{full_name:env.GITHUB_REPOSITORY},head_sha:"head",head_branch:"main",
+    GITHUB_REF:"refs/heads/main",GITHUB_REF_PROTECTED:"true",GITHUB_SHA:source,RELEASE_VERSION:version,
+    CI_RUN:"53275290092",ZIP_SHA256:digest};
+  const run={id:53275290092,head_repository:{full_name:env.GITHUB_REPOSITORY},head_sha:source,head_branch:"main",
     path:".github/workflows/ci.yml",event:"push",conclusion:"success"};
-  const checks=["actions","javascript-typescript","rust"].map(l=>({
-    name:"Analyze ("+l+")",app:{slug:"github-actions"},conclusion:"success"
-  }));
-  checkRun(env,run,"head",checks);
+  checkRun(env,run,source,checks);
+  const advanced={...env,GITHUB_SHA:"updated"};
+  if(version==="0.1.1"){
+    checkRun(advanced,run,"updated",checks);
+    for(const change of [{CI_RUN:"53275290093"},{ZIP_SHA256:"a".repeat(64)}]){
+      assert.throws(()=>checkRun({...advanced,...change},run,"updated",checks));
+    }
+    assert.throws(()=>checkRun(advanced,{...run,id:123},"updated",checks));
+    assert.throws(()=>checkRun(advanced,{...run,head_sha:"updated"},"updated",checks));
+  }else{
+    assert.throws(()=>checkRun(advanced,run,"updated",checks));
+  }
   for(const change of [{GITHUB_REF:"refs/tags/main"},{GITHUB_EVENT_NAME:"pull_request"},
     {GITHUB_REF_PROTECTED:"false"},{RELEASE_VERSION:"x"}]){
-    assert.throws(()=>checkRun({...env,...change},run,"head",checks));
+    assert.throws(()=>checkRun({...env,...change},run,source,checks));
   }
   for(const change of [{head_sha:"old"},{head_repository:{full_name:"fork"}},{event:"pull_request"},
     {path:"other.yml"},{head_branch:"test"},{conclusion:"failure"}]){
-    assert.throws(()=>checkRun(env,{...run,...change},"head",checks));
+    assert.throws(()=>checkRun(env,{...run,...change},source,checks));
   }
   assert.throws(()=>checkRun(env,run,"updated",checks));
-  assert.throws(()=>checkRun(env,run,"head",checks.slice(1)));
+  assert.throws(()=>checkRun(env,run,source,checks.slice(1)));
+});
+
+test("復旧用 main は元のコミットを含み、配布手順だけ変更して検査に合格したものに限る",{skip:version!=="0.1.1"},()=>{
+  const diff={status:"ahead",merge_base_commit:{sha:source},files:[{status:"modified",filename:"scripts/publish.mjs"}]};
+  const results=[...checks,{name:"verify",app:{slug:"github-actions"},conclusion:"success"}];
+  checkRecovery(diff,results);
+  for(const change of [{status:"diverged"},{merge_base_commit:{sha:"other"}},
+    {files:[...diff.files,{status:"modified",filename:"prototype/distribution.mjs"}]},
+    {files:[{status:"renamed",filename:"PUBLISH.md"}]}]){
+    assert.throws(()=>checkRecovery({...diff,...change},results));
+  }
+  assert.throws(()=>checkRecovery(diff,checks));
+  assert.throws(()=>checkRecovery(diff,results.slice(1)));
 });
 
 test("承認者なし・main 以外も許可する環境は拒否する",()=>{
@@ -116,11 +146,74 @@ test("途中失敗から再開し、レジストリ反映後に CLI を最後に
 });
 
 test("対象 SHA が違う・期限切れ・重複・ダイジェスト違いの成果物は拒否する",()=>{
-  const env={GITHUB_SHA:"head",ZIP_SHA256:"abc"};
-  const zip={id:1,name:"npm-candidate-head",expired:false,digest:"sha256:abc"};
-  assert.equal(candidate(env,[zip]),1);
+  const env={GITHUB_SHA:source,ZIP_SHA256:digest};
+  const zip={id:18457401880,name:"npm-candidate-"+source,expired:false,digest:"sha256:"+digest};
+  assert.equal(candidate(env,[zip]),zip.id);
+  if(version==="0.1.1"){
+    assert.throws(()=>candidate(env,[{...zip,id:1}]));
+    assert.equal(candidate({...env,GITHUB_SHA:"updated"},[zip]),zip.id);
+  }
   for(const list of [[zip,zip],[{...zip,expired:true}],[{...zip,name:"npm-candidate-old"}],
     [{...zip,digest:"sha256:other"}]]){
     assert.throws(()=>candidate(env,list));
   }
+});
+
+test("元の1件を保持し、メタデータと tgz が順に遅れても送信は残り7件に各1回だけ",async()=>{
+  const sent=[],delays=[];
+  const ready=new Set([items[0]]);
+  let elapsed=0;
+  const lookup=item=>{
+    if(item===items[1]&&sent.includes(item))return elapsed<100000?false:elapsed<370000?"pending":true;
+    return ready.has(item);
+  };
+  await release(items,lookup,item=>{
+    if(item!==items[1])assert.ok(elapsed>=370000);
+    sent.push(item);
+    ready.add(item);
+  },ms=>{delays.push(ms);elapsed+=ms},submittedCount({SUBMITTED:"1"}));
+  assert.deepEqual(sent,items.slice(1));
+  assert.deepEqual(delays.slice(0,4),[5000,10000,20000,30000]);
+  assert.ok(delays.every(ms=>ms<=30000));
+});
+
+test("送信済み・結果不明・権限エラー・内容不一致では再送も後続送信もしない",async()=>{
+  const never=()=>assert.fail("送信禁止");
+  for(const count of [undefined,"","-1","9","1.5",...(version==="0.1.1"?["0"]:[])]){
+    assert.throws(()=>submittedCount({SUBMITTED:count}));
+  }
+  await assert.rejects(release(items,()=>false,never,never,1),/再送しません/);
+  await assert.rejects(release(items,()=>"pending",never),/再送しません/);
+  for(const reason of ["HTTP 403","内容不一致"]){
+    const sent=[];
+    await assert.rejects(release(items,()=>{
+      if(sent.length)throw Error(reason);
+      return false;
+    },i=>sent.push(i),never),new RegExp(reason));
+    assert.deepEqual(sent,[items[0]]);
+  }
+  const sent=[];
+  await assert.rejects(release(items,()=>false,i=>{sent.push(i);throw Error("応答不明")},never),/応答不明/);
+  assert.deepEqual(sent,[items[0]]);
+});
+
+test("tgz の404だけを反映待ちとし、メタデータの異常や権限エラーと区別する",async()=>{
+  const item={name:cli,integrity:"sha512-ok"};
+  const tarball="https://registry.npmjs.org/"+cli+"/-/unused-check-"+version+".tgz";
+  const info={name:cli,"dist-tags":{latest:version},
+    versions:{[version]:{...item,version,dist:{integrity:item.integrity,tarball}}}};
+  const request=status=>url=>url===tarball?new Response(null,{status}):Response.json(info);
+  assert.equal(await published(item,request(404)),"pending");
+  for(const status of [401,403,500]){
+    await assert.rejects(published(item,request(status)),new RegExp("HTTP "+status));
+  }
+  await assert.rejects(published(item,()=>new Response(null,{status:404})),/HTTP 404/);
+  await assert.rejects(published(item,()=>Response.json({...info,versions:{}})));
+  const partial={...info,"dist-tags":{latest:"0.0.1"},versions:{"0.0.1":{}},time:{[version]:"2027-01-02"}};
+  await assert.rejects(published(item,()=>Response.json(partial)),/公開日時/);
+  let elapsed=0;
+  const sent=[];
+  await assert.rejects(release(items,()=>sent.length?"pending":false,i=>sent.push(i),ms=>{elapsed+=ms}),/反映/);
+  assert.deepEqual(sent,[items[0]]);
+  assert.equal(elapsed,600000);
 });
