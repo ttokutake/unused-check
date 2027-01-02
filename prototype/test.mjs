@@ -352,6 +352,55 @@ test("dependency evidence distinguishes type providers, executable aliases and u
   assert.deepEqual(r.modules.issues.binaries,[{file:"app.js",name:"missing-tool"}]);
 });
 
+test("node_modules から読み込む配布資材は import と区別して依存の根拠にする",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({private:true,scripts:{build:"node scripts/build.ts"},
+    dependencies:{"pdfjs-dist":"1","@demo/fonts":"1"}}));
+  put("scripts/build.ts",[
+    'import {readFileSync as read,copyFileSync} from "node:fs";',
+    'for(const name of ["LICENSE","worker.js"]) read(`node_modules/pdfjs-dist/${name==="LICENSE"?"":"build/"}${name}`);',
+    'copyFileSync("./node_modules/@demo/fonts/font.woff2","out.woff2");'
+  ].join("\n"));
+  const r=check(0,"--usage");
+  assert.deepEqual(r.staticImports.withoutStaticImport.dependencies,["@demo/fonts","pdfjs-dist"]);
+  assert.deepEqual(r.staticImports.unusedDependencyCandidates.dependencies,[]);
+  assert.deepEqual(r.staticImports.evidence,["@demo/fonts","pdfjs-dist"].map(name=>["scripts/build.ts",name,"node_modules asset"]));
+  assert.deepEqual(r.usage.dependencies.map(x=>x.name).sort(),["@demo/fonts","pdfjs-dist"]);
+  assert.deepEqual(r.unresolved,[["scripts/build.ts",2,"dynamic readFileSync"]]);
+  assert.deepEqual(check(0,"--ci").findings,[]);
+  put("scripts/build.ts",'import {readFileSync} from "fs";readFileSync("node_modules/pdfjs-dist/worker.js")');
+  assert.deepEqual(check(1,"--ci").findings.map(x=>x.detail),["@demo/fonts"]);
+});
+
+test("未到達・同名関数・可変パッケージ名・別の階層は依存の根拠にしない",t=>{
+  const {put,check}=project(t);
+  put("package.json",JSON.stringify({private:true,main:"app.ts",dependencies:{unused:"1","@demo/part":"1"}}));
+  put("app.ts",[
+    'import {readFileSync} from "node:fs";',
+    'function shadow(readFileSync){readFileSync("node_modules/unused/x")}',
+    'readFileSync(`node_modules/unused${suffix}/x`);readFileSync(`node_modules/@demo/part${suffix}/x`);',
+    'readFileSync("node_modules/unused/../other/x");readFileSync("other/node_modules/unused/x");',
+    'readFileSync("node_modules/unused-extra/x");readFileSync("node_modules/@demo/part-extra/x");',
+    'readFileSync(`node_modules/unused/${dir}/../x`);',
+    'console.log("node_modules/unused/x",shadow)'
+  ].join("\n"));
+  put("orphan.ts",'import {readFileSync} from "node:fs";readFileSync("node_modules/unused/x")');
+  const r=check(1);
+  assert.deepEqual(r.staticImports.unusedDependencyCandidates.dependencies,["@demo/part","unused"]);
+  assert.deepEqual(r.staticImports.unlisted,[]);
+  assert.deepEqual(check(1,"--files").findings.map(x=>x.file),["orphan.ts"]);
+});
+
+test("ワークスペースの資材読み込みはそのメンバーの依存だけを使用済みにする",t=>{
+  const {put,check}=project(t);
+  put("package.json",'{"workspaces":["packages/*"],"dependencies":{"assets":"1"}}');
+  put("packages/demo/package.json",'{"name":"demo","scripts":{"build":"node read.js"},"devDependencies":{"assets":"1"}}');
+  put("packages/demo/read.js",'import {readFile} from "node:fs/promises";await readFile("node_modules/assets/path")');
+  const r=check(0);
+  assert.deepEqual(r.staticImports.unusedDependencyCandidates.dependencies,["assets"]);
+  assert.deepEqual(r.workspaceImports["packages/demo/package.json"].unusedDependencyCandidates.devDependencies,[]);
+});
+
 test("a local Worker class is tied to its own Vite SSR output",t=>{
   const {put,check}=project(t);
   put("package.json",'{"main":"entry.ts"}');
@@ -3198,4 +3247,87 @@ test("npm ルートの固定した直接依存の bin を照合し、競合・�
   put("npm-shrinkwrap.json",lock());
   assert.deepEqual(check(1,"--files").findings.map(x=>x.file).sort(),["nested/package-lock.json","package-lock.json"]);
   assert.deepEqual(check(1).staticImports.unusedDependencyCandidates.devDependencies,[b]);
+});
+
+test("ローカル HTML への遷移だけが次のページとその資材を到達可能にする",t=>{
+  const {put,check}=project(t);
+  put("index.html",'<a href="next.html?q=1#top" rel="icon">次へ</a><a href="https://example.invalid/old.html">外部</a><!-- <a href="old.html"> -->');
+  put("next.html",'<img src="/card.png"><a href="./index.html">先頭</a>');
+  put("old.html",'<img src="/old.png">');
+  put("public/card.png");put("public/old.png");
+  assert.deepEqual(check(1).unused,["old.html","public/old.png"]);
+  put("index.html",'<a data-href="next.html">リンクなし</a>');
+  assert.deepEqual(check(1).unused,["next.html","old.html","public/card.png","public/old.png"]);
+});
+
+test("JSX では同名引数と区別してルート相対の固定画像を追う",t=>{
+  const {put,check}=project(t);
+  put("index.html",'<script src="main.tsx"></script>');
+  put("main.tsx",[
+    'const img="/live.svg";const view=<img src={img}/>;',
+    'const path="/spare.svg";function App(path){return <img src={path}/>}',
+    'const external="https://example.invalid/spare.svg";const x=<img src={external}/>;'
+  ].join("\n"));
+  put("public/live.svg","<svg/>");put("public/spare.svg","<svg/>");
+  const r=check(1);
+  assert.deepEqual(r.unused,["public/spare.svg"]);
+  assert.ok(r.unresolved.some(([f,line])=>f==="main.tsx"&&line===2));
+});
+
+test("npm script の cat のデータ行とコメントを除き、その後の実行行を残す",t=>{
+  const {put,check}=project(t);
+  const cmd=["cat <<-'DOC'","\tnode false.js","\tDOC","echo ok # node false.js",
+    "node live.js","cat <<END","node false.js","END","node tail.js"].join("\n");
+  put("package.json",JSON.stringify({scripts:{check:cmd}}));
+  for(const name of ["live","false","tail"])put(name+".js");
+  assert.deepEqual(check(1).unused,["false.js"]);
+  put("package.json",JSON.stringify({scripts:{check:"echo 'cat <<END'\nnode false.js\n# end"}}));
+  assert.deepEqual(check(1).unused,["live.js","tail.js"]);
+});
+
+test("候補画像の srcset は src と併用し、data URL と無関係な属性は区別する",t=>{
+  const {put,check}=project(t);
+  put("index.html",`<picture>
+    <source SRCSET='/wide.png 800w, /full.png 1600w'>
+    <img src="/fallback.png" srcset="data:image/png;base64,AA 1x, /two.png?v=1 2x, /three.png 3x">
+    </picture><img srcset=/solo.png><img srcset="/a,b.png 1.5x, /bare.png, /next.png">
+    <img data-srcset="/old.png" alt='srcset="/old.png"'>
+    <!-- <img srcset="/old.png"> --><div srcset="/old.png"></div>
+    <img srcset="/invalid.png invalid, /empty.png 0w, https://example.invalid/old.png 1x"> `);
+  for(const id of ["wide","full","fallback","two","three","solo","a,b","bare","next","old","invalid","empty"])
+    put("public/"+id+".png");
+  assert.deepEqual(check(1).unused,["public/empty.png","public/invalid.png","public/old.png"]);
+  put("index.html",'<img srcset="/old.png 1x, /empty.png 2x, /invalid.png 3x">');
+  assert.deepEqual(check(1,"--files").findings.map(x=>x.file).sort(),
+    ["a,b","bare","fallback","full","next","solo","three","two","wide"].map(n=>"public/"+n+".png"));
+});
+
+test("CSS の閉じ引用符の直後も @import と url を追跡し、文字列とコメントを除く",t=>{
+  const {put,check}=project(t);
+  put("index.html",'<link rel="stylesheet" href="/src/root.css">');
+  put("src/root.css",`@import "./nested.css"; @import url('./more.css');
+    body{background:url("./bg.png?x=1"),url('./other.png#id'),url(plain.png)}
+    b::after{content:'url("stale.png")'} /* url(stale.png) */`);
+  put("src/nested.css",'a{background:url("nested.png")}');
+  put("src/more.css","a{mask:url('mask.svg')}");
+  for(const path of ["bg.png","other.png","plain.png","nested.png","mask.svg","stale.png"])put("src/"+path);
+  assert.deepEqual(check(1).unused,["src/stale.png"]);
+  put("src/root.css",'@import "./nested.css";body{background:url("stale.png")}');
+  assert.deepEqual(check(1).unused,["src/bg.png","src/mask.svg","src/more.css","src/other.png","src/plain.png"]);
+});
+
+test("動的 import は参照位置の const 別名だけをたどり、再代入・同名引数・循環は推測しない",t=>{
+  const {put,check}=project(t);
+  put("index.html",'<script type="module" src="/entry.js"></script>');
+  put("entry.js",`const path="./used.js", target=path; import(target);
+    const base="./nested.js", link=base, end=link;import(end);
+    const input="./shadow.js";function f(input){const alias=input;import(alias)}
+    let mutable="./mutable.js";mutable=other;const changed=mutable;import(changed);
+    const a=b,b=a;import(a);`);
+  for(const id of ["used","nested","shadow","mutable","old"])put(id+".js","export {}");
+  const r=check(1);
+  assert.deepEqual(r.unused,["mutable.js","old.js","shadow.js"]);
+  assert.deepEqual(r.unresolved,[3,4,5].map(n=>["entry.js",n,"dynamic import"]));
+  put("entry.js",'const a="./used.js",b=a;import(b);import("./nested.js");import("./shadow.js");import("./mutable.js");import("./old.js")');
+  assert.deepEqual(check(0,"--files").findings,[]);
 });

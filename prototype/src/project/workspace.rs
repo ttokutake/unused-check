@@ -901,6 +901,38 @@ pub(super) fn command_args(args: &[String]) -> &[String] {
     argv
 }
 
+// npm script の単純な cat ヒアドキュメントだけを読み飛ばす。
+// 閉じ行のない入力やコマンド置換を含む未引用の本文は対象外。
+fn cat_data(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    static START: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"^<(-?)[ \t]*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)"|([A-Za-z_]\w*))[ \t]*\r?$"#)
+            .unwrap()
+    });
+    let mut scan = chars.clone();
+    let header: String = scan.by_ref().take_while(|&c| c != '\n').collect();
+    let Some(m) = START.captures(&header) else {
+        return false;
+    };
+    let marker = m.iter().skip(2).flatten().next().unwrap().as_str();
+    while scan.peek().is_some() {
+        let row: String = scan.by_ref().take_while(|&c| c != '\n').collect();
+        let row = row.trim_end_matches('\r');
+        let row = if &m[1] == "-" {
+            row.trim_start_matches('\t')
+        } else {
+            row
+        };
+        if row == marker {
+            *chars = scan;
+            return true;
+        }
+        if m.get(4).is_some() && row.contains(['$', '`', '\\']) {
+            return false;
+        }
+    }
+    false
+}
+
 // コマンド位置の引用されていない予約語だけを読み飛ばし、条件の真偽は推測しない。
 pub(super) fn script_commands(text: &str) -> Vec<Vec<String>> {
     let mut commands = vec![];
@@ -941,7 +973,15 @@ pub(super) fn script_commands(text: &str) -> Vec<Vec<String>> {
             _ if quote == Some(ch) => quote = None,
             _ if quote.is_some() => word.push(ch),
             '\'' | '"' => quote = Some(ch),
-            '#' if word.is_empty() => break,
+            '#' if word.is_empty() => while chars.next_if(|&c| c != '\n').is_some() {},
+            '<' if word.is_empty()
+                && args == ["cat"]
+                && chars.peek() == Some(&'<')
+                && cat_data(&mut chars) =>
+            {
+                commands.push(std::mem::take(&mut args));
+                quoted = false;
+            }
             '|' | '&' | ';' | '\n' | ' ' | '\t' => {
                 if args.is_empty()
                     && !quoted
