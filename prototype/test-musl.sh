@@ -15,23 +15,26 @@ RUN git --version && node -v && npm -v
 DOCKER
 dir=$(mktemp -d)
 cp "$1" "$dir/probe"
-tar -cf - LICENSE prototype/{stage.mjs,install-fixture.mjs,launcher.cjs,Cargo.toml} -C "$dir" probe |
+mkdir -p "${ARCHIVE_OUT:-$dir}"
+node prototype/notices.mjs "$dir/notices" "$(uname -m)-unknown-linux-musl"
+tar -cf - LICENSE prototype/{stage.mjs,install-fixture.mjs,launcher.cjs,package-readme.md} -C "$dir" probe notices |
 docker run --rm -i --network none --user node --cap-drop ALL --security-opt no-new-privileges \
   -e HOME=/tmp -e ARCH="$arch" unused-check-test-musl sh -eu -c '
+  exec 3>&1 1>&2
   mkdir /tmp/test && cd /tmp/test
   tar -xf -
   test "$(node -p process.arch)" = "$ARCH"
   mkdir stage consumer project
-  node prototype/stage.mjs probe stage prototype/Cargo.toml
+  node prototype/stage.mjs probe stage notices
   node prototype/install-fixture.mjs stage consumer
   cd consumer
   test -x "node_modules/@ttokutake/unused-check-linux-$ARCH-musl/probe"
-  # インストール後もライセンスと試験用の告知が完全に残ることを確認する。
+  # インストール後もライセンスと対象別の告知が完全に残ることを確認する。
   platform=node_modules/@ttokutake/unused-check-linux-$ARCH-musl
-  cmp "$platform/THIRD_PARTY_NOTICES" ../prototype/Cargo.toml
+  cmp "$platform/THIRD_PARTY_NOTICES" ../notices
   cmp "$platform/probe" ../probe
   cmp "$platform/LICENSE" ../LICENSE
-  cmp node_modules/unused-check/LICENSE ../LICENSE
+  cmp node_modules/@ttokutake/unused-check/LICENSE ../LICENSE
   cd ../project
   git init -q
   echo "<html></html>" > index.html
@@ -45,4 +48,5 @@ docker run --rm -i --network none --user node --cap-drop ALL --security-opt no-n
   node -e "const r=require(\"./result.json\");if(r.errors!==1||r.findings[0].file!==\"check.js\")process.exit(1)"
   echo "<script type=\"module\" src=\"./check.js\"></script>" > index.html
   "$cli" --project --ci
-'
+  cat "../consumer/linux-$ARCH-musl.tgz" >&3
+' > "${ARCHIVE_OUT:-$dir}/linux-$arch-musl.tgz"

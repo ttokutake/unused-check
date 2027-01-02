@@ -52,10 +52,11 @@ jobs:
   test:
     env:
       UNUSED_CHECK_RELEASE: "1"
+      RUSTUP_TOOLCHAIN: "1.101.0"
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-11-arm]
+        os: [ubuntu-24.04, windows-latest, ubuntu-24.04-arm, macos-15, windows-11-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out repository
@@ -73,10 +74,16 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Analyzer tests
         run: pnpm test
+      - name: 配布用ツールチェーンを固定
+        run: rustup toolchain install 1.101.0 --profile minimal --component clippy
+      - name: Debian 12 で Linux glibc 版をビルド
+        if: runner.os == 'Linux'
+        run: bash prototype/build-gnu.sh
       - name: Build isolated Rust probe (release)
+        if: runner.os != 'Linux'
         run: cargo build --release --locked --manifest-path prototype/Cargo.toml
       - name: Check the repository with the native analyzer
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: prototype/target/release/unused-check-probe --project --ci --format=markdown
       - name: Compare reference fixtures with Knip and the native probe
         env:
@@ -84,23 +91,76 @@ jobs:
         run: pnpm test:parity
       - name: Check Rust diagnostics
         run: cargo clippy --release --locked --all-targets --manifest-path prototype/Cargo.toml -- -D warnings
-      - name: Compare native probe, local launcher and TypeScript control
-        run: node --test prototype/test.mjs
-      - name: Test offline npm packages on native Alpine Linux
+      - name: 配布対象の告知・梱包・導入試験
+        env:
+          ARCHIVE_OUT: ${{ runner.temp }}/archives
+          NATIVE_NOTICES: ${{ runner.temp }}/THIRD_PARTY_NOTICES
+        run: |
+          node prototype/notices.mjs "${{ runner.temp }}/THIRD_PARTY_NOTICES"
+          node --test prototype/test.mjs
+      - name: macOS の対象とリンク先を確認
+        if: runner.os == 'macOS'
+        run: |
+          otool -L prototype/target/release/unused-check-probe
+          xcrun vtool -show-build prototype/target/release/unused-check-probe
+      - name: Windows の依存 DLL を確認
+        if: runner.os == 'Windows'
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $tool = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Host*\*\dumpbin.exe" | Sort-Object FullName | Select-Object -Last 1
+          & $tool.FullName /DEPENDENTS prototype/target/release/unused-check-probe.exe
+      - name: Linux の互換性と Alpine の導入試験
+        env:
+          ARCHIVE_OUT: ${{ runner.temp }}/archives
         if: runner.os == 'Linux'
         run: |
+          bash prototype/test-gnu.sh
           target="$(uname -m)-unknown-linux-musl"
           rustup target add "$target"
           export PATH="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin:$PATH"
           RUSTFLAGS="-C linker=rust-lld" cargo build --release --locked --manifest-path prototype/Cargo.toml --target "$target"
           bash prototype/test-musl.sh "prototype/target/$target/release/unused-check-probe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packed-${{ matrix.os }}
+          path: ${{ runner.temp }}/archives/*.tgz
+          if-no-files-found: error
+          retention-days: 2
+  archives:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packed-*
+          merge-multiple: true
+          path: archives
+      - name: 全対象の内容と任意依存の選択を検証
+        run: |
+          node prototype/verify-archives.mjs archives
+          cd archives
+          sha256sum *.tgz | tee SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-candidate-${{ github.sha }}
+          path: archives/
+          if-no-files-found: error
+          retention-days: 14
   verify:
     if: always()
-    needs: [quality, test]
+    needs: [quality, test, archives]
     runs-on: ubuntu-latest
     steps:
       - name: Require passing tests
         env:
           QUALITY_RESULT: ${{ needs.quality.result }}
+          ARCHIVES_RESULT: ${{ needs.archives.result }}
           TEST_RESULT: ${{ needs.test.result }}
-        run: test "$QUALITY_RESULT" = success && test "$TEST_RESULT" = success
+        run: test "$ARCHIVES_RESULT" = success && test "$QUALITY_RESULT" = success && test "$TEST_RESULT" = success

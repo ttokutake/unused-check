@@ -8,3 +8,4 @@ prototype/src/modules.rs # Rust のモジュール接続は cargo-shear で検�
 prototype/src/project/workspace.rs # Rust のモジュール接続は cargo-shear で検査
 binaries=rustc prototype/test.mjs # CI の Rust ツールチェーンからホスト CPU を確認する外部コマンド
 binaries=unused-check prototype/test.mjs # 一時プロジェクトの node_modules/.bin から梱包済み CLI を起動する導入試験
+binaries=tar prototype/verify-archives.mjs # Ubuntu 標準の tar で各 npm アーカイブの内容を照合する
