@@ -1,6 +1,6 @@
 # npm への公開
 
-初回版は公開済み。次回は [npm 配布](.github/workflows/publish.yml) を GitHub Actions から手動実行する。通常の CI、PR、タグでは公開しない。実行前に対象の版と SHA について本人の承認を得る。
+初回版は公開済み。以後は [npm 配布](.github/workflows/publish.yml) を GitHub Actions から手動実行する。通常の CI、PR、タグでは公開しない。実行前に対象の版と SHA について本人の承認を得る。
 
 ## 1. 版と成果物を確定する
 
@@ -11,13 +11,15 @@
 
 公開済みの版を異なるビルドで再作成すると不一致で停止する。特に Windows のバイナリは再ビルドで変わり得る。
 
-## 2. 次回の実公開直前に本人が行う初回設定
+## 2. 公開前の設定確認
+
+設定済みなら再登録しない。初回や失効時は実公開の直前に、次の内容で設定する。
 
 - GitHub の Settings → Environments に `npm` を作成し、Required reviewers に本人を指定。Deployment branches and tags は Selected branches and tags を選び、branch の `main` だけを登録する。タグは許可しない。本人が手動起動して自分で承認する場合は自己承認を禁止しない。管理者の保護バイパスは無効を推奨。シークレットは不要。
-- npm の対象パッケージごとに Settings → Trusted Publisher → GitHub Actions を選ぶ。所有者は `ttokutake`、repository は `unused-check`、workflow filename は `publish.yml`（ディレクトリなし）、environment は `npm`。許可は **npm publish だけ**。アカウントの2FAを有効にし、公開権限を確認する。CLI で設定する場合は各パッケージに対して次の形式を使う。
+- npm の対象パッケージごとに Settings → Trusted Publisher → GitHub Actions を選ぶ。所有者は `ttokutake`、repository は `unused-check`、workflow filename は `publish.yml`（ディレクトリなし）、environment は `npm`。このリポジトリでは直接公開用に **npm publish** を許可する。npm の設定画面で常に許可される **npm stage publish** は使わず、**npm dist-tag** は許可しない。アカウントの2FAを有効にし、公開権限を確認する。CLI で新規設定する場合は各パッケージに対して次の形式を使う。
 
 ```sh
-npm trust github PACKAGE --repo ttokutake/unused-check --file publish.yml --env npm --allow-publish
+npm trust github PACKAGE --repo ttokutake/unused-check --file publish.yml --env npm --allow-publish --allow-stage-publish
 ```
 
 ```text
@@ -35,7 +37,7 @@ npm trust github PACKAGE --repo ttokutake/unused-check --file publish.yml --env 
 
 ## 3. 手動公開と中断後の再開
 
-- 同じ入力で **publish をオン**にして起動する。plan のログと本人が承認した SHA・版・ダイジェストを照合してから、Review deployments で `npm` を承認する。GitHub ホストの公開ジョブだけが OIDC を使用する。長期トークン、認証用 npmrc、タグは不要。
+- 同じ入力で **publish をオン**にして起動する。plan のログと本人が承認した SHA・版・ダイジェストを照合してから、Review deployments で本人が GitHub Environment `npm` を1回承認する。承認はその実行の8件に共通で、npm 側での段階公開や個別承認は行わない。再実行時は改めて承認する。GitHub ホストの公開ジョブだけが OIDC を使用する。長期トークン、認証用 npmrc、タグは不要。
 - 承認後も同じ main・CI・ZIP と SHA256SUMS を再確認する。全パッケージの版・公開名・リポジトリ・同梱物を照合し、ネイティブ7件を順に公開する。レジストリの版・SHA-512 と実際の tgz がすべて一致してから CLI を最後に公開する。公開時は provenance を要求し、公開後に npm の各パッケージでリポジトリと実行元を確認する。
 - 失敗時は後続を止める。通信障害や反映待ちなら、レジストリの状態を確認し、同じ main・版・実行 ID・ダイジェストで再実行する。一致済みだけをスキップする。同じ版で内容が違う場合、main が進んだ場合、成果物が失効した場合は停止して新しい版を検討する。途中で main を更新しない。再梱包、強制公開、別の版への自動切替は行わない。
 - 公開後は隔離環境で実インストールを確認する。既存アプリは全件の公開から72時間以上経過後に導入を別途判断し、経過時間の例外は追加しない。
