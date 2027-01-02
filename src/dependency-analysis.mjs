@@ -7,6 +7,7 @@ import picomatch from "picomatch";
 
 const groups=["dependencies","devDependencies","peerDependencies","optionalDependencies"];
 const binProviders={
+  "unused-check":["@ttokutake/unused-check"],
   tsc:["typescript"],tsserver:["typescript"],biome:["@biomejs/biome"],
   playwright:["@playwright/test","playwright"],eslint:["eslint"],prettier:["prettier"],
   vite:["vite"],vitest:["vitest"],wrangler:["wrangler"],quint:["@informalsystems/quint"],
@@ -67,10 +68,36 @@ export function analyzeDependencies(root,graph,imports) {
     if(!targets.length || targets.some(target=>owner(target)===packagePath))
       mark(owner(file),name,{file,reason:targets.length?"workspace package import":"unresolved workspace import",specifier:spec});
   }
+  // npm の lock にある、マニフェストと同じ固定版の直接依存だけを使う。
+  const npmBins=new Map();
+  const lock=paths.has("npm-shrinkwrap.json")?"npm-shrinkwrap.json":"package-lock.json";
+  if(manifests.has("package.json")&&paths.has(lock)){
+    const text=read(lock);
+    let data;
+    try{data=JSON.parse(text);}catch{ /* 解析できなければ bin の根拠にしない。 */ }
+    if([2,3].includes(data?.lockfileVersion)){
+      for(const group of ["dependencies","devDependencies","optionalDependencies"]){
+        for(const [name,spec] of Object.entries(manifests.get("package.json")[group]??{})){
+          const entry=data.packages?.["node_modules/"+name];
+          if(typeof spec!=="string"||!spec||data.packages?.[""]?.[group]?.[name]!==spec||
+            entry?.version!==spec||entry.link===true)continue;
+          npmBins.set(name,entry.bin && typeof entry.bin==="object"&&!Array.isArray(entry.bin)?entry.bin:{});
+        }
+      }
+    }
+  }
   function binary(manifest,file,bin,{line,runner=false,reason="script binary"}={}){
     if(!bin || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(bin) || shellBuiltins.has(bin))return;
+    const rootBin=manifest==="package.json";
+    const locked=rootBin?[...npmBins].filter(([,bins])=>typeof bins?.[bin]==="string"&&bins[bin]).map(([name])=>name):[];
+    if(locked.length>1)return;
     const providers=Object.hasOwn(binProviders,bin)?binProviders[bin]:[bin];
-    const matching=providers.filter(n=>declared(manifest,n));
+    const matching=locked.length?locked:providers.filter(name=>{
+      if(!declared(manifest,name)||rootBin&&npmBins.has(name))return false;
+      if(bin!=="unused-check")return true;
+      const pkg=manifests.get(manifest);
+      return !declared(manifest,bin)&&groups.some(g=>typeof pkg[g]?.[name]==="string"&&!/[:/@]/.test(pkg[g][name]));
+    });
     if(matching.length)for(const name of matching)mark(manifest,name,{file,line,reason,binary:bin});
     else if(!runner && platformTools.has(bin))externalBinaries.push({file,line,binary:bin,reason:"platform tool"});
     else unlistedBins.push({manifest,file,line,binary:bin,possibleProviders:providers});

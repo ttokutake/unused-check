@@ -252,7 +252,7 @@ impl Graph {
             }
             for args in script_commands(tail) {
                 let argv = command_args(&args);
-                self.command_tools(manifest, &argv.join(" "));
+                self.command_tools(manifest, argv);
                 let mut words = argv.iter().map(String::as_str);
                 let tool = words.next();
                 if matches!(tool, Some("cd" | "pushd" | "popd")) {
@@ -418,27 +418,98 @@ impl Graph {
         }
     }
 
-    pub(super) fn command_tools(&mut self, file: &str, command: &str) {
-        let command = command
-            .trim()
-            .trim_start_matches("run: ")
-            .trim_start_matches("pnpm exec ");
-        let Some(tool) = command.split_whitespace().next() else {
+    // npm はルートの shrinkwrap を優先する。推移依存や古い lock の bin は根拠にしない。
+    fn npm_lock(&mut self, root: &Value) -> Result<()> {
+        let Some(lock) = ["npm-shrinkwrap.json", "package-lock.json"]
+            .into_iter()
+            .find(|path| self.files.contains(*path))
+        else {
+            return Ok(());
+        };
+        self.root(lock, "npm lockfile");
+        let Ok(data) = serde_json::from_str::<Value>(&read(lock)?) else {
+            return Ok(());
+        };
+        if !matches!(data["lockfileVersion"].as_u64(), Some(2 | 3)) {
+            return Ok(());
+        }
+        let packages = &data["packages"];
+        for group in ["dependencies", "devDependencies", "optionalDependencies"] {
+            for (name, spec) in root[group].as_object().into_iter().flatten() {
+                let entry = &packages[format!("node_modules/{name}")];
+                if spec.as_str().is_none_or(str::is_empty)
+                    || packages[""][group][name] != *spec
+                    || entry["version"] != *spec
+                    || entry["link"] == true
+                {
+                    continue;
+                }
+                let bins = self.npm_bins.entry(name.clone()).or_default();
+                if let Some(map) = entry["bin"].as_object() {
+                    for (bin, path) in map {
+                        if path.as_str().is_some_and(|p| !p.is_empty()) {
+                            bins.insert(bin.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn command_tools(&mut self, file: &str, argv: &[String]) {
+        let Some((first, args)) = argv.split_first() else {
             return;
         };
-        let package = match tool {
-            "tsc" | "tsserver" => "typescript",
-            "quint" => "@informalsystems/quint",
-            "biome" => "@biomejs/biome",
-            "playwright" => "@playwright/test",
-            "knip" | "vite" | "vitest" | "tsx" | "wrangler" => tool,
-            _ => return,
+        let tool = first
+            .strip_prefix("./node_modules/.bin/")
+            .or_else(|| first.strip_prefix("node_modules/.bin/"))
+            .unwrap_or(first);
+        let owner = self.owner(file);
+        let root = owner == "package.json";
+        let mut locked = self
+            .npm_bins
+            .iter()
+            .filter(|(_, bins)| root && bins.contains(tool));
+        let package = if let Some((name, _)) = locked.next() {
+            if locked.next().is_some() {
+                return;
+            }
+            name.as_str()
+        } else {
+            let known = match tool {
+                // pnpm の hasBin はコマンド名を含まない。既知の公開名だけを対応付ける。
+                "unused-check" => {
+                    let pkg = &self.manifests[owner];
+                    let groups = ["dependencies", "devDependencies", "optionalDependencies"];
+                    if groups.iter().any(|g| pkg[*g].get(tool).is_some())
+                        || !groups.iter().any(|g| {
+                            pkg[*g]["@ttokutake/unused-check"]
+                                .as_str()
+                                .is_some_and(|v| !v.contains([':', '/', '@']))
+                        })
+                    {
+                        return;
+                    }
+                    "@ttokutake/unused-check"
+                }
+                "tsc" | "tsserver" => "typescript",
+                "quint" => "@informalsystems/quint",
+                "biome" => "@biomejs/biome",
+                "playwright" => "@playwright/test",
+                "knip" | "vite" | "vitest" | "tsx" | "wrangler" => tool,
+                _ => return,
+            };
+            if root && self.npm_bins.contains_key(known) {
+                return;
+            }
+            known
         };
         self.evidence
             .insert((file.into(), package.into(), "script command"));
-        if tool == "vitest"
-            && command
-                .split_whitespace()
+        if package == "vitest"
+            && args
+                .iter()
                 .any(|w| w == "--coverage" || w == "--coverage.enabled=true")
         {
             self.evidence
@@ -529,6 +600,9 @@ impl Graph {
         } else {
             Value::Null
         };
+        if root.is_object() {
+            self.npm_lock(&root)?;
+        }
         let config = "pnpm-workspace.yaml";
         let yaml = if self.files.contains(config) {
             read(config)?
