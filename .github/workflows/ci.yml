@@ -76,7 +76,11 @@ jobs:
         run: pnpm test
       - name: 配布用ツールチェーンを固定
         run: rustup toolchain install 1.101.0 --profile minimal --component clippy
+      - name: Debian 12 で Linux glibc 版をビルド
+        if: runner.os == 'Linux'
+        run: bash prototype/build-gnu.sh
       - name: Build isolated Rust probe (release)
+        if: runner.os != 'Linux'
         run: cargo build --release --locked --manifest-path prototype/Cargo.toml
       - name: Check the repository with the native analyzer
         if: matrix.os == 'ubuntu-24.04'
@@ -129,6 +133,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version-file: .node-version

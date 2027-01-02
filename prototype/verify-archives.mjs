@@ -63,3 +63,28 @@ for(const [index,id] of ids.entries()){
     console.log(id,index===0?"実行確認":"npm の対象指定による選択確認");
   }finally{rmSync(cwd,{recursive:true,force:true});}
 }
+
+// 実際の導入入口も独立した空ディレクトリで確認。公開後の経過時間はローカルでは検証できない。
+const consumer=mkdtempSync(join(tmpdir(),"pnpm-archives-"));
+try{
+  writeFileSync(join(consumer,"package.json"),JSON.stringify({
+    private:true,devDependencies:{[cli]:tar("cli")},scripts:{"check:files":"unused-check --files"}
+  }));
+  writeFileSync(join(consumer,"pnpm-workspace.yaml"),[
+    "minimumReleaseAge: 4320","minimumReleaseAgeStrict: true","minimumReleaseAgeIgnoreMissingTime: false",
+    "overrides: "+JSON.stringify(overrides),""
+  ].join("\n"));
+  execFileSync("pnpm",["install","--offline","--ignore-scripts","--no-frozen-lockfile"],{cwd:consumer});
+  execFileSync("git",["init","-q"],{cwd:consumer});
+  writeFileSync(join(consumer,"index.html"),"<main></main>");
+  execFileSync("git",["add","index.html","package.json","pnpm-lock.yaml","pnpm-workspace.yaml"],{cwd:consumer});
+  const check=()=>spawnSync("pnpm",["--silent","check:files"],{cwd:consumer});
+  const clean=check();
+  assert.equal(clean.status,0,clean.stderr.toString());
+  writeFileSync(join(consumer,"orphan.ts"),"export const unused=1");
+  execFileSync("git",["add","orphan.ts"],{cwd:consumer});
+  const orphan=check();
+  assert.equal(orphan.status,1);
+  assert.deepEqual(JSON.parse(orphan.stdout).findings.map(f=>f.file),["orphan.ts"]);
+  console.log("pnpm check:files 終了 0 / 1");
+}finally{rmSync(consumer,{recursive:true,force:true});}

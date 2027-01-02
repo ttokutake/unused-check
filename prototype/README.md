@@ -305,7 +305,7 @@ JSON 形式は `schemaVersion` 2。未除外の件数は `errors`、各検出は
 
 | 対象 | 実行検査 | 互換性の確認範囲 |
 |---|---|---|
-| linux-x64-gnu / linux-arm64-gnu | Ubuntu、同じ CPU の Debian 12 コンテナ | glibc 2.36 を目標に実行。要求シンボルの WEAK は必須版と区別 |
+| linux-x64-gnu / linux-arm64-gnu | Ubuntu、同じ CPU の Debian 12 コンテナ | [Debian 12 でビルド](build-gnu.sh) し glibc 2.36 で起動。要求シンボルの WEAK は必須版と区別 |
 | linux-x64-musl / linux-arm64-musl | 同じ CPU の Alpine コンテナ | 固定した Node イメージの範囲。glibc の代替として強制選択しない |
 | darwin-x64 / darwin-arm64 | macOS ランナー | vtool と otool で最低 OS とリンク先を記録 |
 | win32-x64 / win32-arm64 | Windows ランナー | dumpbin で DLL と CRT を確認。システム DLL は同梱しない |
@@ -316,7 +316,7 @@ Git と Node.js が必要です。上記より古い環境や各 OS の全バー
 
 ### 成果物を確認する
 
-1. [CI](../.github/workflows/ci.yml) の各ホストで検査したアーカイブを archives ジョブで集約します。ランチャーは Linux x64 glibc の1件を採用します。[統合試験](verify-archives.mjs) は実アーカイブ9個から npm の対象指定で8通りの選択を照合します。このジョブで起動するのは Linux x64 glibc だけです。
+1. [CI](../.github/workflows/ci.yml) の各ホストで検査したアーカイブを archives ジョブで集約します。ランチャーは Linux x64 glibc の1件を採用します。[統合試験](verify-archives.mjs) は実アーカイブ9個から npm の対象指定で8通りの選択を照合します。同じ実アーカイブで pnpm の check:files も確認します。このジョブで起動するのは Linux x64 glibc だけです。
 2. 公開候補には、承認・マージ後の main で全検査が成功した実行だけを使います。PR の成果物は検証用です。空ディレクトリで `gh run download RUN_ID -n npm-candidate-COMMIT_SHA` を実行し、`sha256sum -c SHA256SUMS` と実行ログを照合します。保持期間は14日間です。
 3. 各アーカイブに MIT LICENSE と package.json、CLI には launcher.cjs と README.md、ネイティブには probe（Windows は probe.exe）と THIRD_PARTY_NOTICES が入ります。バイナリと告知、リンク先、配布権限、名前・版の空きを最終確認します。
 4. 公開は別承認です。本人のログイン・2FA 後、検査したネイティブ8件を先に公開し、全件の取得・整合性を確認してから cli.tgz を公開します。再梱包しません。CI には公開処理も認証情報も置きません。公開後に隔離環境で導入を試し、最後の公開から72時間以上経過後に1アプリでファイル検査だけを比較します。
