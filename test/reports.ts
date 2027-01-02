@@ -29,7 +29,7 @@ type Result={
   possibleReferences?:Record<string,AssetRef[]>};
 type Edit={name:string;line:number;byte:number;remove:string};
 type Change={file:string;action:string;reason?:string;edits?:Edit[];entry?:string;class?:string;localUseLines?:number[]};
-type Probe={
+type RunCheck={
   (expected:number,flag:"--ci"|"--files",...args:string[]):Report;
   (expected:number,flag:"--preview"|"--autofix"): {applied:boolean;changes:Change[]};
   (expected:number,flag:`--preview-exports=${string}`|`--fix-exports=${string}`):{applied:boolean;edits:Edit[]};
@@ -38,4 +38,4 @@ type Probe={
   (expected:number,flag:"--locals",...args:string[]):Result & {locals:Binding[]};
   (expected:number,...args:("--no-actions"|"--no-cloudflare"|`--condition=${string}`|"--verify-outputs"|"--strict-dynamic")[]):Result;
 };
-export type {Inputs,Report,Result,Probe};
+export type {Inputs,Report,Result,RunCheck};

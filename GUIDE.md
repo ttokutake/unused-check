@@ -1,7 +1,7 @@
 <a id="native-graph-experiment"></a>
 # Rust 版の検査と比較試験
 
-公開 CLI は `unused-check` です。この文書の `unused-check-probe` は同じ解析器の開発時の実行ファイル名です。
+開発時は `target/release/unused-check`、npm 版では `unused-check` で同じ解析器を実行できます。Windows では開発用バイナリに `.exe` が付きます。
 
 以下は開発用の入口指定モードです。入口をリポジトリ相対パスで指定し、`src/` 以下で Git が追跡する JS、JSX、TS、TSX、MJS、CJS、MTS、CTS を読み取ります。相対パスによる静的な ESM import（型を含む）と再公開を、完全一致、拡張子の補完、ディレクトリの index の順に解決します。ファイル間の参照と到達できないソースのパスを重複なく整列して返します。到達できないファイルがなければ終了コード 0、候補があれば 1、入力または構文解析のエラーは 2 です。信頼できる作業ツリーで、大文字・小文字が正しく、ファイル名が通常の UTF-8 で、リンクがないことを前提とします。
 
@@ -13,13 +13,13 @@
 JS の依存をインストール後、プロジェクトのルートで以下を実行します。
 
 ```sh
-cargo build --release --locked --manifest-path prototype/Cargo.toml
-node --test prototype/test.ts
+cargo build --release --locked
+node --test test/native.test.ts
 
 repo=$PWD
 # src/main.ts を追跡する隔離した Git 作業ツリーのルートに移動してから実行
-node "$repo/prototype/reference.ts" src/main.ts
-"$repo/prototype/target/release/unused-check-probe" src/main.ts
+node "$repo/test/reference.ts" src/main.ts
+"$repo/target/release/unused-check" src/main.ts
 ```
 
 テストでは両実装と仮配置したランチャーで、循環、型 import、ディレクトリ解決、孤立ファイル、そのファイルを接続した状態、入口の欠落、構文エラーを比較します。プラットフォーム別パッケージがない場合の失敗も確認します。`CARGO_TARGET_DIR` が未指定なら Cargo の既定の出力先を使います。
@@ -72,7 +72,7 @@ Git 追跡パスはすべて候補に含めます。ルートのメタデータ�
 <a id="comparison-with-the-full-js-cli"></a>
 ### JS CLI 全体との比較
 
-以下は旧 JS CLI 廃止前の記録です。同じ7件の固定状態をオフラインで比較しました。ツール側の 旧 JS CLI（CLI を絶対パスで指定し、アプリ側を作業ディレクトリに設定）、ネイティブの `--project`、ローカルで梱包したランチャーを使いました。使い捨てコピーごとに、変更前、孤立した src/unused-check-probe.ts を新規追跡した後、実際の入口からそのファイルを import した後を検査しました。未使用の期待値は空、追加したファイルのみ、空で、終了コードは 0、1、0 です。さらに独立した Markdown ガイド、アイコン、JSON、バイナリを追跡し、次に README からガイドへ、ガイドから他の3件へリンクしました。期待する終了コードは 1、0 です。到達・未使用のパス集合と、重複を含む警告を比較します。個別の辺の説明には差があります。
+以下は旧 JS CLI 廃止前の記録です。同じ7件の固定状態をオフラインで比較しました。ツール側の 旧 JS CLI（CLI を絶対パスで指定し、アプリ側を作業ディレクトリに設定）、ネイティブの `--project`、ローカルで梱包したランチャーを使いました。使い捨てコピーごとに、変更前、孤立した src/unused-check.ts を新規追跡した後、実際の入口からそのファイルを import した後を検査しました。未使用の期待値は空、追加したファイルのみ、空で、終了コードは 0、1、0 です。さらに独立した Markdown ガイド、アイコン、JSON、バイナリを追跡し、次に README からガイドへ、ガイドから他の3件へリンクしました。期待する終了コードは 1、0 です。到達・未使用のパス集合と、重複を含む警告を比較します。個別の辺の説明には差があります。
 
 | 入力 | 単一入口での追加候補 | JS の警告 | プロジェクトモードの警告 |
 | --- | ---: | ---: | ---: |
@@ -150,7 +150,7 @@ npm script では、コメントの後の行と、単純な `cat <<EOF` や `cat
 
 [ビルドの基準ディレクトリ](https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/ActionManager.cs#L987-L994) は Dockerfile の親です。`COPY ./run.sh /bin/run` や `ADD data.txt /data` のように、固定の相対パスで追跡ファイルを1件指定する単純な命令を行番号付きでたどります。ビルドやスクリプトの実行は行いません。オプション付きの命令（`--from` など）、URL、変数、ワイルドカード、ディレクトリ、引用符付きの入力や JSON 形式は対象外です。行継続やヒアドキュメントの可能性がある定義では入力の推定を止めます。追跡中の専用 `<Dockerfile名>.dockerignore` または同じディレクトリの `.dockerignore` があれば前者を優先して設定自体を参照し、除外規則の適用結果は推定しません。これらの未対応ケースでコンテナにだけ取り込むファイルは個別に確認してください。
 
-リモートの定義は取得せず、式やコマンドを実行しません。Rust 試作で追跡するのは上記ディレクトリ内の静的なパスとブロック形式が中心です。インラインのマッピング、任意のチェックアウト先には未対応です。外部リポジトリだけで呼び出される定義は未使用候補に残り得ます。理由付き除外で意図を記録してください。対象ワークフローに `workflow_call` の記述がある場合やローカルアクションの定義がある場合、外部利用を否定できないため除外後もプレビューと明示修正を停止します。
+リモートの定義は取得せず、式やコマンドを実行しません。Rust 版で追跡するのは上記ディレクトリ内の静的なパスとブロック形式が中心です。インラインのマッピング、任意のチェックアウト先には未対応です。外部リポジトリだけで呼び出される定義は未使用候補に残り得ます。理由付き除外で意図を記録してください。対象ワークフローに `workflow_call` の記述がある場合やローカルアクションの定義がある場合、外部利用を否定できないため除外後もプレビューと明示修正を停止します。
 
 Actions のステップでは run の別名が同じワークフロー内で先に現れたスカラーのアンカーを再利用できます。参照辺に両方の行番号を含めます。別名によるコピーは文書ごとに 4 MiB までです。未解決の run の別名は警告となり `--strict-dynamic` の判定対象です。YAML のコレクション、マージキー、pnpm カタログのアンカーは展開しません。
 
@@ -170,7 +170,7 @@ Linux リリース版の比較では40メンバーとルートに同じ依存と
 <a id="equal-scope-react-measurement"></a>
 ### React 版で解析範囲をそろえた計測
 
-7件それぞれで index.html の追跡対象 TSX を `prototype/reference.ts` とリリース版の入口指定モードに渡し、JSON グラフ全体と終了コードを比較してから集計しました。双方とも参照辺134本、単一入口グラフ外25パスで、すべて終了状態が一致しました。25パスは他の入口があり得るためプロジェクト全体の検出には数えません。
+7件それぞれで index.html の追跡対象 TSX を `test/reference.ts` とリリース版の入口指定モードに渡し、JSON グラフ全体と終了コードを比較してから集計しました。双方とも参照辺134本、単一入口グラフ外25パスで、すべて終了状態が一致しました。25パスは他の入口があり得るためプロジェクト全体の検出には数えません。
 
 Linux x64 の初回の逐次実行では TypeScript 比較用が 4168.3 ms、Rust が 61.1 ms でした。その後、順序を変えて5回実行した合計時間の中央値は 4348.2 ms と 49.5 ms、プロセスごとの最大 RSS は 115.4 MiB と 4.5 MiB でした。毎回新しいプロセスで起動と Git を含め、ファイルシステムのキャッシュは消去していません。比較対象は src 以下の静的な相対 import と再公開だけで、プロジェクトモード、プラグイン、全診断は含みません。
 
@@ -180,7 +180,7 @@ Linux x64 の初回の逐次実行では TypeScript 比較用が 4168.3 ms、Rus
 
 ### ファイルだけを検査する場合
 
-信頼できる Git リポジトリのルートで `unused-check-probe --files` を実行します。`--project --ci --files` でも同じです。`knip --files` を使う CI と比較できますが、対象には Git 追跡中の画像や CSS なども含み、Knip 固有の設定やプラグインの挙動は再現しません。
+信頼できる Git リポジトリのルートで `unused-check --files` を実行します。`--project --ci --files` でも同じです。`knip --files` を使う CI と比較できますが、対象には Git 追跡中の画像や CSS なども含み、Knip 固有の設定やプラグインの挙動は再現しません。
 
 - 未除外の未使用ファイルまたは無効な除外があれば終了コード 1、なければ 0、解析不能・引数の誤りは 2 です。未知の動的参照だけでは失敗しません。
 - 全分類を解析して理由付き除外を照合してから、判定を絞ります。他分類で有効な除外の一致数や見直し情報も残ります。CSS 内の未使用定義、未使用 export、依存関係、静的な未解決 import も判定したい場合は全分類を使用してください。
@@ -188,7 +188,7 @@ Linux x64 の初回の逐次実行では TypeScript 比較用が 4168.3 ms、Rus
 
 ### 全分類を検査する場合
 
-信頼できるチェックアウトのルートで `unused-check-probe --project --ci` を実行する。既定の出力は JSON。ジョブの概要には `--format=markdown`、生成物の有無と更新時刻の確認には `--verify-outputs` を使う。非公開の JS 比較版とは終了条件が異なる。通常モード用の `--strict-dynamic` は CI モードと併用できない。
+信頼できるチェックアウトのルートで `unused-check --project --ci` を実行する。既定の出力は JSON。ジョブの概要には `--format=markdown`、生成物の有無と更新時刻の確認には `--verify-outputs` を使う。非公開の JS 比較版とは終了条件が異なる。通常モード用の `--strict-dynamic` は CI モードと併用できない。
 
 | 終了コード | 意味 |
 | --- | --- |
@@ -222,13 +222,13 @@ Actions の動的な `cd`、`working-directory`、未解決の `run` 別名は�
 通常実行と CI は読み取り専用。修正を試す場合は信頼できる非公開アプリの独立した clone を使う。`.git` は実ディレクトリが必要で、linked worktree は対象外。`git ls-files --others -z` を使う構成では `.gitignore` に一致する依存や生成物も未追跡入力になる。普段の作業場所から削除せず、別の清浄な clone のルートで、外部の検証済み CLI を使う。`skipped` や `unsupported` が出ても未使用候補がゼロとは限らない。通常検査で指摘を確認する。
 
 ```sh
-unused-check-probe --project --preview
+unused-check --project --preview
 ```
 
 `changes` のファイル名、削除の根拠、取り除く export の名前と位置を確認する。残す対象は `.unused-check-ignore` に `src/keep.ts # 外部ツールで利用` のように理由付きで指定し、コミットしてから再確認する。変更を適用するときだけ、次を単独で実行する。
 
 ```sh
-unused-check-probe --project --autofix
+unused-check --project --autofix
 ```
 
 - CI は指定した診断だけを除外する。修正時は、診断単位の除外でも対象ファイル全体を変更から保護する。
@@ -260,11 +260,11 @@ HTML の `link` の `href` と `script`・`img`・`source` の `src` は、二�
 <a id="不要な-export-だけを修正する試作"></a>
 ### 互換用の export 個別オプション
 
-まず `unused-check-probe --project --preview-exports=src/storage.ts` で名前・行・バイト位置・取り除く語を確認する。適用する場合だけ `unused-check-probe --project --fix-exports=src/storage.ts` を実行する。指定した1ファイルの `export` だけを取り除く。他のオプションとは併用できず、既定の解析や CI からは書き込まない。
+まず `unused-check --project --preview-exports=src/storage.ts` で名前・行・バイト位置・取り除く語を確認する。適用する場合だけ `unused-check --project --fix-exports=src/storage.ts` を実行する。指定した1ファイルの `export` だけを取り除く。他のオプションとは併用できず、既定の解析や CI からは書き込まない。
 
 [修正対象の判定](src/project/fix.rs)は、信頼できる Git ルートにある非公開の ESM アプリで、明示された main、src 直下の通常の JS・TS、拡張子付きの相対 import と単純な宣言に限定する。依存や設定のある一般のアプリ、未追跡の入力、リンク、入口、既定 export、再公開、宣言の結合、複数変数の同時宣言、未知の参照、最後のモジュール識別子を失う変更などは対象外。判定できなければ書き込まずに終了コード 2 を返す。適用時は対象と Git インデックスの一致を求める。
 
-置換前に変更案を再解析し、対象の検出が消えること、宣言・内部参照数・残りの export が保たれることを確認する。変更中は別のプロセスで作業ツリーを編集しない。試作自体は型検査やビルドを実行しないため、適用後は差分と対象の検査結果を確認する。
+置換前に変更案を再解析し、対象の検出が消えること、宣言・内部参照数・残りの export が保たれることを確認する。変更中は別のプロセスで作業ツリーを編集しない。CLI 自体は型検査やビルドを実行しないため、適用後は差分と対象の検査結果を確認する。
 
 ### 理由を残して除外する
 
@@ -293,7 +293,7 @@ JSON 形式は `schemaVersion` 2。未除外の件数は `errors`、各検出は
 
 ### GitHub への任意の報告
 
-[アダプター](actions.ts)の `publishIgnores(raw, { context, github, core, sourceWorkflowId })` は、同じリポジトリ内の PR に対して専用のボットコメント1件を作成・更新する。除外の対象、理由、適用件数、見直し候補を最大40件示す。最後の除外がなくなれば既存コメントを更新する。内容が同じなら再投稿しない。fork、権限不足、古い SHA、不正なデータ、送信元 ID の未指定時などはジョブ概要または注釈に退避する。投稿用ワークフローや権限は追加していない。
+[アダプター](scripts/actions.ts)の `publishIgnores(raw, { context, github, core, sourceWorkflowId })` は、同じリポジトリ内の PR に対して専用のボットコメント1件を作成・更新する。除外の対象、理由、適用件数、見直し候補を最大40件示す。最後の除外がなくなれば既存コメントを更新する。内容が同じなら再投稿しない。fork、権限不足、古い SHA、不正なデータ、送信元 ID の未指定時などはジョブ概要または注釈に退避する。投稿用ワークフローや権限は追加していない。
 
 [GitHub の安全対策](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)に従う。解析は読み取り専用とし、Secrets や永続化した認証情報を渡さない。書き込みは既定ブランチの独立した `workflow_run` ジョブで行う。レビュー済みの固定コードとコミット SHA で固定した Actions だけを使い、PR ごとに直列化する。投稿には `pull-requests: write`、成果物を取得する場合だけ `actions: read` を使う。書き込み側で PR コードを取得・実行しない。`pull_request_target` で PR コードを実行しない。
 
@@ -307,36 +307,36 @@ JSON 形式は `schemaVersion` 2。未除外の件数は `errors`、各検出は
 <a id="local-npm-rehearsal-and-next-steps"></a>
 ## npm のローカル配布試験と今後の作業
 
-配布候補は `@ttokutake/unused-check` と、同じ名前に `-<対象>` を付けた7件です。[配布版と対象](distribution.ts) は全パッケージで共通です。ランチャーの `optionalDependencies` は同一版に固定し、OS・CPU・Linux の libc に応じて1件だけ選択します。コマンド名は `unused-check` です。ルートの非公開 JS パッケージとは別です。
+配布候補は `@ttokutake/unused-check` と、同じ名前に `-<対象>` を付けた7件です。[配布版と対象](scripts/distribution.ts) は全パッケージで共通です。ランチャーの `optionalDependencies` は同一版に固定し、OS・CPU・Linux の libc に応じて1件だけ選択します。コマンド名は `unused-check` です。ルートの非公開 JS パッケージとは別です。
 
 ### npm リリース候補の判定表
 
 | 対象 | 実行検査 | 互換性の確認範囲 |
 |---|---|---|
-| linux-x64-gnu / linux-arm64-gnu | Ubuntu、同じ CPU の Debian 12 コンテナ | [Debian 12 でビルド](linux.ts) し glibc 2.36 で起動。要求シンボルの WEAK は必須版と区別 |
+| linux-x64-gnu / linux-arm64-gnu | Ubuntu、同じ CPU の Debian 12 コンテナ | [Debian 12 でビルド](scripts/linux.ts) し glibc 2.36 で起動。要求シンボルの WEAK は必須版と区別 |
 | linux-x64-musl / linux-arm64-musl | 同じ CPU の Alpine コンテナ | 固定した Node イメージの範囲。glibc の代替として強制選択しない |
 | darwin-arm64 | macOS ランナー | vtool と otool で最低 OS とリンク先を記録 |
 | win32-x64 / win32-arm64 | Windows ランナー | dumpbin で DLL と CRT を確認。システム DLL は同梱しない |
 
-Intel Mac は非対応です。Apple Silicon では ARM64 版 Node.js を使ってください。Git と Node.js が必要です。上記より古い環境や各 OS の全バージョンでの動作は保証しません。CI のホストでは [梱包処理](stage.ts) の出力を npm pack し、[オフライン試験](install-fixture.ts) で実バイナリと他6対象の模擬メタデータを使います。Linux musl では [Alpine で同じ試験](linux-fixture.ts) を行います。導入スクリプトは実行しません。
+Intel Mac は非対応です。Apple Silicon では ARM64 版 Node.js を使ってください。Git と Node.js が必要です。上記より古い環境や各 OS の全バージョンでの動作は保証しません。CI のホストでは [梱包処理](scripts/stage.ts) の出力を npm pack し、[オフライン試験](scripts/install-fixture.ts) で実バイナリと他6対象の模擬メタデータを使います。Linux musl では [Alpine で同じ試験](scripts/linux-fixture.ts) を行います。導入スクリプトは実行しません。
 
-配布・比較用の TS は [開発用 Node.js](../.node-version) の[標準の型除去](https://nodejs.org/api/typescript.html)で実行します。ESM の相対 import は拡張子を付け、型だけの import には `type` を使います。実行時に型検査は行われないため、`pnpm install --frozen-lockfile` の後に `pnpm typecheck` で [対象ファイル](../tsconfig.json) を検査します。結合テストも同じ型検査の対象です。
+配布・比較用の TS は [開発用 Node.js](.node-version) の[標準の型除去](https://nodejs.org/api/typescript.html)で実行します。ESM の相対 import は拡張子を付け、型だけの import には `type` を使います。実行時に型検査は行われないため、`pnpm install --frozen-lockfile` の後に `pnpm typecheck` で [対象ファイル](tsconfig.json) を検査します。結合テストも同じ型検査の対象です。
 
-- [ランチャーのソース](launcher.cts) は CommonJS としても実行できる構文に限定します。梱包時にそのまま `launcher.cjs` としてコピーし、構文と内容の一致を検査します。`node_modules` 内での型除去や利用側の TypeScript に依存しません。
-- [コンテナ内の導入試験](linux-fixture.ts) は最低対応版の Node.js でも動くように、CI ホストの既存の TypeScript で一時的な JS に変換します。生成した試験コードは配布しません。
+- [ランチャーのソース](npm/launcher.cts) は CommonJS としても実行できる構文に限定します。梱包時にそのまま `launcher.cjs` としてコピーし、構文と内容の一致を検査します。`node_modules` 内での型除去や利用側の TypeScript に依存しません。
+- [コンテナ内の導入試験](scripts/linux-fixture.ts) は最低対応版の Node.js でも動くように、CI ホストの既存の TypeScript で一時的な JS に変換します。生成した試験コードは配布しません。
 
-Linux の配布試験はリポジトリ直下で [CI](../.github/workflows/ci.yml) と同じ順に実行します。`node prototype/linux.ts build-gnu` で Debian 用にビルドし、告知生成と `node --test prototype/test.ts` で梱包します。同じ `ARCHIVE_OUT` を指定して `node prototype/linux.ts test-gnu` で起動を確認し、`node prototype/linux.ts test-musl` で Alpine 用のビルドから導入・診断までを検証します。コンテナには必要なファイルだけを渡し、ネットワークを無効にします。Rust 単体の `cargo build` に Node.js は不要です。
+Linux の配布試験はリポジトリ直下で [CI](.github/workflows/ci.yml) と同じ順に実行します。`node scripts/linux.ts build-gnu` で Debian 用にビルドし、告知生成と `node --test test/native.test.ts` で梱包します。同じ `ARCHIVE_OUT` を指定して `node scripts/linux.ts test-gnu` で起動を確認し、`node scripts/linux.ts test-musl` で Alpine 用のビルドから導入・診断までを検証します。コンテナには必要なファイルだけを渡し、ネットワークを無効にします。Rust 単体の `cargo build` に Node.js は不要です。
 
-[告知生成](notices.ts) は Cargo.lock の対象別依存（ビルド用を含む）を macOS 117件、Linux 120件、Windows 132件として照合します。MIT、Apache-2.0、Unicode、Zlib 等の本文と NOTICE を収録し、self_cell は Apache-2.0 を選びます。本文がない16件は .cargo_vcs_info.json のコミットを照合し、[Oxc](https://github.com/oxc-project/oxc/blob/244b7e9c5284e92882db919706cb9ab7bbe4c2ba/LICENSE)、[resolver](https://github.com/oxc-project/oxc-resolver/blob/7869b9f8d74e505ad432a066694feb05866bc9de/LICENSE)、[組み込みモジュール](https://github.com/oxc-project/nodejs-built-in-modules/blob/9117efa38fe088325e8a1036a8ddea7f3546c1ac/LICENSE) の許諾文で補います。実際の Rust ツールチェーンの COPYRIGHT-library.html と許諾文、静的リンクする [musl の COPYRIGHT](https://github.com/ifduyue/musl/blob/0784374d561435f7c787a555aeab8ede699ed298/COPYRIGHT) も含めます。ビルド条件の変更時は対象件数、上流の改変と告知義務を再確認します。
+[告知生成](scripts/notices.ts) は Cargo.lock の対象別依存（ビルド用を含む）を macOS 117件、Linux 120件、Windows 132件として照合します。MIT、Apache-2.0、Unicode、Zlib 等の本文と NOTICE を収録し、self_cell は Apache-2.0 を選びます。本文がない16件は .cargo_vcs_info.json のコミットを照合し、[Oxc](https://github.com/oxc-project/oxc/blob/244b7e9c5284e92882db919706cb9ab7bbe4c2ba/LICENSE)、[resolver](https://github.com/oxc-project/oxc-resolver/blob/7869b9f8d74e505ad432a066694feb05866bc9de/LICENSE)、[組み込みモジュール](https://github.com/oxc-project/nodejs-built-in-modules/blob/9117efa38fe088325e8a1036a8ddea7f3546c1ac/LICENSE) の許諾文で補います。実際の Rust ツールチェーンの COPYRIGHT-library.html と許諾文、静的リンクする [musl の COPYRIGHT](https://github.com/ifduyue/musl/blob/0784374d561435f7c787a555aeab8ede699ed298/COPYRIGHT) も含めます。ビルド条件の変更時は対象件数、上流の改変と告知義務を再確認します。
 
 ### 成果物を確認する
 
-1. [CI](../.github/workflows/ci.yml) の各ホストで検査したアーカイブを archives ジョブで集約します。ランチャーは Linux x64 glibc の1件を採用します。[統合試験](verify-archives.ts) は実アーカイブ8個から npm の対象指定で7通りの選択を照合します。同じ実アーカイブで pnpm の check:files も確認します。このジョブで起動するのは Linux x64 glibc だけです。
+1. [CI](.github/workflows/ci.yml) の各ホストで検査したアーカイブを archives ジョブで集約します。ランチャーは Linux x64 glibc の1件を採用します。[統合試験](scripts/verify-archives.ts) は実アーカイブ8個から npm の対象指定で7通りの選択を照合します。同じ実アーカイブで pnpm の check:files も確認します。このジョブで起動するのは Linux x64 glibc だけです。
 2. 公開候補には、承認・マージ後の main で全検査が成功した実行だけを使います。PR の成果物は検証用です。空ディレクトリで `gh run download RUN_ID -n npm-candidate-COMMIT_SHA` を実行し、`sha256sum -c SHA256SUMS` と実行ログを照合します。保持期間は14日間です。
 3. 各アーカイブに MIT LICENSE と package.json、CLI には launcher.cjs と README.md、ネイティブには probe（Windows は probe.exe）と THIRD_PARTY_NOTICES が入ります。バイナリと告知、リンク先、配布権限、名前・版の空きを最終確認します。
-4. 初回版は PC で公開済みです。次回からは [本人承認と Trusted Publishing の手順](../PUBLISH.md) に沿って、同じ成果物を再梱包せずに使います。通常の CI は公開しません。
+4. 初回版は PC で公開済みです。次回からは [本人承認と Trusted Publishing の手順](PUBLISH.md) に沿って、同じ成果物を再梱包せずに使います。通常の CI は公開しません。
 
-18分類の代表例での一致だけでは Knip の置換完了とはしません。未対応の構文とプラグイン、公開 API や生成物の扱い、実アプリの誤検出・見逃し、同じ入力での実行時間とメモリを確認します。実装言語は Rust のまま、Rust プロジェクト自体の解析は[既存ツールに任せます](../ROADMAP.md)。
+18分類の比較結果はテストした範囲に限ります。未対応の構文とプラグイン、公開 API や生成物の扱い、実アプリの誤検出・見逃し、同じ入力での実行時間とメモリを確認します。実装言語は Rust のまま、Rust プロジェクト自体の解析は[既存ツールに任せます](ROADMAP.md)。
 
 ## Node のツールと自己検査
 
@@ -356,7 +356,7 @@ npm の lockfileVersion 2・3 では、直接依存の固定版がマニフェ�
 対象の Git 作業ツリーのルートで、次のコマンドを実行します。
 
 ```sh
-"$repo/prototype/target/release/unused-check-probe" --project --locals
+"$repo/target/release/unused-check" --project --locals
 ```
 
 [束縛の検査](src/project/locals.rs)は Rust 版の通常検査と CI で有効です。到達した JS・TS 内で読み取られていない名前を `local`、import した名前を `localImport` として報告します。[理由付きの除外](#理由を残して除外する)を適用後に候補が残れば終了コード 1 です。未到達のファイルはファイル単位で検査し、宣言を重複計上しません。
@@ -370,10 +370,10 @@ npm の lockfileVersion 2・3 では、直接依存の固定版がマニフェ�
 
 ## 本番とテストの参照元を調べる
 
-対象の Git 作業ツリーのルートで、上記の手順でビルドした Rust 試作を実行します。
+対象の Git 作業ツリーのルートで、上記の手順でビルドした Rust 版を実行します。
 
 ```sh
-"$repo/prototype/target/release/unused-check-probe" --project --usage
+"$repo/target/release/unused-check" --project --usage
 ```
 
 [参照元の集計](src/project/usage.rs)は通常のプロジェクト JSON に `usage` を追加します。読み取り専用で、`--ci`、`--files`、プレビューや修正とは併用できません。参照元の分類は終了コード、除外、修正の可否を変えません。
@@ -384,7 +384,7 @@ npm の lockfileVersion 2・3 では、直接依存の固定版がマニフェ�
 
 `classification` は本番から到達する参照があれば `production`、テストからもあれば `shared`、開発だけなら `development` です。`testOnly` は確認できた参照元がテストだけの場合です。定義については非公開プロジェクトの本番からも到達するモジュール内に限定し、公開入口や再公開、動的な消費などの疑いが残る場合は `unknown` にします。判別できない入口や開発とテストだけが混在する場合も `unknown` です。
 
-入口の区分はファイル単位で伝播します。関数ごとの実行条件や任意の生成コード、間接参照を完全には復元しません。テスト用実装の移動を検討するための情報であり、削除の根拠にはしません。[今後の優先順位](../ROADMAP.md)も参照してください。
+入口の区分はファイル単位で伝播します。関数ごとの実行条件や任意の生成コード、間接参照を完全には復元しません。テスト用実装の移動を検討するための情報であり、削除の根拠にはしません。[今後の優先順位](ROADMAP.md)も参照してください。
 
 <a id="css-definitions"></a>
 ## CSS の定義と参照元を調べる
@@ -392,12 +392,12 @@ npm の lockfileVersion 2・3 では、直接依存の固定版がマニフェ�
 対象の Git 作業ツリーのルートで実行します。
 
 ```sh
-"$repo/prototype/target/release/unused-check-probe" --project
-"$repo/prototype/target/release/unused-check-probe" --project --ci --format=markdown
-"$repo/prototype/target/release/unused-check-probe" --project --css
+"$repo/target/release/unused-check" --project
+"$repo/target/release/unused-check" --project --ci --format=markdown
+"$repo/target/release/unused-check" --project --css
 ```
 
-[CSS の検査](src/project/css.rs)は Rust 試作の通常モードと CI で有効です。HTML 入口から到達する定義を調べます。未到達のスタイルシートはファイル単位で扱い、内部の定義を重複して数えません。未除外の定義候補があれば終了コード 1、判定保留だけなら 0 です。JS 版の検出範囲は従来どおりです。
+[CSS の検査](src/project/css.rs)は Rust 版の通常モードと CI で有効です。HTML 入口から到達する定義を調べます。未到達のスタイルシートはファイル単位で扱い、内部の定義を重複して数えません。未除外の定義候補があれば終了コード 1、判定保留だけなら 0 です。JS 版の検出範囲は従来どおりです。
 
 - 通常の JSON は該当時に `cssCandidates`（除外後）、`cssIgnores`（理由・一致数・見直し）、`cssDeferred`（保留と根拠）を返します。
 - `--project --ci` は5分類を `findings` と `errors` に含め、除外は `ignores` で確認できます。保留は `cssDeferred` と Markdown の別欄に表示します。`--files` は定義の候補や保留を数えず、除外の検証と見直しは維持します。

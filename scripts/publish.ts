@@ -6,8 +6,8 @@ import {mkdtempSync,readFileSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {setTimeout as sleep} from "node:timers/promises";
-import {inspect} from "../prototype/archive.ts";
-import {targets,version} from "../prototype/distribution.ts";
+import {inspect} from "./archive.ts";
+import {targets,version} from "./distribution.ts";
 
 // 型は読み取るフィールドのみ。公開判定では取得した値を毎回照合する。
 type Check={name:string;app:{slug:string};conclusion:string|null};

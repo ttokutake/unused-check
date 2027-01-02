@@ -20,5 +20,5 @@ if(import.meta.main){
   const vswhere=win32.join(programs,"Microsoft Visual Studio","Installer","vswhere.exe");
   const paths=execFileSync(vswhere,["-latest","-products","*","-utf8","-find",
     "VC\\Tools\\MSVC\\*\\bin\\Host*\\*\\dumpbin.exe"],{encoding:"utf8"});
-  execFileSync(selectDumpbin(paths,process.arch),["/DEPENDENTS","prototype/target/release/unused-check-probe.exe"],{stdio:"inherit"});
+  execFileSync(selectDumpbin(paths,process.arch),["/DEPENDENTS","target/release/unused-check.exe"],{stdio:"inherit"});
 }

@@ -7,7 +7,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {parse} from "yaml";
 import {candidate,checkEnvironment,checkRun,checkRecovery,inspectAll,published,release,submittedCount} from "../scripts/publish.ts";
-import {cli,targets,version} from "../prototype/distribution.ts";
+import {cli,targets,version} from "../scripts/distribution.ts";
 
 type Item={name:string};
 const items:Item[]=[...targets.map(t=>cli+"-"+t),cli].map(name=>({name}));
@@ -80,7 +80,7 @@ test("復旧用 main は元のコミットを含み、配布手順だけ変更�
   const results=[...checks,{name:"verify",app:{slug:"github-actions"},conclusion:"success"}];
   checkRecovery(diff,results);
   for(const change of [{status:"diverged"},{merge_base_commit:{sha:"other"}},
-    {files:[...diff.files,{status:"modified",filename:"prototype/distribution.ts"}]},
+    {files:[...diff.files,{status:"modified",filename:"scripts/distribution.ts"}]},
     {files:[{status:"modified",filename:"scripts/publish.ts"}]},
     {files:[{status:"renamed",filename:"PUBLISH.md"}]}]){
     assert.throws(()=>checkRecovery({...diff,...change},results));

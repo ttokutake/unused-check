@@ -15,5 +15,5 @@ try{
   assert.equal(createHash("sha256").update(readFileSync(archive)).digest("hex"),
     "282df08ba38e7fb2156d4e40bfd70bb9269c9c0563431d7865594ffcd422bb91","cargo-shear の SHA-256 不一致");
   execFileSync("tar",["-xzf",archive,"-C",dir,"cargo-shear"],{stdio:"inherit"});
-  execFileSync(join(dir,"cargo-shear"),["--locked","--deny-warnings"],{cwd:"prototype",stdio:"inherit"});
+  execFileSync(join(dir,"cargo-shear"),["--locked","--deny-warnings"],{stdio:"inherit"});
 }finally{rmSync(dir,{recursive:true,force:true});}

@@ -35,8 +35,8 @@ function stage(subdir:"cli"|"native",manifest:Record<string,unknown>,input:strin
 stage("cli",{name:cli,engines:{node:">=22.12.0"},
   description:"Git 追跡ファイルと JS・TS・CSS の未使用候補を検査",bin:{"unused-check":"launcher.cjs"},
   optionalDependencies:Object.fromEntries(targets.map(t=>[prefix+t,version]))},
-  new URL("./launcher.cts",import.meta.url),"launcher.cjs");
-copyFileSync(new URL("./package-readme.md",import.meta.url),join(dir,"cli","README.md"));
+  new URL("../npm/launcher.cts",import.meta.url),"launcher.cjs");
+copyFileSync(new URL("../npm/README.md",import.meta.url),join(dir,"cli","README.md"));
 stage("native",{name:prefix+target,description:"@ttokutake/unused-check 用 "+target+" バイナリ",os:[platform],cpu:[arch],...(libc?{libc:[libc]}:{})},
   binary,platform==="win32"?"probe.exe":"probe");
 copyFileSync(notices,join(dir,"native","THIRD_PARTY_NOTICES"));
